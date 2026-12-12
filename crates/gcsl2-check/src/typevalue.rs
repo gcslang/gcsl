@@ -22,6 +22,7 @@ use gcsl2_runtime::types::{
     InspectedImpl, InspectedTrait, RtCallable, RtImplicit, RtNamed, RtObject, RtType, TypeDef,
     TypeDefKind,
 };
+use gcsl2_syntax::ast::Expr;
 
 use crate::named::{TypeBinding, shown_name};
 use crate::ty::{DeclId, DefKind, NamedTy};
@@ -394,12 +395,71 @@ impl Checker<'_> {
         let Some(operand) = expr.operand() else {
             return Typed::ERROR;
         };
-        // The operand is never run.
-        let (typed, _) = self.unevaluated(|this| this.expr(&operand));
-        if typed.ty == Ty::Error {
-            return Typed::ERROR;
+        match self.typeof_operand(&operand) {
+            Some(ty) => self.type_value(&ty, span),
+            None => Typed::ERROR,
         }
-        self.type_value(&typed.ty, span)
+    }
+
+    /// Both forms of `typeof` check the operand without executing its
+    /// steps or adding its errors to those of the surrounding code.
+    pub(crate) fn typeof_operand(&mut self, operand: &Expr) -> Option<Ty> {
+        let ty = if !self.traits_ready && !self.trials.active() {
+            self.declaration_operand(operand)
+        } else {
+            self.unevaluated_type(operand)
+        };
+        (ty != Ty::Error).then_some(ty)
+    }
+
+    /// A declaration's operand can reach a function before its body is
+    /// checked separately. A separate answer starts with an empty builder,
+    /// so it cannot reuse a body built here. Keep only the inferred type,
+    /// diagnostics and source facts.
+    fn declaration_operand(&mut self, operand: &Expr) -> Ty {
+        let reported = self.diagnostics.len();
+        let changed = std::mem::take(&mut self.changed_defs);
+        let next_call = self.next_call;
+        let types = self.rt_decls.len();
+        let coercions = self.recursive_coercions.len();
+        let operations = self.operations.len();
+        let trial = self.checkpoint();
+        let ty = self.unevaluated_type(operand);
+        let reports: Vec<_> = self.diagnostics.drain_reports(reported).collect();
+        self.restore(trial);
+        self.changed_defs = changed;
+        self.next_call = next_call;
+        // The operand may have reached a whole unit with unresolved
+        // types. Its runtime tables are provisional, too.
+        for def in self.rt_decls.drain(types..) {
+            self.rt_defs.forget(def.id());
+        }
+        self.recursive_coercions.truncate(coercions);
+        self.operations.truncate(operations);
+        self.builder
+            .restore_declaration_tables(types, coercions, operations);
+        for report in reports {
+            self.diagnostics
+                .record(report.diagnostic, self.checking_definition(), report.once);
+        }
+        ty
+    }
+
+    fn unevaluated_type(&mut self, operand: &Expr) -> Ty {
+        self.begin_errors();
+        let previous = self
+            .callables
+            .last_mut()
+            .map(|callable| std::mem::replace(&mut callable.unevaluated, true));
+        let (typed, _) = self.unevaluated(|this| this.branch(&[], |this| this.expr(operand)).value);
+        if let Some(previous) = previous {
+            self.callables
+                .last_mut()
+                .expect("checking an operand preserves its caller")
+                .unevaluated = previous;
+        }
+        self.end_errors();
+        typed.ty
     }
 
     /// `A | B`, the union of two types as values, at `span`.

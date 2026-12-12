@@ -2798,6 +2798,25 @@ impl ProgramBuilder {
         slot
     }
 
+    /// Discards table entries created by a declaration trial after its
+    /// nodes and slots have been restored. The checker also discards the
+    /// matching entries of its own index tables. Ordinary body trials
+    /// retain entries on both sides for reuse.
+    pub fn restore_declaration_tables(
+        &mut self,
+        types: usize,
+        coercions: usize,
+        operations: usize,
+    ) {
+        debug_assert_eq!(self.trials, 0);
+        debug_assert!(types <= self.types.len());
+        debug_assert!(coercions <= self.coercions.len());
+        debug_assert!(operations <= self.operations.len());
+        self.types.truncate(types);
+        self.coercions.truncate(coercions);
+        self.operations.truncate(operations);
+    }
+
     /// The point the builder has reached, to go back to with
     /// [`restore`](Self::restore).
     pub fn checkpoint(&mut self) -> Checkpoint {

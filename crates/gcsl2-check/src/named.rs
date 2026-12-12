@@ -903,6 +903,9 @@ impl Checker<'_> {
             }
             Some(TypeBinding::Type) => Some(Ty::Type(Arc::new(Ty::Any))),
             Some(TypeBinding::Decl(def)) if def.params.is_empty() => {
+                if !self.ready_for_operand(&def) {
+                    return None;
+                }
                 if matches!(def.kind, DefKind::Extern) {
                     self.note_extern_use(crate::ExternKind::Type, id, span);
                 }
@@ -959,6 +962,37 @@ impl Checker<'_> {
                 None
             }
         }
+    }
+
+    /// A declaration's `typeof` can reach a callable before this block's
+    /// recursive types have been validated. Mark cycles that are already
+    /// known so its conversions stop at recursive references. Leave invalid
+    /// types for the normal declaration diagnostics, without unfolding them.
+    fn ready_for_operand(&self, def: &Arc<TypeDef>) -> bool {
+        if self.traits_ready || !self.trials.active() || def.recursion_checked() {
+            return true;
+        }
+        let mut seen = HashSet::new();
+        let mut pending = vec![def.clone()];
+        let mut references = References::default();
+        while let Some(def) = pending.pop() {
+            if def.recursion_checked() || !seen.insert(def.id().clone()) {
+                continue;
+            }
+            if references.recursive(&def) {
+                if growing_reference(&def).is_some()
+                    || unguarded(&def.target(), &mut vec![def.id().clone()])
+                {
+                    return false;
+                }
+                def.set_recursive();
+            }
+            each_named(&def.target(), &mut |named| {
+                pending.push(named.def.clone());
+                false
+            });
+        }
+        true
     }
 
     /// Resolves `util.Pair` and `util.Toolchain::C` to the binding, its
@@ -1150,6 +1184,9 @@ impl Checker<'_> {
                 Some(Ty::Function(Arc::new(FnTy::thunk(checked[0].clone()))))
             }
             Some(TypeBinding::Decl(def)) => {
+                if !self.ready_for_operand(&def) {
+                    return None;
+                }
                 let map: HashMap<DeclId, Ty> = def
                     .params
                     .iter()

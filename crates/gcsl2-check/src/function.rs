@@ -315,6 +315,9 @@ pub(crate) struct Callable {
     pub(crate) barrier: bool,
     /// Whether it is a `try`'s body, whose errors its `catch` handles.
     pub(crate) catches: bool,
+    /// Calls inside a `typeof` operand cannot propagate errors into this
+    /// callable, even if a recursive callee's errors are learned later.
+    pub(crate) unevaluated: bool,
     /// For a definition or lambda, its parameters' bindings, in order, and
     /// the hidden states of its call-only ones: a call of one throws what
     /// its argument throws.
@@ -337,6 +340,7 @@ impl Callable {
             static_fn: false,
             barrier: true,
             catches,
+            unevaluated: false,
             params: Vec::new(),
             def_id: None,
         }
@@ -542,9 +546,11 @@ impl Checker<'_> {
             self.def_call_set
                 .insert((call.caller, call.callee, call.caught), known);
         }
-        // A call of a definition made since was found since.
+        // Discard calls involving temporary definitions. A declaration's
+        // trial also forgets calls between existing definitions, since
+        // each body is checked in its own computation afterwards.
         for call in self.def_calls.split_off(checkpoint.calls) {
-            if call.caller.0 < count && call.callee.0 < count {
+            if self.traits_ready && call.caller.0 < count && call.callee.0 < count {
                 self.def_calls.push(call);
                 continue;
             }
@@ -1389,10 +1395,15 @@ impl Checker<'_> {
     /// beyond what it was known to throw here, which its `catch` handles.
     pub(crate) fn note_def_call(&mut self, callee: DefId) {
         let mut caught = false;
-        let caller = self.callables.iter().rev().find_map(|callable| {
-            caught |= callable.catches;
-            callable.def_id
-        });
+        let caller = self
+            .callables
+            .iter()
+            .rev()
+            .take_while(|callable| !callable.unevaluated)
+            .find_map(|callable| {
+                caught |= callable.catches;
+                callable.def_id
+            });
         let Some(caller) = caller.filter(|caller| *caller != callee) else {
             return;
         };
@@ -2177,6 +2188,7 @@ impl Checker<'_> {
             static_fn: spec.static_fn,
             barrier: false,
             catches: false,
+            unevaluated: false,
             params: Vec::new(),
             def_id: spec.def,
         });

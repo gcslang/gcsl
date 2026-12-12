@@ -1850,6 +1850,12 @@ impl Checker<'_> {
                     continue;
                 }
                 let declared = self.scopes.scopes[position].names.contains_key(name);
+                if !self.traits_ready && declared {
+                    // A declaration's `typeof f()` can use the declared
+                    // function without checking the entire unit while
+                    // its types are still being resolved.
+                    break;
+                }
                 if self.answering {
                     // A name the unit's scope declares already, a
                     // definition's, a type's or an import's, means what it
@@ -2348,7 +2354,9 @@ impl Checker<'_> {
                     }
                 }
                 self.reach(unit);
-            } else if check {
+            } else if check
+                && (self.traits_ready || !self.unit_scope(unit).names.contains_key(&name))
+            {
                 self.check_unit(unit);
             }
             let Some(&found) = self.unit_scope(unit).names.get(&name) else {

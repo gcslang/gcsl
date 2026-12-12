@@ -1152,10 +1152,7 @@ impl Checker<'_> {
                 None
             }
             TypeExpr::Path(path) => self.path_type(path, report),
-            TypeExpr::Typeof(typeof_type) => {
-                let typed = self.expr(&typeof_type.operand()?);
-                (typed.ty != Ty::Error).then_some(typed.ty)
-            }
+            TypeExpr::Typeof(typeof_type) => self.typeof_operand(&typeof_type.operand()?),
             TypeExpr::Literal(literal) => {
                 if let Some(string) = literal.string() {
                     let ty = string_literal_type(&string);

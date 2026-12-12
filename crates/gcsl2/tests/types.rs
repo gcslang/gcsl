@@ -628,6 +628,179 @@ fn types_as_values_are_one_type_across_definitions() {
 }
 
 #[test]
+fn typeof_operands_are_checked_without_running_their_steps() {
+    let fail = "fn fail() -> Int { throw \"oops\" }\n";
+    values(&[
+        (&format!("{fail}let x: typeof fail() = 1\nx"), "1"),
+        (&format!("{fail}type T = typeof fail()\nT == Int"), "true"),
+        (
+            &format!("{fail}fn read() {{ let x: typeof fail() = 1; x }}\nread()"),
+            "1",
+        ),
+        (
+            &format!("{fail}fn read() {{ typeof fail() }}\nread()"),
+            "Int",
+        ),
+        (
+            &format!("{fail}fn read(): Int throws Never {{ let x: typeof fail() = 1; x }}\nread()"),
+            "1",
+        ),
+    ]);
+}
+
+#[test]
+fn typeof_in_a_declaration_does_not_keep_a_body_from_another_fragment() {
+    values(&[
+        ("fn f(): Int { 1 }\ntype T = typeof f()\nT == Int", "true"),
+        (
+            "fn f(): Int { 1 }\ntype T = typeof f\nlet g: T = f\ng()",
+            "1",
+        ),
+        (
+            "fn f() { g() }\nfn g() { 2 }\ntype T = typeof f()\nlet x: T = g()\nx",
+            "2",
+        ),
+    ]);
+}
+
+#[test]
+fn typeof_declaration_results_keep_their_types_after_checking() {
+    values(&[
+        (
+            "fn pair() { { left = 1; right = \"x\" } }\ntype P = typeof pair()\nlet p: P = pair()\n[P == type { left: 1; right: \"x\" }, p.left]",
+            "[true, 1]",
+        ),
+        (
+            "fn make(n: Int) { (x: Int) => x + n }\ntype Adder = typeof make(1)\nlet plus: Adder = make(2)\nplus(3)",
+            "5",
+        ),
+        (
+            "type Node = { next: Node? }\nfn end(): Node { { next = none } }\ntype N = typeof end()\nlet x: N = end()\n[N == Node, x.next]",
+            "[true, none]",
+        ),
+        (
+            "type Node<T> = { value: T; next: Node<T>? }\nfn end(): Node<Int> { { value = 1; next = none } }\ntype N = typeof end()\nlet x: N = end()\n[N == Node<Int>, x.value]",
+            "[true, 1]",
+        ),
+        (
+            "fn keep<T>(x: T): T { x }\ntype X = typeof keep(3)\nlet x: X = keep(3)\n[X == type 3, x]",
+            "[true, 3]",
+        ),
+        (
+            "fn make() { type Key = distinct Int; Key{ 1 } }\ntype K = typeof make()\nlet x: K = make()\n[x is K, K == Int]",
+            "[true, false]",
+        ),
+        (
+            "type Read = typeof ((n: Int) => n)\nlet read: Read = (n: Int) => n\nread(7)",
+            "7",
+        ),
+        (
+            "number = 7\ntype N = typeof number\nlet n: N = number\ncheck = N == type 7\ncopy = n",
+            "{ number = 7; N = N; check = true; copy = 7 }",
+        ),
+    ]);
+}
+
+#[test]
+fn typeof_does_not_change_bindings_outside_its_operand() {
+    assert_eq!(
+        value("let mut n = 1\nlet old = n\nlet t = typeof { n := 2; n }\n[old, n, t]"),
+        "[1, 1, 2]"
+    );
+}
+
+#[test]
+fn typeof_does_not_propagate_the_operands_throws() {
+    values(&[(
+        "import \"inspect\"\ntype Error::Oops = {}\nfn fail() -> Int { throw Error::Oops{} }\nfn value() { typeof fail() }\nfn annotated(): Int { let n: typeof fail() = 1; n }\n[inspect.throws(value), inspect.throws(annotated), value(), annotated()]",
+        "[Never, Never, Int, 1]",
+    )]);
+}
+
+#[test]
+fn typeof_of_an_extern_keeps_the_real_operations_and_their_types() {
+    use gcsl2::{
+        Answer, Bindings, Int, Load, MemoryHost, OperationCall, Options, Program, Sequential, Stop,
+        Value, View, Want,
+    };
+    use std::sync::Arc;
+
+    let mut bindings = Bindings::nothing();
+    for (name, n) in [("app:read", 40), ("app:other", 2)] {
+        bindings.operation(name, move |_: &OperationCall<'_>| {
+            Answer::Value(Value::Int(Int::from(n)))
+        });
+    }
+    let loaded = Program::load_text(
+        Load {
+            files: Arc::new(MemoryHost::new()),
+            options: Options::new(),
+            module_name: Some("app"),
+            jobs: &Sequential,
+            bindings,
+        },
+        "input.gcsls",
+        "type Number = Int
+extern fn read() -> Number
+extern fn other() -> Int
+type N = typeof read()
+let x: N = other()
+x + read()",
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let program = loaded.program.unwrap();
+    let Stop::Finished(Ok(result)) = program.request(Want::Complete(program.root())).run() else {
+        panic!("both operations must be linked and answered");
+    };
+    assert!(matches!(result.view(), Some(View::Int(n)) if n.to_i64() == Some(42)));
+}
+
+#[test]
+fn typeof_checks_an_invalid_operand_and_leaves_type_diagnostics_intact() {
+    for (source, message) in [
+        ("type T = typeof missing\nT", "missing"),
+        (
+            "type A = A\nfn bad(): A { 1 }\ntype T = typeof bad()\nT",
+            "defined as itself",
+        ),
+        (
+            "type A<T> = { next: A<List<T>>? }\nfn bad(): A<Int> { { next = none } }\ntype T = typeof bad()\nT",
+            "must use the same arguments",
+        ),
+    ] {
+        let shown = failure(source);
+        assert!(shown.contains(message), "{source}: {shown}");
+    }
+}
+
+#[test]
+fn typeof_of_an_imported_value_keeps_the_alias_resolved() {
+    use gcsl2::{MemoryHost, Options, run_file};
+    use std::sync::Arc;
+    let files = MemoryHost::new()
+        .with_file("/proj/mod.gcsl", "")
+        .with_file("/proj/data/a.gcsl", "number = 7")
+        .with_file(
+            "/proj/main.gcsl",
+            "import data\ntype N = typeof data.number\nlet n: N = data.number\n[N == type 7, n]",
+        );
+    let mut sources = SourceMap::new();
+    let result = run_file(
+        &mut sources,
+        Arc::new(files),
+        &Options::new(),
+        "/proj/main.gcsl".as_ref(),
+    )
+    .unwrap();
+    assert!(
+        result.diagnostics.is_empty(),
+        "{}",
+        render(&result.diagnostics, &sources, Color::Never)
+    );
+    assert_eq!(result.value.unwrap().to_string(), "[true, 7]");
+}
+
+#[test]
 fn types_are_values() {
     values(&[
         // A type's debug form is the type as written.
