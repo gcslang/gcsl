@@ -87,6 +87,13 @@ type of its own. The request prepares only what each conversion needs.
 For example, a `Vec<Handle>` gives you the list's items so you can
 request individual ones later.
 
+For a GCSL `Range`, `Value::range_parts()` gives the written bounds
+and the signed step. When you inspect a handle, match `View::Range`
+for a step of one and `View::SteppedRange` for other steps. The latter
+gives you the bounds in `bounds` and the step through `by()`. To supply
+a range, call `Range::stepped` with an `Int`. A step of zero gives
+`None`.
+
 A Rust type can be narrower than the declared one: an `i64` can't hold
 every `Int`. If an argument doesn't convert, the call throws
 `Error::InvalidArgument`, with the parameter's name and the reason, when

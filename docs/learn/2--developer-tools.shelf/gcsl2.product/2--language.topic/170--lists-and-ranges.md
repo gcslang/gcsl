@@ -169,10 +169,13 @@ or go to the end:
 | `[1, 2, 3, 4][2..]` | `[3, 4]` |
 | `[1, 2, 3, 4][..-1]` | `[1, 2, 3]` |
 | `[1, 2, 3, 4][..]` | `[1, 2, 3, 4]` |
+| `[1, 2, 3, 4][(0..4).step(2)]` | `[1, 3]` |
+| `[1, 2, 3, 4][(-1..=0).step(-1)]` | `[4, 3, 2, 1]` |
 
-A negative end counts from the end, as an index does. A slice that reaches
-past either end of the list, or that ends before it starts, throws
-`Error::SliceOutOfRange`. An empty slice, such as `xs[2..2]`, is fine.
+A negative index counts from the end. A negative step reads backwards.
+If a bound is out of range or the slice goes the wrong way for its step,
+the slice throws `Error::SliceOutOfRange`. An empty slice, such as
+`xs[2..2]`, is fine.
 
 Strings slice the same way, by code point; see
 [Strings](~gcsl2/language/strings).
@@ -240,6 +243,22 @@ with `==`. `in` asks whether an integer is in a range, from its bounds:
 ```gcsl
 [3 in 1..5, 5 in 1..5, 5 in 1..=5]    # [true, false, true]
 ```
+
+### Choosing a step
+
+`step(by)` gives a range with the same bounds. It sets how much to add
+after each item. The default step is one. With a negative step the range
+counts down. A step of zero throws `Error::InvalidArgument`.
+
+```gcsl
+let everyOther = (7..=0).step(-2)
+[...everyOther]    # [7, 5, 3, 1]
+```
+
+Here `includesEnd()` is true because the range uses `..=`. The step
+skips zero, so `0 in everyOther` is false. The range can answer `in`,
+`len()`, `get(index)`, and `last()` from its bounds and step without
+visiting each item.
 
 ### Reading the bounds
 
