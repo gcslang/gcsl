@@ -2397,7 +2397,7 @@ fn keywords_and_snippets_share_the_list_with_visible_names() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();
     let path = dir.join("tool.gcsls");
-    let text = "let maximum = 10\nma\n# ma\n";
+    let text = "let maximum = 10\nma\n# ma\ndef\nlet work = par\nlet ordinary = def\n";
     std::fs::write(&path, text).unwrap();
     for snippets in [true, false] {
         let mut server = Server::start(dir);
@@ -2434,7 +2434,45 @@ fn keywords_and_snippets_share_the_list_with_visible_names() {
             server.request(3, "textDocument/completion", params)["items"],
             json!([])
         );
-        server.stop(4);
+        for (request, line, character, label, template) in [
+            (4, 3, 3, "defer", "defer ${1:cleanup}($2)$0"),
+            (
+                5,
+                4,
+                14,
+                "parallel",
+                "parallel { ${1:name} = ${2:value} }$0",
+            ),
+        ] {
+            let found = server.request(request, "textDocument/completion", json!({
+                "textDocument":{"uri":uri(&path)}, "position":{"line":line, "character":character}
+            }));
+            let item = found["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["label"] == label)
+                .unwrap_or_else(|| panic!("missing {label}: {found}"));
+            assert_eq!(
+                item["textEdit"]["newText"],
+                if snippets { template } else { label }
+            );
+        }
+        let found = server.request(
+            6,
+            "textDocument/completion",
+            json!({
+                "textDocument":{"uri":uri(&path)}, "position":{"line":5,"character":18}
+            }),
+        );
+        assert!(
+            found["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["label"] != "defer")
+        );
+        server.stop(7);
     }
 }
 

@@ -475,6 +475,8 @@ const KEYWORDS: &[Keyword] = &[
     Keyword::template("import", "import ${1:name} from ${2:path}$0", true),
     Keyword::template("export", "export ${1:name} from ${2:path}$0", true),
     Keyword::template("impl", "impl ${1:Type} { $0 }", true),
+    Keyword::template("defer", "defer ${1:cleanup}($2)$0", true),
+    Keyword::template("parallel", "parallel { ${1:name} = ${2:value} }$0", false),
     Keyword::template("if", "if ${1:condition} { ${2:none} }$0", false),
     Keyword::template(
         "match",

@@ -226,6 +226,10 @@ If the enum is available through a directory, the suggestion includes
 the path when needed, as in `api.Shape::Circle =>`. A local enum also
 named `Shape` keeps its own list of members.
 
+Editors that support snippets can insert a `parallel` block with a named
+result or a `defer` statement with a cleanup call. The server offers
+`defer` only where a statement can start.
+
 After a dot, completion suggests fields and methods of the value on the
 left. It can also offer named arguments and fields still needed in a
 typed object.
