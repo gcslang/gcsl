@@ -660,10 +660,7 @@ pub(crate) struct Suspended {
     flow: crate::flow::Flow,
     callables: Vec<crate::function::Callable>,
     probe: Option<crate::function::Probe>,
-    call_only_ok: Option<gcsl2_diagnostics::TextRange>,
-    prechecked: Vec<(gcsl2_diagnostics::TextRange, Typed)>,
-    generic_ok: Option<gcsl2_diagnostics::TextRange>,
-    bindable_ok: Option<(gcsl2_diagnostics::TextRange, Option<usize>)>,
+    call: SuspendedCall,
     implicit_scope: Option<crate::Ty>,
     in_prelude: bool,
     file_scope: usize,
@@ -671,8 +668,20 @@ pub(crate) struct Suspended {
     trying: bool,
     last_given: Option<crate::failure::GivenArg>,
     guard_facts: Option<Vec<crate::flow::Fact>>,
+}
+
+/// A call being resolved belongs to one expression. Even the same
+/// text range can name an unrelated expression in another file.
+pub(super) struct SuspendedCall {
+    call_only_ok: Option<gcsl2_diagnostics::TextRange>,
+    prechecked: Vec<(gcsl2_diagnostics::TextRange, Typed)>,
+    generic_ok: Option<gcsl2_diagnostics::TextRange>,
+    bindable_ok: Option<(gcsl2_diagnostics::TextRange, Option<usize>)>,
     callee_binding: Option<crate::block::BindingId>,
     method_callee: Option<Span>,
+    operation_used: Option<(Span, crate::operation::Provider)>,
+    callee_operation: Option<crate::operation::Provider>,
+    callee_shown: Option<String>,
 }
 
 /// A unit's statements, in the order they are checked: each file's in
@@ -1179,10 +1188,7 @@ impl Checker<'_> {
             flow: self.flow.suspend(self.next_seq),
             callables: std::mem::take(&mut self.callables),
             probe: self.probe.take(),
-            call_only_ok: self.call_only_ok.take(),
-            prechecked: std::mem::take(&mut self.prechecked),
-            generic_ok: self.generic_ok.take(),
-            bindable_ok: self.bindable_ok.take(),
+            call: self.suspend_call(),
             implicit_scope: self.implicit_scope.take(),
             in_prelude: std::mem::take(&mut self.in_prelude),
             file_scope: self.file_scope,
@@ -1190,8 +1196,20 @@ impl Checker<'_> {
             trying: std::mem::take(&mut self.trying),
             last_given: self.last_given.take(),
             guard_facts: self.guard_facts.take(),
+        }
+    }
+
+    pub(super) fn suspend_call(&mut self) -> SuspendedCall {
+        SuspendedCall {
+            call_only_ok: self.call_only_ok.take(),
+            prechecked: std::mem::take(&mut self.prechecked),
+            generic_ok: self.generic_ok.take(),
+            bindable_ok: self.bindable_ok.take(),
             callee_binding: self.callee_binding.take(),
             method_callee: self.method_callee.take(),
+            operation_used: self.operation_used.take(),
+            callee_operation: self.callee_operation.take(),
+            callee_shown: self.callee_shown.take(),
         }
     }
 
@@ -1204,10 +1222,7 @@ impl Checker<'_> {
         self.flow = suspended.flow;
         self.callables = suspended.callables;
         self.probe = suspended.probe;
-        self.call_only_ok = suspended.call_only_ok;
-        self.prechecked = suspended.prechecked;
-        self.generic_ok = suspended.generic_ok;
-        self.bindable_ok = suspended.bindable_ok;
+        self.resume_call(suspended.call);
         self.implicit_scope = suspended.implicit_scope;
         self.in_prelude = suspended.in_prelude;
         self.file_scope = suspended.file_scope;
@@ -1215,8 +1230,18 @@ impl Checker<'_> {
         self.trying = suspended.trying;
         self.last_given = suspended.last_given;
         self.guard_facts = suspended.guard_facts;
+    }
+
+    pub(super) fn resume_call(&mut self, suspended: SuspendedCall) {
+        self.call_only_ok = suspended.call_only_ok;
+        self.prechecked = suspended.prechecked;
+        self.generic_ok = suspended.generic_ok;
+        self.bindable_ok = suspended.bindable_ok;
         self.callee_binding = suspended.callee_binding;
         self.method_callee = suspended.method_callee;
+        self.operation_used = suspended.operation_used;
+        self.callee_operation = suspended.callee_operation;
+        self.callee_shown = suspended.callee_shown;
     }
 
     /// Checks unit `id`'s statements, if they have not been, from

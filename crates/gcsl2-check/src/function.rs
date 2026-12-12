@@ -1228,6 +1228,10 @@ impl Checker<'_> {
         let callables = std::mem::take(&mut self.callables);
         let declaring = self.declaring.take();
         let control = std::mem::take(&mut self.flow.control);
+        // Resolving a callee can finish a unit and check deferred
+        // definitions before the original lookup returns. Calls there
+        // must neither inherit nor clear the caller's permissions.
+        let call = self.suspend_call();
         self.on_demand.push(id);
         // A method sees its `impl`'s or its trait's type parameters, and
         // `This`.
@@ -1346,6 +1350,7 @@ impl Checker<'_> {
         }
 
         self.on_demand.pop();
+        self.resume_call(call);
         self.flow.control = control;
         self.declaring = declaring;
         self.callables = callables;
