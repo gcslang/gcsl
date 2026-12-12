@@ -84,6 +84,32 @@ fn value(files: &[(&str, &str)], path: &str) -> String {
 }
 
 #[test]
+fn a_module_method_requires_the_final_field_type_even_when_checked_separately() {
+    for read in ["x", "this.x"] {
+        let source = format!("mut x = 3.0\nfn add() {{ {read} + 1.0 }}\nx := \"text\"");
+        // A direct import uses the function's own captured object.
+        assert_eq!(
+            value(
+                &[
+                    ("/m/mod.gcsl", "import lib\nlib.add()"),
+                    ("/m/lib/values.gcsl", &source),
+                ],
+                "/m/mod.gcsl",
+            ),
+            "4.0"
+        );
+        let diagnostics = failure(
+            &[
+                ("/m/mod.gcsl", "import lib\n{ ...lib }.add()"),
+                ("/m/lib/values.gcsl", &source),
+            ],
+            "/m/mod.gcsl",
+        );
+        assert!(diagnostics.contains("must still fit"), "{diagnostics}");
+    }
+}
+
+#[test]
 fn a_lambda_probe_can_be_the_first_reader_of_an_import() {
     // Inferring the parameter checks the lambda twice. Exercise both a
     // whole unit and a cycle whose statements are answered separately.

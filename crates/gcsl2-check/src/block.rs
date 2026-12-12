@@ -193,6 +193,9 @@ struct ReceiverField {
     binding: BindingId,
     expected: Ty,
     at: Span,
+    /// If inherited, only a function copied by this spread or an
+    /// earlier one can depend on the field's value at that point.
+    spread: Option<usize>,
 }
 
 /// A block's names and fields. A definition enters the enclosing scopes
@@ -1419,6 +1422,7 @@ impl Checker<'_> {
                 binding: id,
                 expected,
                 at,
+                spread: None,
             });
     }
 
@@ -1429,12 +1433,32 @@ impl Checker<'_> {
         }
         let mut reports = Vec::new();
         let mut reported = HashSet::new();
+        let first_method = std::cell::OnceCell::new();
         for field in &scope.receiver_fields {
             let binding = &self.scopes.bindings[field.binding.0];
             let value = &binding.current;
-            if value.ty.fits(&field.expected) || !reported.insert(field.binding) {
+            if value.ty.fits(&field.expected) || reported.contains(&field.binding) {
                 continue;
             }
+            // The last spread or declaration may have replaced all
+            // the functions. Only look for one if a field changed type,
+            // and only once even for a wide object.
+            if let Some(index) = field.spread {
+                let first = first_method.get_or_init(|| {
+                    scope
+                        .fields
+                        .iter()
+                        .filter_map(|entry| {
+                            let spread = entry.spread?;
+                            (!entry.hidden && has_function(&self.field_ty(entry))).then_some(spread)
+                        })
+                        .min()
+                });
+                if first.is_none_or(|first| first > index) {
+                    continue;
+                }
+            }
+            reported.insert(field.binding);
             reports.push(
                 Diagnostic::error(
                     format!(
@@ -1996,6 +2020,21 @@ impl Checker<'_> {
         scope.declared.push(id);
         if local {
             return;
+        }
+        // A spread can bring in a method that reads this field through
+        // the copy. After a local reassignment the method will still
+        // expect the type that the spread promised.
+        if mut_range.is_some()
+            && let Some(expected) = spread_ty
+            && let Some(index) = replaced.and_then(|i| scope.fields[i].spread)
+        {
+            let at = scope.spreads[index].span;
+            scope.receiver_fields.push(ReceiverField {
+                binding: id,
+                expected,
+                at,
+                spread: Some(index),
+            });
         }
         let entry = FieldEntry {
             name,
@@ -2719,6 +2758,17 @@ impl Checker<'_> {
             match entry.binding {
                 // A declared field: its name follows the new value.
                 Some(id) => {
+                    // The function and the field it reads can arrive
+                    // together, replacing an earlier declaration.
+                    let binding = &self.scopes.bindings[id.0];
+                    if binding.mut_range.is_some() || binding.written.is_some() {
+                        self.scopes.current().receiver_fields.push(ReceiverField {
+                            binding: id,
+                            expected: ty.widen(),
+                            at: span,
+                            spread: Some(index),
+                        });
+                    }
                     let new_slot = slot.map(|slot| {
                         let object = self.load(slot, span);
                         let hint = u32::try_from(field_index).expect("fewer than 2 ** 32 fields");

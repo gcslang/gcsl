@@ -218,6 +218,11 @@ fit the type the function saw. For example, after `mut width = 3` and
 It can't finish with `width := "wide"`, because a call to `double` on
 the finished object would read a string.
 
+This also matters when a spread copies a function. While that function
+remains in the object, GCSL checks that the final values of the mutable
+fields it could read still fit their inherited types. A temporary change
+is fine if the field has a suitable value again when the block ends.
+
 A function in an object read without being called stays bound to the
 object it was read from:
 

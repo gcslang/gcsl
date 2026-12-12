@@ -57,3 +57,35 @@ fn methods_only_constrain_fields_they_can_read_on_the_completed_object() {
     );
     value("let v = { mut x = 3.0; x := \"s\" }\nv.x", "\"s\"");
 }
+
+#[test]
+fn a_copied_method_reads_the_completed_object_too() {
+    rejects(
+        "let base = { x = 1.0; fn value() { x + 1.0 } }\nlet v = { ...base; mut x: Any = 3.0; x := \"s\" }\nv.value()",
+        "replaces",
+    );
+    for source in [
+        "let base = { x = 1.0; fn value() { x + 1.0 } }\nlet v = { mut x = 3.0; ...base; x := \"s\" }\nv.value()",
+        "let base = { x = 1.0; fn value() { x + 1.0 } }\nlet v = { x: Any = \"s\"; ...base; ...{ x = \"s\" } }\nv.value()",
+        "let base = { x = 1.0; fn value() { x + 1.0 } }\nlet v = { ...base; mut x = 3.0; x := \"s\" }\nv.value()",
+        "let base = { x = 1.0; fn value() { x + 1.0 } }\nlet v = { ...base; mut x = 3.0; x := 4 }\nv.value()",
+    ] {
+        rejects(source, "must still fit");
+    }
+    value(
+        "let base = { x = 1.0; fn value() { x + 1.0 } }\nlet v = { ...base; mut x = 3.0; x := \"s\"; x := 4.0 }\nv.value()",
+        "5.0",
+    );
+    value(
+        "let base = { x = 2.0 }\nlet v = { ...base; mut x = 3.0; x := \"s\" }\nv.x",
+        "\"s\"",
+    );
+    value(
+        "let base = { x = 1.0; fn value() { x + 1.0 } }\nlet v = { ...base; mut x = 3.0; value = () => 8.0; x := \"s\" }\n[v.x, v.value()]",
+        "[\"s\", 8.0]",
+    );
+    value(
+        "let base = { x = 1.0; fn value() { x + 1.0 } }\nlet v = { ...base; mut x = 3; x := 4.0 }\nv.value()",
+        "5.0",
+    );
+}
