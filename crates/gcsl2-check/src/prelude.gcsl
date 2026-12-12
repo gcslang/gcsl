@@ -1083,3 +1083,18 @@ let fn lastInOrder<T>(items: Iterable<T>, test: ((T) -> Bool)?) -> T? {
     }
     found
 }
+
+let fn firstTestInOrder<T>(items: Iterable<T>, test: (T) -> Bool): T? {
+    for item in items {
+        if test(item) { return item }
+    }
+    none
+}
+
+let fn lastTestInOrder<T>(items: Iterable<T>, test: (T) -> Bool): T? {
+    let mut found: T? = none
+    for item in items {
+        if test(item) { found := item }
+    }
+    found
+}

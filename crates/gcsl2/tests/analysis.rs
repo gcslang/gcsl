@@ -331,6 +331,28 @@ calls = [filter(), Box{}.take(2), "hi".len()]
 }
 
 #[test]
+fn evaluation_uses_the_selected_collection_implementation() {
+    use gcsl2::EvaluationKind::*;
+    let a = one(r#"
+fn x(n: Int) -> Int { n }
+fn y(k: Int) -> Int { k + 1 }
+fn choose(b: Bool) -> List<Int> {
+    let xs = [1, 2, 3]
+    let f = if b { x } else { y }
+    let _unused = xs.map(f)
+    xs.map(n => n + 1)
+}
+"#);
+    let rules: Vec<_> = a
+        .analysis
+        .evaluations(a.file(MOD))
+        .iter()
+        .map(|rule| rule.kind)
+        .collect();
+    assert_eq!(rules, [OrderedCallback, Map]);
+}
+
+#[test]
 fn evaluation_distinguishes_guard_statements_from_block_results() {
     use gcsl2::EvaluationKind::*;
     let a = one(r#"

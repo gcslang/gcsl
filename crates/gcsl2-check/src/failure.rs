@@ -385,11 +385,8 @@ impl Checker<'_> {
                 .as_ref()
                 .is_none_or(|throws| throws.params.contains(&index))
         };
-        // A parameter of the code being checked given on is its callers'
-        // to count if it is call-only, and this code's if it is not.
-        let ordered = |ty: &Ty| matches!(ty.unfold(), Ty::Function(given) if given.ordered);
-        // Whether a call-only parameter of the code being checked, whose
-        // type is ordered, is given on to one that runs it.
+        // The caller determines the order of a forwarded call-only
+        // parameter. Any other ordered argument makes this call ordered.
         let mut maybe = false;
         let given_ordered =
             function
@@ -398,18 +395,16 @@ impl Checker<'_> {
                 .zip(given)
                 .enumerate()
                 .any(|(index, (param, given))| {
-                    param.call_only()
-                        && runs(index)
-                        && match given {
-                            GivenArg::Value(ty) => ordered(ty),
-                            GivenArg::Param(binding) => {
-                                let binding = &self.scopes.bindings[binding.0];
-                                let ty_ordered = ordered(&binding.current.ty);
-                                maybe |= ty_ordered && binding.call_only.is_some();
-                                binding.call_only.is_none() && ty_ordered
-                            }
-                            GivenArg::Nothing => false,
-                        }
+                    if !param.call_only() || !runs(index) || !self.ordered_argument(given) {
+                        return false;
+                    }
+                    if let GivenArg::Param(binding) = given
+                        && self.scopes.bindings[binding.0].call_only.is_some()
+                    {
+                        maybe = true;
+                        return false;
+                    }
+                    true
                 });
         if given_ordered {
             self.ordered_at(span);
@@ -428,6 +423,20 @@ impl Checker<'_> {
             );
         }
         given_ordered || maybe
+    }
+
+    /// Use the same ordering rule to select and schedule an implementation.
+    /// Two ordered callbacks can still form a union, for example if they
+    /// use different parameter names.
+    pub(super) fn ordered_argument(&self, given: &GivenArg) -> bool {
+        let ty = match given {
+            GivenArg::Value(ty) => ty,
+            GivenArg::Param(id) => &self.scopes.bindings[id.0].current.ty,
+            GivenArg::Nothing => return false,
+        };
+        ty.test_members()
+            .iter()
+            .any(|ty| matches!(ty, Ty::Function(f) if f.ordered))
     }
 
     /// Whether the callable `spec` describes is ordered, given that its

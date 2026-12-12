@@ -711,6 +711,70 @@ fn plus(n: Int) -> Int { n + 1 }
 }
 
 #[test]
+fn ordered_selection_follows_argument_and_receiver_forms() {
+    let defs = r#"
+fn twice(n: Int) -> Int { if n == 3 { throw "third" }; n * 2 }
+fn alsoTwice(v: Int) -> Int { twice(v) }
+fn choose(b: Bool) -> List<Int> {
+    let xs: List<Int> = [1, 2, 3]
+    let f = if b { twice } else { alsoTwice }
+    let _unused = xs.map(f)
+    xs
+}
+fn less(n: Int) -> Bool { twice(n) < 2 }
+let xs: List<Int> = [1, 2, 3]
+"#;
+    for call in [
+        "xs.map(f = twice)",
+        "xs.map(...[twice])",
+        "xs.map() { n => twice(n) }",
+        "List.map(xs, twice)",
+        "(xs: List<Int>?)?.map(twice)",
+        "xs.filter(...[less])",
+        "xs.first(less)",
+        "xs.filter(n => if n < 0 { true } else { less(n) })",
+        "choose(false)",
+    ] {
+        let shown = failure(&format!("{defs}let _unused = {call}\nxs"));
+        assert!(shown.starts_with("error: third"), "{call}: {shown}");
+    }
+}
+
+#[test]
+fn ordered_collection_callbacks_can_return_changes_and_be_forwarded() {
+    let defs = r#"
+fn mark(n: Int) -> Int { n }
+fn run(items: Iterable<Int>, body: (Int) -> Int): List<Int> { items.map(body) }
+fn until(items: List<Int>, test: (Int) -> Bool): List<Int> { items.takeWhile(test) }
+fn find(items: List<Int>, test: (Int) -> Bool): Int? { items.first(test) }
+let xs: List<Int> = [1, 2, 3, 4]
+let mut seen = []
+"#;
+    for (call, expected) in [
+        (
+            "run(xs, n => { seen += [n]; mark(n) })",
+            "[[1, 2, 3, 4], [1, 2, 3, 4]]",
+        ),
+        (
+            "until(xs, n => { seen += [n]; mark(n) < 3 })",
+            "[[1, 2, 3], [1, 2]]",
+        ),
+        (
+            "xs.takeWhile(n => { seen += [n]; mark(n) < 3 })",
+            "[[1, 2, 3], [1, 2]]",
+        ),
+        ("xs.first(n => { seen += [n]; mark(n) > 1 })", "[[1, 2], 2]"),
+        ("find(xs, n => { seen += [n]; mark(n) > 1 })", "[[1, 2], 2]"),
+    ] {
+        assert_eq!(
+            value(&format!("{defs}let result = {call}\n[seen, result]")),
+            expected,
+            "{call}"
+        );
+    }
+}
+
+#[test]
 fn unordered_accumulators_still_leave_unused_work_alone() {
     for call in [
         "xs.fold(0, (_prev, n) => if n == 1 { throw \"one\" } else { n })",

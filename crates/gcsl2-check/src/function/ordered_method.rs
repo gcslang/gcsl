@@ -6,10 +6,13 @@
 
 use std::sync::Arc;
 
-use gcsl2_diagnostics::Span;
+use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::ir::NodeId;
 
-use super::{Checker, DefId, FnTy, SlotAt, StateArg, Ty};
+use super::{
+    Arg, BindingId, Checker, DefId, Expr, FnTy, Given, SlotAt, StateArg, Ty, quoted,
+    unparenthesized,
+};
 use crate::failure::GivenArg;
 
 #[derive(Clone, Copy)]
@@ -54,6 +57,77 @@ impl OrderedMethod {
 }
 
 impl Checker<'_> {
+    /// A lazy method normally retains its callback. An ordered callback
+    /// instead runs in place, so a written lambda can carry state, and
+    /// an ordered parameter can be passed on. Decide this before generic
+    /// inference checks a lambda. Discard the extra state for an unordered
+    /// lambda, rejecting changes that could never reach its caller.
+    pub(super) fn provision_callback(
+        &self,
+        method: &mut OrderedMethod,
+        function: &mut Arc<FnTy>,
+        given: &Given,
+    ) -> bool {
+        let param = &mut Arc::make_mut(function).params[method.index];
+        if param.call_only() {
+            return false;
+        }
+        let inline = match given {
+            Given::One(arg) => {
+                let expr = match arg {
+                    Arg::Named(arg) => arg.value(),
+                    Arg::Positional(expr) => Some(expr.clone()),
+                    Arg::Spread(_) => None,
+                };
+                match expr.as_ref().map(unparenthesized) {
+                    Some(Expr::Lambda(_)) => true,
+                    Some(Expr::Name(name)) => name
+                        .text()
+                        .and_then(|name| self.scopes.lookup(&name))
+                        .is_some_and(|(id, _)| {
+                            self.scopes.bindings[id.0].call_only.is_some()
+                                && self.ordered_argument(&GivenArg::Param(id))
+                        }),
+                    _ => false,
+                }
+            }
+            Given::Block(block) => block.params().is_some(),
+            _ => false,
+        };
+        if !inline {
+            return false;
+        }
+        if !param.ty.is_callback() {
+            // A lambda or call-only parameter is never the explicit none
+            // accepted by first and last. Give it a call-only slot.
+            param.ty = param.ty.subtract(&Ty::None);
+            method.helper = match method.helper {
+                "firstInOrder" => "firstTestInOrder",
+                "lastInOrder" => "lastTestInOrder",
+                _ => unreachable!("only first and last take optional tests"),
+            };
+        }
+        param.escaping = false;
+        true
+    }
+
+    pub(super) fn report_retained_changes(&mut self, changed: &[(BindingId, Ty)], span: Span) {
+        for (id, _) in changed {
+            let binding = &self.scopes.bindings[id.0];
+            let name = quoted(&binding.name);
+            self.report(
+                Diagnostic::error(
+                    format!("a function cannot change {name}, which is declared outside it"),
+                    span,
+                )
+                .with_label(binding.name_span, format!("{name} is declared here"))
+                .with_note(
+                    "this method can keep an unordered callback and call it after returning",
+                ),
+            );
+        }
+    }
+
     pub(crate) fn offer_ordered_method(
         &mut self,
         span: Span,
@@ -116,36 +190,31 @@ impl Checker<'_> {
         );
     }
 
-    pub(super) fn ordered_argument(&self, given: &GivenArg) -> bool {
-        let ty = match given {
-            GivenArg::Value(ty) => ty,
-            GivenArg::Param(id) => &self.scopes.bindings[id.0].current.ty,
-            GivenArg::Nothing => return false,
-        };
-        ty.members()
-            .iter()
-            .any(|ty| matches!(ty.unfold(), Ty::Function(f) if f.ordered))
-    }
-
     pub(super) fn ordered_implementation(
         &mut self,
         method: OrderedMethod,
         span: Span,
     ) -> Option<NodeId> {
-        let id = self
-            .scopes
-            .scopes
-            .iter()
-            .find_map(|scope| {
-                scope
-                    .private
-                    .values()
-                    .find_map(|names| names.get(method.helper).copied())
+        let def = self.scopes.scopes.iter().find_map(|scope| {
+            scope.private.iter().find_map(|(&file, names)| {
+                let id = names.get(method.helper)?;
+                if self.bundled_prelude(file)
+                    || self.bundled_joined(file)
+                    || self.bundled_library(file, "objects.gcsl")
+                {
+                    self.scopes.bindings[id.0].def
+                } else {
+                    None
+                }
             })
-            .expect("the bundled method has its ordered implementation");
-        let def = self.scopes.bindings[id.0]
-            .def
-            .expect("a private prelude function");
+        });
+        let Some(def) = def else {
+            self.report(Diagnostic::error(
+                "the prelude has no ordered implementation of this method",
+                span,
+            ));
+            return None;
+        };
         self.def_ref(def, span).node
     }
 }

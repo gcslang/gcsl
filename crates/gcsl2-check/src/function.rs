@@ -3702,7 +3702,10 @@ impl Checker<'_> {
             self.note_def_call(def);
         }
         let site = self.calling();
-        let ordered_method = self.ordered_methods.remove(&callee_span);
+        let mut ordered_method = self
+            .ordered_methods
+            .remove(&callee_span)
+            .filter(|_| !args.is_empty() || trailing.is_some() || self.recorder.is_some());
         let function = match callee.ty.unfold() {
             Ty::Function(function) => function.clone(),
             Ty::Lambda(lambda) => {
@@ -3779,6 +3782,9 @@ impl Checker<'_> {
             };
             return Typed { node: None, ty };
         };
+        let provisional = ordered_method.as_mut().is_some_and(|method| {
+            self.provision_callback(method, &mut function, &given[method.index])
+        });
         // A generic definition's call gives its type parameters types.
         let function = if function.type_params.is_empty() {
             function
@@ -3809,6 +3815,7 @@ impl Checker<'_> {
         // What each call-only parameter is given: the state its calls take.
         let mut states: Vec<StateArg> = Vec::new();
         let mut given_args: Vec<crate::failure::GivenArg> = Vec::with_capacity(given.len());
+        let mut eager = None;
         for (param, given) in function.params.iter().zip(given) {
             let call_only = param.call_only();
             let mut state = StateArg::Unchanged;
@@ -3820,17 +3827,27 @@ impl Checker<'_> {
             };
             let (slot, mut fine, left_out) =
                 self.give(param, given, &mut spreads, call_only, &mut state);
+            let callback = ordered_method.filter(|method| method.index == slots.len());
+            let ordered_callback = callback.is_some()
+                && self
+                    .last_given
+                    .as_ref()
+                    .is_some_and(|given| self.ordered_argument(given));
+            if ordered_callback {
+                eager = callback;
+            }
+            let retained = provisional && callback.is_some() && !ordered_callback;
+            if retained && let (StateArg::Changes(changed), Some(at)) = (&state, given_span) {
+                self.report_retained_changes(changed, at);
+                fine = false;
+            }
             // A host runs a callable it is given by a request of its own, and
             // a primitive of the runtime, such as a list's `filter`, keeps it
             // to call later, so a change it made to its caller's bindings
             // could not come back.
             if let Some(provider) = callee_operation
                 && let (StateArg::Changes(changed), Some(at)) = (&state, given_span)
-                && !(ordered_method.is_some()
-                    && self
-                        .last_given
-                        .as_ref()
-                        .is_some_and(|given| self.ordered_argument(given)))
+                && !ordered_callback
             {
                 let names: Vec<String> = changed
                     .iter()
@@ -3869,7 +3886,7 @@ impl Checker<'_> {
                     .take()
                     .unwrap_or(crate::failure::GivenArg::Nothing),
             );
-            if call_only {
+            if call_only && !retained {
                 states.push(state);
             }
             ok &= fine;
@@ -3884,9 +3901,7 @@ impl Checker<'_> {
         }
         let mut function = function;
         let mut callee_node = callee.node.expect("checked above");
-        if let Some(method) = ordered_method
-            && self.ordered_argument(&given_args[method.index])
-        {
+        if let Some(method) = eager {
             let Some(node) = self.ordered_implementation(method, span) else {
                 return Typed::ERROR;
             };

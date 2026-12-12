@@ -173,6 +173,23 @@ the first item that fails the test. With an ordered test, `last` visits
 every item in order, even for a range. `sort` computes the keys in input
 order before sorting.
 
+An ordered lambda runs before the method returns, so its changes to your
+bindings are available immediately. Here the test sees `3` and stops.
+
+```gcsl
+let mut seen = []
+let small = [1, 2, 3, 4].takeWhile(n => {
+    print(n)
+    seen += [n]
+    n < 3
+})
+[seen, small]    # [[1, 2, 3], [1, 2]]
+```
+
+Changing a binding alone doesn't make a lambda ordered. Without the
+`print`, this `takeWhile` could keep the lambda to run later. The checker
+then rejects the change to `seen`.
+
 An ordered `map` or `filter` over an endless iterator never finishes. If
 you need only a prefix, use `take` before the ordered operation. If you
 store a method as a function, its declared parameter types apply.
