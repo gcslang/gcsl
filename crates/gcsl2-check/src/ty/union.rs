@@ -6,7 +6,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{Literal, NamedTy, ObjectTy, Origins, Ty, merge_origins, same_fields, same_member};
+use super::{
+    Literal, NamedTy, ObjectTy, Origins, Scalar, Ty, merge_origins, same_fields, same_member,
+};
 
 /// Small unions use direct comparisons to avoid the cost of an index.
 const INDEX_THRESHOLD: usize = 16;
@@ -30,7 +32,7 @@ impl Ty {
             }
         }
         let flat = join_implicit(flat);
-        if flat.len() >= INDEX_THRESHOLD && disjoint_records(&flat) {
+        if flat.len() >= INDEX_THRESHOLD && (disjoint_records(&flat) || disjoint_tuples(&flat)) {
             return Ty::Union(flat.into());
         }
         // Literals once each; other members compared with each other.
@@ -104,6 +106,21 @@ impl Ty {
     }
 }
 
+/// `object.entries()` produces key/value pairs. Distinct first items
+/// rule out a fit in either direction, whatever the value types.
+fn disjoint_tuples(members: &[Ty]) -> bool {
+    let mut keys = HashSet::new();
+    members.iter().all(|member| {
+        let Ty::Tuple(items) = member else {
+            return false;
+        };
+        items
+            .first()
+            .and_then(Scalar::of)
+            .is_some_and(|key| keys.insert(key))
+    })
+}
+
 /// If a named field has a different literal in every row, none of the
 /// records can absorb another. No sorting or origin merging is needed.
 /// Inspect columns in place. Check a candidate's earlier fields only
@@ -167,23 +184,6 @@ struct RecordRow {
     first: Option<usize>,
     /// The bucket of possible holders. Zero for an unpartitioned union.
     group: usize,
-}
-
-/// A scalar discriminant, including the single value `none`.
-#[derive(PartialEq, Eq, Hash)]
-enum Scalar<'a> {
-    Literal(&'a Literal),
-    None,
-}
-
-impl<'a> Scalar<'a> {
-    fn of(ty: &'a Ty) -> Option<Self> {
-        match ty {
-            Ty::Literal(value) => Some(Self::Literal(value)),
-            Ty::None => Some(Self::None),
-            _ => None,
-        }
-    }
 }
 
 /// Discriminants whose strict fitting is equality. Plain nested records
@@ -594,6 +594,24 @@ mod tests {
             .chain([spread, Ty::Int])
             .collect();
         assert_eq!(actual.members().as_ref(), expected);
+    }
+
+    #[test]
+    fn entry_pairs_keep_distinct_keys_and_check_repeated_and_wider_keys() {
+        let pair = |key, value| Ty::Tuple(Arc::from([key, object(&[("version", value)])]));
+        let mut rows: Vec<_> = (0..32).map(|i| pair(int(i), string("1"))).collect();
+        rows.push(pair(Ty::None, Ty::String));
+        assert_eq!(Ty::union(rows.clone()).members().as_ref(), rows);
+
+        rows.push(pair(int(3), Ty::String));
+        let kept = Ty::union(rows.clone());
+        assert_eq!(kept.members().len(), 33);
+        assert_eq!(kept.members().last(), rows.last());
+        rows.push(pair(Ty::Int, Ty::String));
+        assert_eq!(
+            Ty::union(rows).members().as_ref(),
+            &[pair(Ty::None, Ty::String), pair(Ty::Int, Ty::String)]
+        );
     }
 
     #[test]

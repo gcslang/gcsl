@@ -141,6 +141,24 @@ impl Literal {
     }
 }
 
+/// A single literal or `none`. Two of these types overlap exactly when
+/// their values agree, so they can also serve as keys in a lookup table.
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum Scalar<'a> {
+    Literal(&'a Literal),
+    None,
+}
+
+impl<'a> Scalar<'a> {
+    pub(crate) fn of(ty: &'a Ty) -> Option<Self> {
+        match ty {
+            Ty::Literal(value) => Some(Self::Literal(value)),
+            Ty::None => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
 /// What a type declaration declares.
 #[derive(Clone, Debug)]
 pub enum DefKind {
