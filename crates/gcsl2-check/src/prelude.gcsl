@@ -654,7 +654,7 @@ type Iterable<Item> = trait {
     }
 
     # Asks whether any item passes `test`. Stops at the first that does.
-    fn isAny(test: (Item): Bool): Bool {
+    fn isAny(test: (Item) -> Bool): Bool {
         for item in this {
             if test(item) { return true }
         }
@@ -662,7 +662,7 @@ type Iterable<Item> = trait {
     }
 
     # Asks whether every item passes `test`. Stops at the first that fails.
-    fn isAll(test: (Item): Bool): Bool {
+    fn isAll(test: (Item) -> Bool): Bool {
         for item in this {
             if not test(item) { return false }
         }
@@ -670,7 +670,7 @@ type Iterable<Item> = trait {
     }
 
     # Counts the items that pass `test`.
-    fn count(test: (Item): Bool): Int {
+    fn count(test: (Item) -> Bool): Int {
         let mut passed = 0
         for item in this {
             if test(item) { passed += 1 }
@@ -705,7 +705,7 @@ type Iterable<Item> = trait {
     }
 
     # Gives the position of the first item that passes `test`.
-    fn findIndex(test: (Item): Bool): Int? {
+    fn findIndex(test: (Item) -> Bool): Int? {
         for at, item in this {
             if test(item) { return at }
         }

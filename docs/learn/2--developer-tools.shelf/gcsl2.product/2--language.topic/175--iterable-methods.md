@@ -124,12 +124,18 @@ Keys of different types, such as `[1, "a"].sort()`, throw
 
 ## Doing something with each item
 
-`each(body)` runs `body` for each item, in order. It is the method for
-ordered work: the other methods take callables that are not ordered.
+`each(body)` runs `body` for each item, in order. Use it when you need
+the effects of the call and have no use for a result.
 
 ```gcsl
 ["zlib", "curl"].each(name => print(name))
 ```
+
+You can also give an ordered test to `count`, `isAny`, `isAll`, and
+`findIndex`. The method runs where you write it, even if you never use
+its result. It still stops as soon as it has the answer. For example,
+`isAny` stops after the first item that passes, while `count` tests
+every item.
 
 ## Lists only
 

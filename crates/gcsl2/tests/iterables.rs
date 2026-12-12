@@ -520,6 +520,37 @@ fn a_lambda_that_changes_bindings_is_refused_by_a_lazy_method_and_runs_in_an_eag
 }
 
 #[test]
+fn predicate_consumers_run_ordered_callbacks_in_place() {
+    let defs = r#"
+fn test(n: Int) -> Bool { if n == 3 { throw "third" }; n == 1 }
+let xs: List<Int> = [1, 2, 3]
+"#;
+    let shown = failure(&format!("{defs}let _unused = xs.count(test)\n1"));
+    assert!(shown.starts_with("error: third"), "{shown}");
+    assert_eq!(
+        value(&format!(
+            "{defs}[xs.isAny(test), xs.isAll(test), xs.findIndex(test)]"
+        )),
+        "[true, false, 0]"
+    );
+    let text = format!(
+        "{defs}let mut seen = []\nlet result = xs.count(n => {{ seen += [n]; test(n - 1) }})\n[seen, result]"
+    );
+    assert_eq!(value(&text), "[[1, 2, 3], 1]");
+}
+
+#[test]
+fn unordered_accumulators_still_leave_unused_work_alone() {
+    for call in [
+        "xs.fold(0, (_prev, n) => if n == 1 { throw \"one\" } else { n })",
+        "xs.reduce((_prev, n) => if n == 2 { throw \"two\" } else { n })",
+    ] {
+        let source = format!("let xs: List<Int> = [1, 2, 3]\n{call}");
+        assert_eq!(value(&source), "3");
+    }
+}
+
+#[test]
 fn each_runs_its_body_for_each_item_in_order_and_is_ordered_only_when_its_body_is() {
     assert_eq!(
         value(
