@@ -407,6 +407,11 @@ fn take<T>(source: Source<T>): T { source.first() }
 take(Counter{ 4 }) * 2    # 10
 ```
 
+An alias for a trait keeps its arguments. After
+`type Reader<T> = Source<T>`, a method call on a `Reader<T>` has the same
+result type as one on a `Source<T>`. This also holds when `Reader<T>`
+bounds a type parameter.
+
 ### Given out and taken in
 
 How a trait's members use a type parameter decides how its arguments fit.

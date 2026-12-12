@@ -6,6 +6,21 @@ use std::collections::HashMap;
 
 use super::{Branch, DeclId, DefKind, Ty};
 
+impl Ty {
+    /// Follow plain aliases, retaining a trait and its applied arguments.
+    /// A provisional declaration may still have a cycle to diagnose.
+    pub(crate) fn unfold_plain_aliases(&self) -> &Ty {
+        let mut ty = self;
+        while let Ty::Named(name) = ty
+            && matches!(name.def.kind, DefKind::Alias)
+            && name.def.recursion_checked()
+        {
+            ty = name.payload();
+        }
+        ty
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Proof {
     active: Vec<(DeclId, Vec<Ty>)>,
@@ -15,14 +30,8 @@ impl Proof {
     /// The receivers that can witness a direct trait bound. Never try to
     /// expand an arbitrary structure that contains the owner of this
     /// check, nor a provisional declaration whose heads are still unknown.
-    pub(super) fn receivers(&mut self, var: &DeclId, args: &[Ty], mut bound: &Ty) -> Option<Ty> {
-        while let Ty::Named(name) = bound
-            && matches!(name.def.kind, DefKind::Alias)
-            && name.def.recursion_checked()
-        {
-            bound = name.payload();
-        }
-        let Ty::Named(required) = bound else {
+    pub(super) fn receivers(&mut self, var: &DeclId, args: &[Ty], bound: &Ty) -> Option<Ty> {
+        let Ty::Named(required) = bound.unfold_plain_aliases() else {
             return None;
         };
         let shape = required.def.shape()?;

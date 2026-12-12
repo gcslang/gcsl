@@ -3565,13 +3565,24 @@ impl Checker<'_> {
     /// [`receiver_trait`](Self::receiver_trait) finds it, with the
     /// arguments it is given: `Iterable<Int>` for a `T: Iterable<Int>`.
     pub(crate) fn receiver_trait_use(&self, ty: &Ty) -> Option<(Arc<TypeDef>, Vec<Ty>)> {
-        let mut bound = ty.clone();
+        let mut bound = match ty {
+            Ty::Var(var) => var.bound(),
+            _ => ty.clone(),
+        };
+        let mut seen = HashSet::new();
         loop {
-            match &bound {
-                Ty::Var(var) => bound = var.bound(),
-                _ => {
+            match bound.unfold_plain_aliases() {
+                Ty::Var(var) => {
+                    // A malformed bound can lead through an identity
+                    // alias back to itself during declaration checking.
+                    if !seen.insert(var.id().clone()) {
+                        return None;
+                    }
+                    bound = var.bound();
+                }
+                named => {
                     return self
-                        .trait_of(&bound)
+                        .trait_of(named)
                         .map(|ty| (ty.def.clone(), ty.args.clone()));
                 }
             }

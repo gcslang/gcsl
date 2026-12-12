@@ -209,15 +209,12 @@ fn accepts(x: Any, t: Type) { x is t }
 
 #[test]
 fn a_recursive_impl_bound_requires_the_right_concrete_argument() {
-    for (bound, result) in [
-        ("Source<T>", "this.value.first()"),
-        ("Alias<T>", "this.value"),
-    ] {
+    for bound in ["Source<T>", "Alias<T>"] {
         let source = format!(
             r#"type Source<T> = trait {{ fn first(): T }}
 type Alias<T> = Source<T>
 type Box<T> = distinct {{ value: T }}
-impl<T: {bound}> Source<T> for Box<T> {{ fn first(): T {{ {result} }} }}
+impl<T: {bound}> Source<T> for Box<T> {{ fn first(): T {{ this.value.first() }} }}
 "#
         );
         check(
@@ -243,6 +240,52 @@ let x: Source<Int> = Box<Int>{{ value = 1 }}
                 assert!(result.diagnostics.iter().any(|d| d.is_error()), "{text}");
             }
         }
+    }
+}
+
+#[test]
+fn generic_aliases_keep_the_trait_argument_at_a_method_call() {
+    check(
+        "type Source<T> = trait { fn first(): T }
+type Alias<T> = Source<T>
+type Id<T> = T
+type Twice<T> = Id<Id<Alias<T>>>
+impl Source<Int> for Int { fn first(): Int { this } }
+fn from_bound<T: Twice<T>>(x: T): T { x.first() }
+fn from_alias<T>(x: Twice<T>): T { x.first() }
+fn dependent<T: Alias<Int>, U: Id<T>>(x: U): Int { x.first() }
+[from_bound<Int>(1), from_alias<Int>(2), dependent<Int, Int>(3)]",
+        "[1, 2, 3]",
+    );
+}
+
+#[test]
+fn bad_alias_receivers_keep_their_own_diagnostics() {
+    for (text, message) in [
+        (
+            "type A<T> = B<T>\ntype B<T> = A<T>\nfn read(x: A<Int>) { x.first() }\n1",
+            "defined as itself",
+        ),
+        (
+            "type Id<T> = T\nfn read<T: Id<U>, U: Id<T>>(x: T) { x.first() }\n1",
+            "refers back to itself",
+        ),
+        (
+            "type Grow<T> = Grow<List<T>>\nfn read(x: Grow<Int>) { x.first() }\n1",
+            "refers to itself",
+        ),
+        (
+            "type Visit<T> = (Visit<T>): T\nfn read(x: Visit<Int>) { x.first() }\n1",
+            "can only be called",
+        ),
+    ] {
+        let mut sources = SourceMap::new();
+        let result = run(&mut sources, "test.gcsl", text);
+        let report = render(&result.diagnostics, &sources, Color::Never);
+        assert!(
+            result.value.is_none() && report.contains(message),
+            "{text}\n{report}"
+        );
     }
 }
 
