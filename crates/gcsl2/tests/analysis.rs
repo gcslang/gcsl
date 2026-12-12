@@ -1406,6 +1406,34 @@ fn suggestions_see_prelude_files_that_are_only_loaded_for_tools() {
 }
 
 #[test]
+fn a_broken_alias_does_not_conflict_with_every_impl() {
+    for target in ["Missing", "distinct ,"] {
+        let source = format!(
+            "type Version = {target}\nimpl Comparable for Version {{ fn compare(_other: Version): Int {{ 0 }} }}\n1"
+        );
+        let a = module_with(&[(MOD, &source)], &Sequential);
+        let shown = render(&a.analysis.diagnostics, &a.sources, Color::Never);
+        assert!(shown.contains("there is no type"), "{shown}");
+        assert!(!shown.contains("two `impl`s"), "{shown}");
+    }
+    // Still compare valid receivers on either side of a broken one.
+    let a = module_with(
+        &[(
+            MOD,
+            "type Bad = Missing
+        type Show = trait { fn show(): Int }
+        impl Show for Int { fn show(): Int { 1 } }
+        impl Show for Bad { fn show(): Int { 2 } }
+        impl Show for Int { fn show(): Int { 3 } }
+        1",
+        )],
+        &Sequential,
+    );
+    let shown = render(&a.analysis.diagnostics, &a.sources, Color::Never);
+    assert_eq!(shown.matches("two `impl`s").count(), 1, "{shown}");
+}
+
+#[test]
 fn diagnostics_are_those_checking_gives() {
     let files = [
         (

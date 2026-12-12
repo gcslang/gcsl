@@ -1744,6 +1744,13 @@ impl Checker<'_> {
                 if !same_trait && !a.has_statics() && !b.has_statics() {
                     continue;
                 }
+                // An unresolved receiver fits every type during recovery.
+                // It isn't evidence of a conflict with each prelude impl.
+                if matches!(a.bounded.unfold(), Ty::Error)
+                    || matches!(b.bounded.unfold(), Ty::Error)
+                {
+                    continue;
+                }
                 if !may_overlap(&a.bounded, &b.bounded) {
                     continue;
                 }
