@@ -1099,6 +1099,11 @@ impl WeakLazy {
     pub(crate) fn upgrade(&self) -> Option<Lazy> {
         self.0.upgrade().map(Lazy)
     }
+
+    /// A hint for caches only. The count may change at any time.
+    pub(crate) fn shared(&self) -> bool {
+        self.0.strong_count() > 1
+    }
 }
 
 #[cfg(any(test, feature = "count-cells"))]

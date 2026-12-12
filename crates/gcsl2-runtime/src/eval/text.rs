@@ -3,8 +3,16 @@
 
 use std::sync::Arc;
 
-use super::{Machine, NodeId, NodeKind, Value};
-use crate::lazy::WeakLazy;
+use super::{Machine, NodeId, NodeKind, SlotRef, Value};
+use crate::lazy::{Lazy, WeakLazy};
+
+const MIN_BYTES: usize = 1024;
+
+#[derive(Default)]
+pub(super) struct Cache {
+    cursor: Cursor,
+    length: Length,
+}
 
 /// The start of the previous slice, a useful place to start finding the
 /// next one in a loop. Keep just one per running machine. A weak reference
@@ -18,14 +26,74 @@ pub(super) struct Cursor {
     byte: usize,
 }
 
+/// The prelude passes a fresh receiver to `stringLength` on every
+/// iteration. After a miss, look for a shared capture on the next
+/// iteration. Measuring another string must not evict a slice cursor.
+#[derive(Default)]
+enum Length {
+    #[default]
+    Empty,
+    Looking(usize),
+    Found(WeakLazy, Option<usize>),
+}
+
+impl Cache {
+    /// The byte length is only a filter. Recount the first time we
+    /// see a candidate and check its allocation on every reuse.
+    pub(super) fn observe(&mut self, slot: SlotRef, input: &Lazy) {
+        if let Length::Looking(bytes) = self.length
+            && slot.up != 0
+            && let Some(Value::String(text)) = input.computed()
+            && text.len() == bytes
+        {
+            self.length = Length::Found(input.downgrade(), None);
+        }
+    }
+
+    pub(super) fn measure(&mut self, text: &Arc<str>) -> usize {
+        if text.len() < MIN_BYTES {
+            return text.chars().count();
+        }
+        if self.cursor.matches(text) {
+            return self.cursor.len;
+        }
+        if let Length::Found(owner, length) = &mut self.length
+            && same(owner, text)
+        {
+            return *length.get_or_insert_with(|| text.chars().count());
+        }
+        self.length = Length::Looking(text.len());
+        text.chars().count()
+    }
+
+    /// Keep hints through repeated reads in one expression. When a
+    /// slot finishes, even a weak reference could prevent its recipe
+    /// from releasing a private input buffer.
+    pub(super) fn release_private(&mut self) {
+        if self
+            .cursor
+            .owner
+            .as_ref()
+            .is_some_and(|owner| !owner.shared())
+        {
+            self.cursor.owner = None;
+        }
+        if let Length::Found(owner, _) = &self.length
+            && !owner.shared()
+        {
+            self.length = Length::Empty;
+        }
+    }
+}
+
 impl Machine<'_> {
     pub(super) fn text_cursor(&mut self, source: NodeId, text: &Arc<str>) -> &mut Cursor {
         // Looking up a slot costs more than counting a small string.
-        let owner = if text.len() < 1024 {
+        let owner = if text.len() < MIN_BYTES {
             None
         } else {
-            if self.text.matches(text) {
-                return &mut self.text;
+            if self.text.cursor.matches(text) {
+                return &mut self.text.cursor;
             }
             match self.code().node(source).kind {
                 NodeKind::Load(slot) => Some(self.env().slot(self.program, slot).downgrade()),
@@ -36,30 +104,20 @@ impl Machine<'_> {
                 _ => None,
             }
         };
-        self.text = Cursor {
+        let cursor = &mut self.text.cursor;
+        *cursor = Cursor {
             owner,
             len: text.chars().count(),
-            scalar: 0,
-            byte: 0,
+            ..Cursor::default()
         };
-        debug_assert!(self.text.owner.is_none() || self.text.matches(text));
-        &mut self.text
+        debug_assert!(cursor.owner.is_none() || cursor.matches(text));
+        cursor
     }
 }
 
 impl Cursor {
     fn matches(&self, text: &Arc<str>) -> bool {
-        // The cell is set once. Compare the allocations while both are
-        // live so reuse of a previous string's address cannot match.
-        self.owner
-            .as_ref()
-            .and_then(WeakLazy::upgrade)
-            .is_some_and(|owner| {
-                matches!(
-                    owner.computed().map(Value::plain_ref),
-                    Some(Value::String(s)) if Arc::ptr_eq(s, text)
-                )
-            })
+        self.owner.as_ref().is_some_and(|owner| same(owner, text))
     }
 
     pub(super) fn slice(&mut self, text: Arc<str>, from: usize, to: usize) -> Arc<str> {
@@ -77,6 +135,17 @@ impl Cursor {
         let end = boundary(rest, self.len - from, to - from);
         Arc::from(&rest[..end])
     }
+}
+
+fn same(owner: &WeakLazy, text: &Arc<str>) -> bool {
+    // The cell is set once. Compare the allocations while both are
+    // live so reuse of a previous string's address cannot match.
+    owner.upgrade().is_some_and(|owner| {
+        matches!(
+            owner.computed().map(Value::plain_ref),
+            Some(Value::String(s)) if Arc::ptr_eq(s, text)
+        )
+    })
 }
 
 fn boundary(text: &str, len: usize, at: usize) -> usize {
@@ -101,7 +170,53 @@ fn boundary(text: &str, len: usize, at: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lazy::Lazy;
+    use crate::ir::Slot;
+
+    #[test]
+    fn lengths_match_live_allocations_not_byte_counts() {
+        let slot = SlotRef {
+            up: 1,
+            slot: Slot::new(0),
+        };
+        let ascii: Arc<str> = "a".repeat(4096).into();
+        let other: Arc<str> = "📦".repeat(1024).into();
+        let owner = Lazy::done(Value::String(other.clone()));
+        let mut cache = Cache::default();
+        assert_eq!(cache.measure(&ascii), 4096);
+        cache.observe(slot, &owner);
+        assert_eq!(cache.measure(&other), 1024);
+        assert!(matches!(cache.length, Length::Found(_, Some(1024))));
+        assert_eq!(cache.measure(&other), 1024);
+        assert_eq!(cache.measure(&ascii), 4096);
+        cache.observe(slot, &owner);
+        drop(owner);
+        assert_eq!(cache.measure(&other), 1024);
+        assert!(matches!(cache.length, Length::Looking(4096)));
+        assert_eq!(Arc::strong_count(&other), 1);
+        assert_eq!(Arc::weak_count(&other), 0);
+    }
+
+    #[test]
+    fn only_shared_text_hints_survive_a_fill() {
+        let text: Arc<str> = "a".repeat(1024).into();
+        let owner = Lazy::done(Value::String(text.clone()));
+        let shared = owner.clone();
+        let mut cache = Cache {
+            cursor: Cursor {
+                owner: Some(owner.downgrade()),
+                len: 1024,
+                ..Cursor::default()
+            },
+            length: Length::Found(owner.downgrade(), Some(1024)),
+        };
+        cache.release_private();
+        assert!(cache.cursor.matches(&text));
+        assert!(matches!(cache.length, Length::Found(_, _)));
+        drop(shared);
+        cache.release_private();
+        assert!(cache.cursor.owner.is_none());
+        assert!(matches!(cache.length, Length::Empty));
+    }
 
     #[test]
     fn a_cursor_follows_scalars_in_both_directions() {

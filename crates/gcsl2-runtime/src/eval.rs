@@ -1040,7 +1040,7 @@ pub(crate) struct Machine<'p> {
     run: RunId,
     tasks: Vec<Task>,
     values: Vec<Value>,
-    text: text::Cursor,
+    text: text::Cache,
     /// The slots the code being run can read, the current code's last.
     envs: Vec<Env>,
     /// How many calls are under way.
@@ -1131,7 +1131,7 @@ impl<'p> Machine<'p> {
             context,
             entry,
             line,
-            text: text::Cursor::default(),
+            text: text::Cache::default(),
             stopping: None,
             ahead: false,
             step: false,
@@ -1864,6 +1864,7 @@ impl<'p> Machine<'p> {
                     envs as usize,
                     "a value's work leaves the environments it found"
                 );
+                self.text.release_private();
                 let value = self.values.last().expect("a value was computed");
                 let (waited, deep) = lazy.fill(value.clone());
                 self.finished(waited);
@@ -3033,6 +3034,7 @@ impl<'p> Machine<'p> {
             NodeKind::Const(value) => self.values.push(value.clone()),
             NodeKind::Load(slot) => {
                 let lazy = self.env().slot(self.program, *slot).clone();
+                self.text.observe(*slot, &lazy);
                 self.force_at(&lazy, Some(code.node(id).span));
             }
             // Read as a slot is, so that what needed it, and a value that
@@ -3859,6 +3861,14 @@ impl<'p> Machine<'p> {
                 Ok(Value::Function(function.with_body(*body)))
             }
             NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
+            NodeKind::Builtin(crate::Builtin::StringLength, _) => {
+                let value = self.pop();
+                let Value::String(text) = value.plain_ref() else {
+                    unreachable!("the checker guarantees a string");
+                };
+                let len = self.text.measure(text);
+                Ok(Value::from(i64::try_from(len).expect("lengths fit an Int")))
+            }
             NodeKind::Builtin(builtin, _) if builtin.is_run_by_machine() => {
                 Ok(self.list_primitive(*builtin, 1, node.span))
             }
