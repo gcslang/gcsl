@@ -555,6 +555,17 @@ fn patterns_reach_a_list_only_as_far_as_their_items() {
 }
 
 #[test]
+fn an_exact_pattern_reaches_the_end_after_finding_a_surplus_item() {
+    let source = "let ys = (0..9).filter(i => i % 2 == 0)\nlet [a, b] = ys\n[a, b]";
+    assert!(failure(source).contains("the list has 5 items"));
+    let delayed = source.replace(
+        "i % 2 == 0",
+        r#"if i == 8 { throw "failed tail" } else { true }"#,
+    );
+    assert!(failure(&delayed).contains("error: failed tail"));
+}
+
+#[test]
 fn equality_compares_lengths_first() {
     // The lengths differ, so no item is compared.
     assert_eq!(

@@ -116,6 +116,8 @@ fn abandoning_a_request_does_not_complete_a_shared_container() {
 fn a_paused_list_rest_resumes_once_and_keeps_its_identity() {
     for (expression, expected) in [
         ("source", "[1, 2, 4]"),
+        ("source.len()", "3"),
+        ("source[-2..]", "[2, 4]"),
         ("source.map(x => x + 10)", "[11, 12, 14]"),
         ("source.skip(2).take(1)", "[4]"),
         ("source.chunk(2)", "[[1, 2], [4]]"),

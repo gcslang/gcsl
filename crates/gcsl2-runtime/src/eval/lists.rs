@@ -639,7 +639,13 @@ impl Machine<'_> {
         if cursor.reach(target).is_ok() {
             return false;
         }
-        self.tasks.push(Task::Apply(id));
+        // A finite seek may need another check. For example, an exact
+        // pattern that was too short now needs the actual list length.
+        self.tasks.push(if target == usize::MAX {
+            Task::ApplyReached(id)
+        } else {
+            Task::Apply(id)
+        });
         self.tasks.push(Task::Reach(cursor, target));
         true
     }

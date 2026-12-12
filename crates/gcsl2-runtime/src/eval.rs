@@ -371,6 +371,9 @@ enum Task {
     /// Apply a node's operation to its operands' values, which are on the
     /// top of the value stack.
     Apply(NodeId),
+    /// Apply after reaching the end of a list. The preceding `Reach`
+    /// finished the walk, so there is no need to seek the end again.
+    ApplyReached(NodeId),
     /// Finish an `And` or `Or` whose first operand's value is on the top of
     /// the value stack: push the result, or evaluate the second operand.
     Choose(NodeId),
@@ -1472,10 +1475,8 @@ impl<'p> Machine<'p> {
     fn step(&mut self, task: Task) -> Result<(), EvalError> {
         match task {
             Task::Eval(id) => self.eval(id),
-            Task::Apply(id) => {
-                if self.apply_waits(id) {
-                    return Ok(());
-                }
+            Task::Apply(id) if self.apply_waits(id) => {}
+            Task::Apply(id) | Task::ApplyReached(id) => {
                 let value = self.apply(id)?;
                 self.values.push(value);
             }
