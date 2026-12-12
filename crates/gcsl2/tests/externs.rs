@@ -279,6 +279,30 @@ fn checked(text: &str, apart: bool) -> Checked {
     checked
 }
 
+#[test]
+fn error_message_code_is_built_only_when_the_program_can_need_it() {
+    for apart in [false, true] {
+        for (text, needed) in [
+            ("1", false),
+            ("1 // 0", false),
+            ("fn twice(x: Int): Int { x * 2 }\ntwice(3)", false),
+            ("fn give(): Int { throw \"failed\" }\ngive", true),
+            (
+                "fn stop(): Never { abort Error::DivisionByZero{} }\nstop",
+                true,
+            ),
+            ("extern fn job(): Int throws Error::Message\njob", true),
+        ] {
+            let program = checked(text, apart).program.unwrap();
+            assert_eq!(
+                program.message_body().is_some(),
+                needed,
+                "{text}, apart={apart}"
+            );
+        }
+    }
+}
+
 /// Each operation node of the program, read from its debug form, which
 /// the IR gives no other way to walk: the operation's name, and the slots
 /// it reads, each as `up/slot`. A body's first slots are its inputs.

@@ -228,6 +228,20 @@ fn checking_a_file_runs_nothing() {
 }
 
 #[test]
+fn a_throw_in_an_imported_field_keeps_its_message_body() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/lib/a.gcsl",
+            "type Error::Missing = {}\nimpl Error for Error::Missing { fn message(): String { \"not found\" } }\nvalue = throw Error::Missing{}",
+        ),
+        ("/proj/main.gcsl", "import lib\nlib.value"),
+    ];
+    let rendered = failure(&files, "/proj/main.gcsl");
+    assert!(rendered.starts_with("error: not found"), "{rendered}");
+}
+
+#[test]
 fn files_of_a_directory_share_a_scope() {
     // `a` reads a field of `b`, and `b` calls a definition of `a`: in any
     // order.

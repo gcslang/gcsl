@@ -802,6 +802,24 @@ impl Checker<'_> {
         self.body_fails.truncate(count);
     }
 
+    /// Only explicit failures and host answers need message dispatch.
+    /// Check every linked part, including closures a host can call later.
+    /// Tools still record all the facts found while checking the methods.
+    pub(crate) fn needs_message(&self) -> bool {
+        self.recorder.is_some()
+            || self.builder.needs_message()
+            || self.linked.values().any(|(_, answer)| {
+                answer
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| body.part.needs_message())
+            })
+            || self
+                .linked_units
+                .values()
+                .any(|(unit, _)| unit.part.as_ref().is_some_and(|part| part.needs_message()))
+    }
+
     /// Makes the body that gives an error's message, with `message()`,
     /// for a failure nothing catches: one whose one input is the error.
     pub(crate) fn message_body(&mut self) {

@@ -466,6 +466,32 @@ fn throwing_a_caught_error_again_keeps_its_trace() {
 }
 
 #[test]
+fn skipping_message_dispatch_preserves_builtin_errors_and_checks_written_methods() {
+    for text in [
+        "1 // 0",
+        "try (1 // 0) catch e { else => throw e }",
+        "try (1 // 0) catch e { else => abort e }",
+    ] {
+        let rendered = failure(text);
+        assert!(
+            rendered.starts_with("error: division by zero"),
+            "{rendered}"
+        );
+    }
+    assert_eq!(
+        value("Error::DivisionByZero{}.message()"),
+        r#""division by zero""#
+    );
+    let rendered = failure(
+        "type Error::Bad = {}\nimpl Error for Error::Bad { fn message(): String { 123 } }\n1",
+    );
+    assert!(
+        rendered.contains("the result is declared as `String`"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn a_cause_is_shown_after_the_error() {
     insta::assert_snapshot!(failure(
         "type Error::NotFound = { path: String }\nimpl Error for Error::NotFound { fn message(): String { \"{this.path} was not found\" } }\nfn load(path: String): Int { throw Error::NotFound{ path = path } }\nfn config(): Int { try load(\"a.conf\") catch err { else => throw \"could not load the config\" from err } }\nc = config()"

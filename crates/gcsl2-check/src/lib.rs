@@ -1929,7 +1929,7 @@ impl Checker<'_> {
             self.builder.reopen_only(open);
             typed
         };
-        if self.diagnostics.error_count() == 0 {
+        if self.diagnostics.error_count() == 0 && self.needs_message() {
             self.message_body();
         }
         let facts = self.program_facts();

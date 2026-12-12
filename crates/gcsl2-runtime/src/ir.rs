@@ -2210,6 +2210,7 @@ impl Program {
 #[derive(Clone, Debug)]
 pub struct Part {
     fragment: Arc<Fragment>,
+    needs_message: bool,
     /// How many globals it reads, each a slot of a fragment built apart
     /// from it, numbered from zero in the order they were made.
     globals: usize,
@@ -2219,6 +2220,12 @@ pub struct Part {
 }
 
 impl Part {
+    /// Whether this part's own code can need the program's error message
+    /// body. Each part it refers to is checked separately.
+    pub fn needs_message(&self) -> bool {
+        self.needs_message
+    }
+
     /// The operations its own table holds, which its code refers to by
     /// their places there, with their types numbered in its own table of
     /// type declarations. A program that links it puts each in its own
@@ -2353,6 +2360,9 @@ pub struct ProgramBuilder {
     steps: std::collections::HashSet<NodeId>,
     error_family: Option<u64>,
     message: Option<BodyId>,
+    /// First node that can require `Error.message`, so restoring a trial
+    /// can clear the flag without scanning the remaining code.
+    first_message: Option<usize>,
 }
 
 impl Default for ProgramBuilder {
@@ -2376,6 +2386,7 @@ impl Default for ProgramBuilder {
             steps: std::collections::HashSet::new(),
             error_family: None,
             message: None,
+            first_message: None,
             properties: Vec::new(),
         }
     }
@@ -2452,6 +2463,8 @@ impl ProgramBuilder {
                 self.check_slot(*state);
             }
             NodeKind::Operation { op, inputs } => {
+                // A host can return an error or relay a failure.
+                self.first_message.get_or_insert(len);
                 assert!(
                     op.index() < self.operations.len(),
                     "an operation is added to the table first"
@@ -2459,6 +2472,9 @@ impl ProgramBuilder {
                 for slot in inputs {
                     self.check_slot(*slot);
                 }
+            }
+            NodeKind::Throw(..) | NodeKind::Abort(_) => {
+                self.first_message.get_or_insert(len);
             }
             NodeKind::Closure {
                 this: Some(this), ..
@@ -2607,6 +2623,14 @@ impl ProgramBuilder {
         self.error_family = Some(family);
     }
 
+    /// Whether this builder contains a throw, an abort or a host operation.
+    /// The runtime reports its own errors directly, even when they have
+    /// values a catch can inspect. Rethrowing one needs a message body.
+    /// This excludes separately linked [parts](Part).
+    pub fn needs_message(&self) -> bool {
+        self.first_message.is_some()
+    }
+
     /// Records the body that gives an error's message: one whose one input
     /// is the error.
     pub fn set_message_body(&mut self, body: BodyId) {
@@ -2727,6 +2751,7 @@ impl ProgramBuilder {
             chunk.truncate(checkpoint.nodes - (chunks - 1) * CHUNK);
         }
         self.node_bodies.truncate(checkpoint.nodes);
+        self.first_message = self.first_message.filter(|at| *at < checkpoint.nodes);
         self.fails.truncate(checkpoint.nodes);
         self.steps
             .retain(|node| (node.0 as usize) < checkpoint.nodes);
@@ -3199,6 +3224,7 @@ impl ProgramBuilder {
             return None;
         }
         let globals = std::mem::take(&mut self.globals).len();
+        let needs_message = self.needs_message();
         let Program {
             mut fragments,
             coercions,
@@ -3208,6 +3234,7 @@ impl ProgramBuilder {
         } = self.finish(root);
         Some(Part {
             fragment: fragments.pop()?,
+            needs_message,
             globals,
             coercions,
             types,
