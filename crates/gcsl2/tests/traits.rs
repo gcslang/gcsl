@@ -690,6 +690,53 @@ fn a_call_infers_a_trait_argument_through_an_impl() {
 }
 
 #[test]
+fn trait_inference_considers_every_member_of_a_wide_union_or_bound() {
+    use std::fmt::Write;
+
+    let mut source = String::from(
+        "type Source<Item> = trait { fn first(): Item }
+type Box<T> = distinct { value: T }
+impl<T> Source<T> for Box<T> { fn first(): T { this.value } }
+fn read<T>(source: Source<T>): T { source.first() }
+",
+    );
+    // A chain of groups keeps the first alternatives behind several
+    // aliases. The last alternative cannot stand in for any of them.
+    for group in 0..16 {
+        write!(source, "type Cases{group} = ").unwrap();
+        if group > 0 {
+            write!(source, "Cases{} | ", group - 1).unwrap();
+        }
+        let start = 16 * group + 1;
+        let cases: Vec<_> = (start..start + 16).map(|n| format!("Box<{n}>")).collect();
+        writeln!(source, "{}", cases.join(" | ")).unwrap();
+    }
+    source.push_str(
+        "fn direct(x: Cases15) { read(x) }
+fn through<T: Cases15>(x: T) { read(x) }
+let one = Box<1>{ value = 1 }
+let t = typeof direct(one)
+let bounded = typeof through(one)
+[direct(one), through(one), 1 is t, 129 is t, 256 is t, 257 is t, t == bounded]",
+    );
+    assert_eq!(value(&source), "[1, 1, true, true, true, false, true]");
+}
+
+#[test]
+fn trait_inference_keeps_a_type_parameters_own_trait_arguments() {
+    assert_eq!(
+        value(
+            "type Source<Item> = trait { fn first(): Item }
+impl Source<Int> for Int { fn first(): Int { this } }
+fn read<T>(source: Source<T>): T { source.first() }
+fn through<T: Source<T>>(x: T): T { read(x) }
+through(7)"
+        ),
+        "7"
+    );
+}
+
+#[test]
 fn impls_that_differ_in_an_input_are_chosen_by_the_argument() {
     values(&[
         (&format!("{GENERIC}box().put(1)"), "\"an Int, 1\""),

@@ -604,18 +604,23 @@ fn unify_through_impls(
     let mut any = false;
     // A use of the same trait gives its arguments as they are: its members
     // would give those of every `impl` that might make a value one.
-    let mut pending: Vec<Ty> = match arg {
-        Ty::Named(given) if given.def.id() == trait_use.def.id() => vec![arg.clone()],
-        _ => arg.members().to_vec(),
+    let add_members = |ty: &Ty, pending: &mut Vec<Ty>| match ty {
+        Ty::Named(given) if given.def.id() == trait_use.def.id() => pending.push(ty.clone()),
+        _ => pending.extend_from_slice(&ty.members()),
     };
-    let mut seen = 0;
+    let mut pending = Vec::new();
+    add_members(arg, &mut pending);
+    // Only following a type parameter's bound can add new work here.
+    // Visit each parameter once, without cutting off a wide union.
+    let mut followed = Vec::new();
     while let Some(member) = pending.pop() {
-        seen += 1;
-        if seen > 64 {
-            break;
-        }
         match &member {
-            Ty::Var(var) => pending.push(var.bound()),
+            Ty::Var(var) => {
+                if !followed.iter().any(|other| Arc::ptr_eq(other, var)) {
+                    followed.push(var.clone());
+                    add_members(&var.bound(), &mut pending);
+                }
+            }
             Ty::Named(given) if given.def.id() == trait_use.def.id() => {
                 for (mine, theirs) in trait_use.args.iter().zip(&given.args) {
                     unify_in(mine, theirs, vars, found, at, path);
