@@ -92,6 +92,7 @@
 //! the step was written first. An abort waits for nothing.
 
 mod explain;
+mod fold;
 mod host;
 mod inspect;
 mod inspect_types;
@@ -100,6 +101,7 @@ mod lists;
 mod testing;
 mod text;
 
+pub(crate) use fold::Fold;
 use testing::TypeTesting;
 pub(crate) use testing::computed_fits;
 
@@ -323,6 +325,8 @@ enum Task {
     Rethrow(Arc<EvalError>, Context),
     /// Push a lazy value, after computing it if it has not been.
     Force(Lazy),
+    /// Run the arithmetic updates after computing the initial value.
+    Fold(Arc<Fold>),
     /// Check an answer given as a handle after its own value is known.
     TestHandleAnswer(OpId, Span),
     /// Record on the line that issued it that the pending result of ordered
@@ -1807,6 +1811,11 @@ impl<'p> Machine<'p> {
                 }
             }
             Task::Force(lazy) => self.force(&lazy),
+            Task::Fold(plan) => {
+                let initial = int(self.pop());
+                self.values
+                    .push(plan.run(self.program.fragment(plan.fragment), initial)?);
+            }
             Task::EndEntry(entry) => {
                 let steps = entry.take();
                 if steps.is_empty() {
@@ -2396,11 +2405,17 @@ impl<'p> Machine<'p> {
         };
         let program = self.program;
         let env = self.env();
-        let carried = node
+        let mut carried: Vec<_> = node
             .initial
             .iter()
             .map(|slot| env.slot(program, *slot).clone())
             .collect();
+        if let Some(plan) = Fold::plan(env.fragment, self.code(), node, &items) {
+            let initial = carried.pop().expect("one accumulator");
+            let fails = self.code().body(node.body).slot_fails(plan.slot);
+            carried.push(Lazy::fold(plan, initial, self.context.clone(), fails));
+            return self.loop_result(node, carried, Vec::new(), None);
+        }
         let outer = self
             .code()
             .body(node.body)
@@ -2571,13 +2586,22 @@ impl<'p> Machine<'p> {
         let NodeKind::Loop(node) = &self.code().node(looping.id).kind else {
             unreachable!("only a loop finishes");
         };
-        let mut fields = looping.carried;
+        self.loop_result(node, looping.carried, looping.collected, looping.returned);
+    }
+
+    fn loop_result(
+        &mut self,
+        node: &crate::ir::LoopNode,
+        mut fields: Vec<Lazy>,
+        collected: Vec<Lazy>,
+        returned: Option<Lazy>,
+    ) {
         if node.collect {
-            fields.push(Lazy::done(Value::List(List::new(looping.collected))));
+            fields.push(Lazy::done(Value::List(List::new(collected))));
         }
         if node.returns {
-            fields.push(Lazy::done(Value::Bool(looping.returned.is_some())));
-            fields.push(looping.returned.unwrap_or_else(|| Lazy::done(Value::None)));
+            fields.push(Lazy::done(Value::Bool(returned.is_some())));
+            fields.push(returned.unwrap_or_else(|| Lazy::done(Value::None)));
         }
         let names: Vec<FieldName> = (0..fields.len())
             .map(|index| {
@@ -2708,6 +2732,16 @@ impl<'p> Machine<'p> {
                 self.begin_computing(lazy, need);
                 self.tasks
                     .push(Task::Rest(Box::new(lists::RestWork::new(making))));
+            }
+            State::Fold { plan, source } => {
+                let initial = source.take().expect("a reduction starts with a value");
+                let plan = plan.clone();
+                *state = State::running(plan.span, self.run);
+                drop(state);
+                self.begin_computing(lazy, need);
+                let read = plan.read;
+                self.tasks.push(Task::Fold(plan));
+                self.tasks.push(Task::Resume(initial, Some(read), false));
             }
             State::Pending {
                 fragment,
@@ -4003,14 +4037,7 @@ impl<'p> Machine<'p> {
             &NodeKind::Arith(op, kind, _, rhs) => {
                 let right = self.pop();
                 let left = self.pop();
-                arith(op, kind, left, right).map_err(|error| {
-                    // Point at the operand at fault where there is one.
-                    let at = match error {
-                        ArithError::DivisionByZero | ArithError::NegativeIntExponent => rhs,
-                        _ => id,
-                    };
-                    fail(error, at)
-                })
+                arith(op, kind, left, right).map_err(|error| arithmetic_error(code, error, id, rhs))
             }
             &NodeKind::Compare(op, kind, _, _) => {
                 let right = self.pop();
@@ -5410,6 +5437,27 @@ fn float(value: Value) -> Float {
     }
 }
 
+fn arithmetic_error(code: &Fragment, kind: ArithError, id: NodeId, rhs: NodeId) -> EvalError {
+    // Point at the operand at fault where there is one.
+    let at = match kind {
+        ArithError::DivisionByZero | ArithError::NegativeIntExponent => rhs,
+        _ => id,
+    };
+    EvalError::new(kind.into(), code.node(at).span)
+}
+
+fn int_arith(op: ArithOp, a: &Int, b: &Int) -> Result<Int, ArithError> {
+    match op {
+        ArithOp::Add => a.add(b),
+        ArithOp::Sub => a.sub(b),
+        ArithOp::Mul => a.mul(b),
+        ArithOp::FloorDiv => a.floor_div(b),
+        ArithOp::Rem => a.rem(b),
+        ArithOp::Pow => a.pow(b),
+        ArithOp::Div => unreachable!("true division gives a float"),
+    }
+}
+
 fn arith(op: ArithOp, kind: NumKind, left: Value, right: Value) -> Result<Value, ArithError> {
     if kind == NumKind::Int {
         let (a, b) = (int(left), int(right));
@@ -5419,16 +5467,7 @@ fn arith(op: ArithOp, kind: NumKind, left: Value, right: Value) -> Result<Value,
                 Float::new(quotient).expect("division gives a finite float"),
             ));
         }
-        let result = match op {
-            ArithOp::Add => a.add(&b),
-            ArithOp::Sub => a.sub(&b),
-            ArithOp::Mul => a.mul(&b),
-            ArithOp::FloorDiv => a.floor_div(&b),
-            ArithOp::Rem => a.rem(&b),
-            ArithOp::Pow => a.pow(&b),
-            ArithOp::Div => unreachable!("handled above"),
-        };
-        return result.map(Value::Int);
+        return int_arith(op, &a, &b).map(Value::Int);
     }
     let (a, b) = (float(left), float(right));
     let result = match op {

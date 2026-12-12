@@ -81,6 +81,7 @@ static GRAPHS: AtomicU64 = AtomicU64::new(0);
 struct Recipe {
     hash: Fingerprint,
     inputs: Vec<(Lazy, Need)>,
+    fold: Option<Arc<crate::eval::Fold>>,
 }
 
 #[allow(
@@ -94,6 +95,7 @@ enum Source {
 
 struct Frame {
     hash: Fingerprint,
+    fold: Option<Arc<crate::eval::Fold>>,
     next: std::vec::IntoIter<(Lazy, Need)>,
     cache: Option<(Lazy, Need)>,
 }
@@ -102,8 +104,17 @@ impl Frame {
     fn new(recipe: Recipe, cache: Option<(Lazy, Need)>) -> Self {
         Self {
             hash: recipe.hash,
+            fold: recipe.fold,
             next: recipe.inputs.into_iter(),
             cache,
+        }
+    }
+
+    fn accept(&mut self, identities: &ValueIdentities, input: Hash) {
+        if let Some(plan) = self.fold.take() {
+            self.hash = identities.fold_steps(&plan, input);
+        } else {
+            self.hash.write_hash(&input);
         }
     }
 }
@@ -116,6 +127,7 @@ impl Recipe {
         Self {
             hash,
             inputs: Vec::new(),
+            fold: None,
         }
     }
 
@@ -268,6 +280,10 @@ impl ValueIdentities {
         }
         let kept = match &**state {
             State::Entry => Kept::Entry,
+            State::Fold { plan, source } => Kept::Other(Box::new(State::Fold {
+                plan: plan.clone(),
+                source: source.clone(),
+            })),
             State::Pending {
                 fragment,
                 body,
@@ -419,7 +435,7 @@ impl ValueIdentities {
                     .source(&child, need)
                     .expect("the requested part was prepared")
                 {
-                    Source::Known(hash) => current.hash.write_hash(&hash),
+                    Source::Known(hash) => current.accept(self, hash),
                     Source::Read(recipe) => {
                         stack.push(current);
                         current = Frame::new(recipe, Some((child, need)));
@@ -434,7 +450,7 @@ impl ValueIdentities {
                     return hash;
                 };
                 current = parent;
-                current.hash.write_hash(&hash);
+                current.accept(self, hash);
             }
         }
     }
@@ -510,9 +526,38 @@ impl ValueIdentities {
         recipe
     }
 
+    /// Recreate exactly the identity of each pending slot, including the
+    /// item only if the expression reads it. The walk has already hashed
+    /// the initial value, so nested loops do not recurse or hold locks.
+    fn fold_steps(&self, plan: &crate::eval::Fold, mut previous: Hash) -> Fingerprint {
+        let body = self.program.fragment(plan.fragment).body(plan.body);
+        let inputs = body.captures(plan.slot).len();
+        // The input slots are sorted. The item comes before the accumulator.
+        debug_assert!(inputs == 1 || inputs == 2);
+        for item in plan.items.clone() {
+            let mut step = self.slot_prefix(plan.fragment, plan.body, plan.slot, inputs);
+            if inputs == 2 {
+                let value = self.contents(&Value::from(item), Need::Lazy);
+                step.hash.write_hash(&value.hash.finish());
+            }
+            step.hash.write_hash(&previous);
+            if item == *plan.items.end() {
+                return step.hash;
+            }
+            previous = step.hash.finish();
+        }
+        unreachable!("an empty loop keeps its original value")
+    }
+
     fn origin(&self, value: &Lazy, state: &State) -> Recipe {
         match state {
             State::Entry => self.entry(),
+            State::Fold { plan, source } => {
+                let mut recipe = Recipe::new(b'P');
+                recipe.input(source.as_ref().expect("a reduction has an initial value"));
+                recipe.fold = Some(plan.clone());
+                recipe
+            }
             State::Pending {
                 fragment,
                 body,

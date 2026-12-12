@@ -413,7 +413,8 @@ impl Graph {
                 let mut running = None;
                 match &*value.lock() {
                     crate::lazy::State::Pending { env, .. } => values.extend(env.iter().cloned()),
-                    crate::lazy::State::Coerce { source, .. } => {
+                    crate::lazy::State::Coerce { source, .. }
+                    | crate::lazy::State::Fold { source, .. } => {
                         values.extend(source.iter().cloned())
                     }
                     crate::lazy::State::Bind { source, object, .. } => {

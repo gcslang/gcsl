@@ -317,7 +317,7 @@ impl State {
     fn inputs_depth(&self) -> u32 {
         match self {
             State::Pending { env, .. } => deepest(env.iter()),
-            State::Coerce { source, .. } => deepest(source.iter()),
+            State::Coerce { source, .. } | State::Fold { source, .. } => deepest(source.iter()),
             State::Call {
                 function, inputs, ..
             } => deepest(
@@ -421,6 +421,12 @@ struct Cell {
 pub(crate) enum State {
     /// The result of the loaded file.
     Entry,
+    /// The final carried value of a range reduction. Its source is the
+    /// initial value, which can itself be pending.
+    Fold {
+        plan: Arc<crate::eval::Fold>,
+        source: Option<Lazy>,
+    },
     /// Not computed: slot `slot` of a run of body `body` of `fragment`,
     /// whose initializer computes it reading `env`, the lazy values of the
     /// slots the initializer can read, in the order the body's captures
@@ -520,7 +526,9 @@ impl State {
         let mut taken = Vec::new();
         match self {
             State::Pending { env, .. } => taken.extend(env.take()),
-            State::Coerce { source, .. } => taken.extend(source.take()),
+            State::Coerce { source, .. } | State::Fold { source, .. } => {
+                taken.extend(source.take())
+            }
             State::Call { inputs, .. } => {
                 taken.extend(std::mem::take(inputs).into_iter().flatten());
             }
@@ -548,7 +556,9 @@ impl Drop for State {
     fn drop(&mut self) {
         match self {
             State::Pending { env, .. } => dismantle(env.take()),
-            State::Coerce { source, .. } => dismantle(source.take().into_iter().collect()),
+            State::Coerce { source, .. } | State::Fold { source, .. } => {
+                dismantle(source.take().into_iter().collect())
+            }
             State::Call { inputs, .. } => {
                 dismantle(std::mem::take(inputs).into_iter().flatten().collect());
             }
@@ -698,6 +708,22 @@ impl Lazy {
         } else {
             Self::new(state, context, fails)
         }
+    }
+
+    pub(crate) fn fold(
+        plan: crate::eval::Fold,
+        source: Self,
+        context: Context,
+        fails: bool,
+    ) -> Self {
+        Self::new(
+            State::Fold {
+                plan: Arc::new(plan),
+                source: Some(source),
+            },
+            context,
+            fails,
+        )
     }
 
     /// A value that stands in for an argument left out, until the default
@@ -1142,6 +1168,7 @@ impl fmt::Debug for Lazy {
             Ok(State::Entry) => f.write_str("Lazy(entry)"),
             Ok(State::Done) => f.write_str("Lazy(done)"),
             Ok(State::Pending { slot, .. }) => write!(f, "Lazy(pending {slot:?})"),
+            Ok(State::Fold { .. }) => f.write_str("Lazy(folding)"),
             Ok(State::Coerce { .. }) => f.write_str("Lazy(converting)"),
             Ok(State::Call { .. }) => f.write_str("Lazy(call)"),
             Ok(State::HostCall { .. }) => f.write_str("Lazy(host call)"),
@@ -1181,7 +1208,9 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
         let state = &mut locked.state;
         match state {
             State::Pending { env, .. } => values.extend(env.take()),
-            State::Coerce { source, .. } => values.extend(source.take()),
+            State::Coerce { source, .. } | State::Fold { source, .. } => {
+                values.extend(source.take())
+            }
             State::Call { inputs, .. } => {
                 values.extend(std::mem::take(inputs).into_iter().flatten())
             }

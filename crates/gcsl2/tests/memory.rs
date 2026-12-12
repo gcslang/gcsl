@@ -113,6 +113,21 @@ fn a_loop_keeps_only_what_is_still_needed() {
 }
 
 #[test]
+fn range_arithmetic_keeps_one_recipe_for_the_reduction() {
+    // Nothing reads the accumulator until after the loop. Keeping a
+    // separate lazy addition and item per iteration costs space even
+    // though the whole chain can be described by its bounds and body.
+    for term in ["_i", "_i % 97", "1"] {
+        let program =
+            |n| format!("let mut total = 0\nfor _i in 0..{n} {{ total += {term} }}\ntotal");
+        let (small, _) = measure(&program(100));
+        let (large, left) = measure(&program(100_000));
+        assert!(large <= small + KEPT, "{term} kept {small} then {large}");
+        assert_eq!(left, 0);
+    }
+}
+
+#[test]
 fn an_iteration_frees_what_its_collected_values_do_not_need() {
     // Each item keeps only the slots its value reads: `{ v = b }` needs `b`,
     // which needs `a` and `i`, but not `unused`.
