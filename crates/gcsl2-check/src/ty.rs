@@ -1523,9 +1523,10 @@ struct RecordGroup {
     wider: Vec<usize>,
 }
 
-/// Two literal rows can absorb one another only if their fields and values
-/// agree in any order. Keep the first such row. With many wider records,
-/// also partition the search by the fields that are *always* literal.
+/// Two literal records can absorb one another only if their fields and
+/// values agree in any order. Literal tuples require the same order.
+/// Keep the first such member. With many wider records, also partition
+/// the search by the fields that are *always* discriminants.
 #[derive(Default)]
 struct RecordIndex {
     rows: Vec<RecordRow>,
@@ -1537,20 +1538,90 @@ struct RecordRow {
     group: usize,
 }
 
+/// Discriminants whose strict fitting is equality. Plain nested records
+/// ignore field order, tuples keep item order. Inspect only one level of
+/// small composite fields so repeated references to a large shared type
+/// don't expand it into a key for every row.
+#[derive(PartialEq, Eq, Hash)]
+enum Discriminant<'a> {
+    Scalar(Option<&'a Literal>),
+    Record(Vec<(&'a str, Option<&'a Literal>)>),
+    Tuple(Vec<Option<&'a Literal>>),
+    Ignored,
+}
+
+impl ObjectTy {
+    /// Equal receivers have the same field order and discriminants.
+    /// Full equality in each bucket resolves wider fields, definitions
+    /// and the order of nested fields.
+    pub(crate) fn receiver_key(&self) -> impl Eq + std::hash::Hash + '_ {
+        self.fields
+            .iter()
+            .map(|(name, ty)| (name, Discriminant::of(ty).unwrap_or(Discriminant::Ignored)))
+            .collect::<Vec<_>>()
+    }
+}
+
+impl<'a> Discriminant<'a> {
+    fn of(ty: &'a Ty) -> Option<Self> {
+        const MAX_ITEMS: usize = 32;
+        fn scalar(ty: &Ty) -> Option<Option<&Literal>> {
+            match ty {
+                Ty::Literal(value) => Some(Some(value)),
+                Ty::None => Some(None),
+                _ => None,
+            }
+        }
+        match ty {
+            Ty::Object(row)
+                if row.is_plain()
+                    && row.definitions.is_empty()
+                    && row.fields.len() <= MAX_ITEMS =>
+            {
+                let mut fields = Vec::with_capacity(row.fields.len());
+                for (name, ty) in &row.fields {
+                    fields.push((&**name, scalar(ty)?));
+                }
+                sort_record(&mut fields)?;
+                Some(Self::Record(fields))
+            }
+            Ty::Tuple(items) if items.len() <= MAX_ITEMS => Some(Self::Tuple(
+                items.iter().map(scalar).collect::<Option<_>>()?,
+            )),
+            _ => scalar(ty).map(Self::Scalar),
+        }
+    }
+}
+
+/// A repeated field name prevents inferring equal shapes from strict
+/// fitting, since lookup resolves it to the first occurrence.
+fn sort_record<T>(fields: &mut [(&str, T)]) -> Option<()> {
+    fields.sort_unstable_by_key(|&(name, _)| name);
+    (!fields.windows(2).any(|pair| pair[0].0 == pair[1].0)).then_some(())
+}
+
 impl RecordIndex {
     fn new(members: &[(usize, Ty)]) -> Self {
-        if members.len() < 16 || !members.iter().any(|(_, ty)| matches!(ty, Ty::Object(_))) {
+        if members.len() < 16
+            || !members
+                .iter()
+                .any(|(_, ty)| matches!(ty, Ty::Object(_) | Ty::Tuple(_)))
+        {
             return Self::default();
         }
         let mut exact = HashMap::new();
+        let mut tuples = HashMap::new();
         let mut rows = Vec::with_capacity(members.len());
         let mut wider = 0;
         for (i, (_, ty)) in members.iter().enumerate() {
-            let first = Self::key(ty, None).map(|key| *exact.entry(key).or_insert(i));
+            let first = match ty {
+                Ty::Tuple(_) => Discriminant::of(ty).map(|key| *tuples.entry(key).or_insert(i)),
+                _ => Self::key(ty, None).map(|key| *exact.entry(key).or_insert(i)),
+            };
             wider += usize::from(first.is_none());
             rows.push(RecordRow { first, group: 0 });
         }
-        drop(exact);
+        drop((exact, tuples));
         if wider >= 16
             && let Some(ids) = Self::partition(members)
         {
@@ -1578,41 +1649,40 @@ impl RecordIndex {
     fn key<'a>(
         ty: &'a Ty,
         mask: Option<&HashSet<&str>>,
-    ) -> Option<Vec<(&'a str, Option<&'a Literal>)>> {
+    ) -> Option<Vec<(&'a str, Discriminant<'a>)>> {
         let Ty::Object(row) = ty else { return None };
         if !row.is_plain() || (mask.is_none() && !row.definitions.is_empty()) {
             return None;
         }
         let mut key = Vec::with_capacity(row.fields.len());
         for (name, ty) in &row.fields {
-            let value = match ty {
-                _ if mask.is_some_and(|wide| wide.contains(&**name)) => None,
-                Ty::Literal(value) => Some(value),
-                Ty::None => None,
-                _ => return None,
+            let value = if mask.is_some_and(|wide| wide.contains(&**name)) {
+                Discriminant::Ignored
+            } else {
+                Discriminant::of(ty)?
             };
             key.push((&**name, value));
         }
-        key.sort_unstable_by_key(|&(name, _)| name);
-        if key.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            return None;
-        }
+        sort_record(&mut key)?;
         Some(key)
     }
 
     /// Strict fitting between plain records requires the same field names.
-    /// For a name that holds only literals, the values must agree as well.
+    /// For a name that holds only discriminants, these must agree as well.
     /// Disregard a column as soon as *any* row has a wider type there. Even
     /// an alias, an error or a nested object can then use ordinary fitting.
     fn partition(members: &[(usize, Ty)]) -> Option<Vec<usize>> {
         let mut wide = HashSet::new();
         for (_, ty) in members {
+            if matches!(ty, Ty::None) {
+                continue;
+            }
             let Ty::Object(row) = ty else { return None };
             if !row.is_plain() {
                 return None;
             }
             for (name, value) in &row.fields {
-                if !matches!(value, Ty::Literal(_) | Ty::None) {
+                if Discriminant::of(value).is_none() {
                     wide.insert(&**name);
                 }
             }
@@ -1620,7 +1690,11 @@ impl RecordIndex {
         let mut by_key = HashMap::new();
         let mut group = Vec::with_capacity(members.len());
         for (_, ty) in members {
-            let key = Self::key(ty, Some(&wide))?;
+            // Neither a plain object nor `none` can absorb the other.
+            let key = match ty {
+                Ty::None => None,
+                _ => Some(Self::key(ty, Some(&wide))?),
+            };
             let next = by_key.len();
             group.push(*by_key.entry(key).or_insert(next));
         }
@@ -3795,6 +3869,60 @@ mod tests {
         ]);
         rows.push(Ty::String);
         check_record_index(rows);
+    }
+
+    #[test]
+    fn short_literal_tuples_keep_order_and_check_wider_holders() {
+        let mut rows = Vec::new();
+        for i in 0..8 {
+            rows.push(Ty::Tuple(vec![int(i), Ty::None].into()));
+            rows.push(Ty::Tuple(vec![Ty::None, int(i)].into()));
+        }
+        rows.extend_from_within(0..4);
+        assert_eq!(Ty::union(rows.clone()).members().as_ref(), &rows[..16]);
+        rows.extend([
+            Ty::Tuple(vec![Ty::Int, Ty::None].into()),
+            Ty::Tuple(vec![int(1); 33].into()),
+            Ty::List(Arc::new(Ty::Int)),
+            Ty::Tuple(vec![Ty::None, Ty::Int].into()),
+        ]);
+        check_record_index(rows);
+    }
+
+    #[test]
+    fn nested_record_and_tuple_discriminants_follow_strict_fitting() {
+        let mut rows = vec![Ty::None];
+        for n in 0..4 {
+            let tag = int(n);
+            for key in [
+                object(&[("id", tag.clone()), ("note", Ty::None)]),
+                object(&[("note", Ty::None), ("id", tag.clone())]),
+                Ty::Tuple(vec![tag.clone(), Ty::None].into()),
+                Ty::Tuple(vec![Ty::None, tag].into()),
+            ] {
+                for metadata in [Ty::Int, int(1)] {
+                    rows.push(object(&[("kind", key.clone()), ("metadata", metadata)]));
+                }
+            }
+        }
+        let members: Vec<_> = rows.iter().cloned().enumerate().collect();
+        assert_eq!(RecordIndex::new(&members).groups.len(), 13);
+        check_record_index(rows.clone());
+        // A wider key can absorb several records or tuples. Large or
+        // deeper keys need the same conservative search.
+        for key in [
+            object(&[("id", Ty::Int), ("note", Ty::None)]),
+            Ty::List(Arc::new(Ty::Any)),
+            Ty::Tuple(vec![int(0); 33].into()),
+            Ty::Tuple(vec![object(&[("x", int(1))])].into()),
+            object(&[("id", int(1)), ("id", int(1))]),
+        ] {
+            let mut mixed = rows.clone();
+            mixed.push(object(&[("kind", key), ("metadata", Ty::Int)]));
+            let members: Vec<_> = mixed.iter().cloned().enumerate().collect();
+            assert_eq!(RecordIndex::new(&members).groups.len(), 2);
+            check_record_index(mixed);
+        }
     }
 
     #[test]

@@ -5636,21 +5636,6 @@ fn found_by_value(ty: &Ty) -> bool {
     })
 }
 
-/// Equal rows have the same field order and literal values. Remaining
-/// types and definitions still need an equality check within each bucket.
-fn receiver_key(row: &crate::ty::ObjectTy) -> Vec<(&str, Option<&Literal>)> {
-    row.fields()
-        .iter()
-        .map(|(name, ty)| {
-            let literal = match ty {
-                Ty::Literal(value) => Some(value),
-                _ => None,
-            };
-            (&**name, literal)
-        })
-        .collect()
-}
-
 /// The members of `ty` a method is found for: those of a union, with
 /// aliases, traits and type parameters taken as what they stand for.
 fn receiver_members(ty: &Ty) -> Vec<Ty> {
@@ -5678,7 +5663,7 @@ fn receiver_members(ty: &Ty) -> Vec<Ty> {
                     let fresh = match other {
                         Ty::Literal(value) if index => literals.insert(value),
                         Ty::Object(row) if index => {
-                            let bucket = rows.entry(receiver_key(row)).or_insert_with(Vec::new);
+                            let bucket = rows.entry(row.receiver_key()).or_insert_with(Vec::new);
                             if bucket.contains(&row) {
                                 false
                             } else {
