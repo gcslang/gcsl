@@ -325,6 +325,36 @@ fn type_arguments_are_inferred_or_written() {
 }
 
 #[test]
+fn comparing_generic_aliases_keeps_the_arguments_on_both_sides() {
+    let types = "type Box<T> = { value: T }
+type Pair<T, U> = { a: Box<T>; b: Box<U> }
+";
+    for (function, reason) in [
+        (
+            "fn convert(x: Pair<Int, Int>): Pair<Float, String> { x }",
+            "the result is declared as",
+        ),
+        (
+            "fn same(x: Pair<Int, Int>, y: Pair<Float, String>) { x == y }",
+            "cannot compare",
+        ),
+        (
+            "fn same(x: Pair<Int, String>, y: Pair<Float, Float>) { x == y }",
+            "cannot compare",
+        ),
+    ] {
+        let message = failure(&format!("{types}{function}\n1"));
+        assert!(message.contains(reason), "{message}");
+    }
+    assert_eq!(
+        value(&format!(
+            "{types}fn same(x: Pair<Int, Int>, y: Pair<Float, Float>) {{ x == y }}\n1"
+        )),
+        "1"
+    );
+}
+
+#[test]
 fn types_fit_without_variance_annotations() {
     values(&[
         (

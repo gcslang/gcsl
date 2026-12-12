@@ -452,11 +452,11 @@ impl Merge<'_> {
     /// through a type for other fields.
     fn field(&mut self, own: &Ty, value: &Ty, certain: bool, show: impl FnOnce() -> String) -> Ty {
         let key = if self.deep && certain {
-            SharedType::of(own).zip(SharedType::of(value))
+            SharedType::for_merge(own).zip(SharedType::for_merge(value))
         } else {
             None
         };
-        if let Some((made, failed)) = key.and_then(|key| self.complete.get(&key)) {
+        if let Some((made, failed)) = key.as_ref().and_then(|key| self.complete.get(key)) {
             // The first path already names the bad replacement. Its
             // parents still need to suppress their cascading errors.
             self.failures += usize::from(*failed);

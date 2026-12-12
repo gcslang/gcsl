@@ -1993,7 +1993,8 @@ struct Equality {
 
 impl Equality {
     fn fields(&mut self, left: &Ty, right: &Ty) -> bool {
-        let Some(pair) = SharedType::of(left).zip(SharedType::of(right)) else {
+        let Some(pair) = SharedType::for_comparison(left).zip(SharedType::for_comparison(right))
+        else {
             return left.may_equal_in(right, self);
         };
         if self
@@ -2836,21 +2837,34 @@ impl Ty {
 }
 
 /// A field's identity within one walk. The inputs must stay alive until
-/// the walk finishes. Separate uses of an alias
-/// expand to fresh payloads, so use the declaration when it determines
-/// the entire expansion. A merge can produce a shared object directly.
-#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+/// the walk finishes. Separate uses of an alias expand to fresh payloads,
+/// so identify the expansion by its declaration and known arguments.
+#[derive(Eq, PartialEq, Hash)]
 pub(crate) enum SharedType {
     Alias(*const TypeDef),
-    Object(*const ObjectTy),
+    Applied(AppliedAlias),
+    Inferred(Branch),
 }
 
 impl SharedType {
-    pub(crate) fn of(ty: &Ty) -> Option<Self> {
+    /// Merging retains only the inputs' own records and declarations.
+    pub(crate) fn for_merge(ty: &Ty) -> Option<Self> {
         match ty {
-            Ty::Object(object) => Some(Self::Object(Arc::as_ptr(object))),
+            Ty::Object(object) => Some(Self::Inferred(Branch::Object(Arc::as_ptr(object)))),
             _ => ty.fixed_alias().map(Self::Alias),
         }
+    }
+
+    /// Comparisons and conversions keep temporary applications alive too.
+    fn for_comparison(ty: &Ty) -> Option<Self> {
+        Self::for_merge(ty).or_else(|| AppliedAlias::of(ty).map(Self::Applied))
+    }
+
+    pub(crate) fn for_conversion(ty: &Ty) -> Option<Self> {
+        ty.fixed_alias()
+            .map(Self::Alias)
+            .or_else(|| AppliedAlias::of(ty).map(Self::Applied))
+            .or_else(|| Branch::shared(ty).map(Self::Inferred))
     }
 }
 
@@ -2874,7 +2888,8 @@ impl Fitting {
     /// checking every path can take exponential time. Reuse a successful
     /// comparison only when it began outside any recursive assumption.
     fn field_fits(&mut self, mine: &Ty, theirs: &Ty) -> bool {
-        let (Some(a), Some(b)) = (SharedType::of(mine), SharedType::of(theirs)) else {
+        let Some(pair) = SharedType::for_comparison(mine).zip(SharedType::for_comparison(theirs))
+        else {
             return self.fits(mine, theirs);
         };
         if !self.assumed.is_empty() {
@@ -2883,7 +2898,7 @@ impl Fitting {
         if self
             .complete
             .as_ref()
-            .is_some_and(|done| done.contains_key(&(a, b)))
+            .is_some_and(|done| done.contains_key(&pair))
         {
             return true;
         }
@@ -2892,7 +2907,7 @@ impl Fitting {
         }
         self.complete
             .get_or_insert_default()
-            .insert((a, b), (mine.clone(), theirs.clone()));
+            .insert(pair, (mine.clone(), theirs.clone()));
         true
     }
 

@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use gcsl2_runtime::ir::Coercion;
 
-use crate::ty::{AppliedAlias, Branch};
+use crate::ty::SharedType;
 use crate::{Checker, Ty, TypeDef};
 
 mod branches;
@@ -32,26 +32,10 @@ pub(crate) use branches::BranchSources;
 struct AliasPlans {
     // An inferred type can have the same sharing without any alias.
     // Grouping union members makes temporary types, so retain the keys.
-    cached: HashMap<PlanKey, (Ty, Option<Arc<Coercion>>)>,
+    cached: HashMap<SharedType, (Ty, Option<Arc<Coercion>>)>,
     // Two fields can share a whole group of aliases after grouping
     // projections by their keys. Cache that work just like a lone alias.
     groups: HashMap<Vec<*const TypeDef>, Option<Arc<Coercion>>>,
-}
-
-#[derive(Eq, Hash, PartialEq)]
-enum PlanKey {
-    Alias(*const TypeDef),
-    Applied(AppliedAlias),
-    Inferred(Branch),
-}
-
-impl PlanKey {
-    fn of(ty: &Ty) -> Option<Self> {
-        ty.fixed_alias()
-            .map(Self::Alias)
-            .or_else(|| AppliedAlias::of(ty).map(Self::Applied))
-            .or_else(|| Branch::shared(ty).map(Self::Inferred))
-    }
 }
 
 struct FieldPlan {
@@ -64,7 +48,7 @@ struct FieldPlan {
 /// fields are stripped all matter.
 #[derive(Default)]
 struct FieldPlans {
-    cached: HashMap<(PlanKey, PlanKey, bool), FieldPlan>,
+    cached: HashMap<(SharedType, SharedType, bool), FieldPlan>,
     /// A bound guarantees the listed fields, but can hide additional
     /// fields, including in objects nested inside it.
     through_bound: bool,
@@ -406,8 +390,8 @@ impl Checker<'_> {
         strip: bool,
         plans: &mut FieldPlans,
     ) -> Option<Arc<Coercion>> {
-        let key = PlanKey::of(source)
-            .zip(PlanKey::of(target))
+        let key = SharedType::for_conversion(source)
+            .zip(SharedType::for_conversion(target))
             .map(|(a, b)| (a, b, strip));
         if let Some(saved) = key.as_ref().and_then(|pair| plans.cached.get(pair)) {
             return saved.plan.clone();
@@ -849,7 +833,7 @@ impl Checker<'_> {
     }
 
     fn full_plan(&mut self, ty: &Ty, aliases: &mut AliasPlans) -> Option<Arc<Coercion>> {
-        let Some(branch) = PlanKey::of(ty) else {
+        let Some(branch) = SharedType::for_conversion(ty) else {
             return self.build_full_plan(ty, aliases);
         };
         if let Some((_, plan)) = aliases.cached.get(&branch) {
@@ -953,6 +937,7 @@ impl Checker<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ty::AppliedAlias;
     use crate::{DeclId, DefKind, Modules, NamedTy, ObjectTy, Role, TypeDef};
     use gcsl2_diagnostics::{FileId, Span, TextRange};
 
