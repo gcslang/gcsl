@@ -337,12 +337,11 @@ impl PlainPayload {
         true
     }
 
-    /// A union of aliases can describe exponentially many alternatives.
-    /// Skip building the list when no alternative needs a conversion.
+    /// Avoid rebuilding the source union for each possible scalar target.
+    /// Aliases can describe exponentially many such alternatives.
     /// A float needs one only if the union cannot take integers as is.
     fn scalar_identity(target: &Ty) -> bool {
-        matches!(target.unfold(), Ty::Union(members)
-            if members.iter().any(|ty| matches!(ty, Ty::Named(named) if named.def.is_alias())))
+        matches!(target.unfold(), Ty::Union(_))
             && Self::of(target)
                 .is_some_and(|plain| !plain.sequences && (!plain.floats || plain.integers))
     }
@@ -513,7 +512,9 @@ impl Checker<'_> {
         // A distinct type's value, or a type parameter's, converts as its
         // payload or its bound does, and a value given another type loses
         // its mark with the fields it loses.
-        if PlainPayload::scalar_identity(target) {
+        if PlainPayload::scalar_identity(target)
+            || (!plans.through_bound && objects::same_plain_rows(source, target))
+        {
             return None;
         }
         if strip
@@ -1121,6 +1122,52 @@ mod tests {
         assert!(!PlainPayload::scalar_identity(
             &repeated(Ty::empty_object())
         ));
+    }
+
+    #[test]
+    fn identical_record_unions_skip_only_empty_conversion_plans() {
+        let rows = |other: Ty| {
+            Ty::written_union(
+                [Ty::Tuple(vec![Ty::String].into()), other]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, deps)| {
+                        Ty::Object(Arc::new(ObjectTy::new(vec![
+                            (
+                                "name".into(),
+                                Ty::Literal(crate::Literal::String(format!("pkg{i}").into())),
+                            ),
+                            ("deps".into(), deps),
+                        ])))
+                    }),
+            )
+        };
+        let mut checker = checker();
+        for value in [
+            Ty::Tuple(vec![Ty::String, Ty::String].into()),
+            Ty::List(Arc::new(Ty::String)),
+            Ty::None,
+        ] {
+            let source = rows(value.clone());
+            let separate = rows(value);
+            assert!(objects::same_plain_rows(&source, &source));
+            assert!(!objects::same_plain_rows(&source, &separate));
+            // Separately constructed records take the ordinary path.
+            for strip in [false, true] {
+                assert!(checker.coercion(&source, &separate, strip).is_none());
+                assert!(checker.coercion(&source, &source, strip).is_none());
+            }
+        }
+        for value in [
+            Ty::Tuple(vec![Ty::Float].into()),
+            Ty::List(Arc::new(Ty::Callable)),
+            Ty::Var(parameter()),
+            Ty::empty_object(),
+            Ty::Any,
+        ] {
+            let source = rows(value);
+            assert!(!objects::same_plain_rows(&source, &source));
+        }
     }
 
     #[test]

@@ -130,7 +130,7 @@ def strings(n):
 
 def catalogue(directory, recipes):
     """Sample legacy recipe metadata as data only, without running any recipe."""
-    groups, expected, packages, versions = [], [], {}, []
+    groups, expected, packages, versions, names = [], [], {}, [], []
     (directory / "mod.gcsl").write_text("")
     for path in sorted(recipes.glob("*/package.gcsl")):
         build = path.with_name("build.gcsl")
@@ -149,6 +149,7 @@ def catalogue(directory, recipes):
             # them in the object workloads, in the original source order.
             packages[f"{name}@{len(packages)}"] = rows[-1]
             versions.append(version)
+            names.append(name)
         if rows:
             group = f"p{len(groups):04}"
             (directory / group).mkdir()
@@ -166,6 +167,13 @@ def catalogue(directory, recipes):
         for suffix, prefix, values in [("", "", flat), ("-imports", imports, spreads)]:
             text = f"{prefix}let packages{annotation} = [{values}]\n{result}"
             yield name + suffix, text, json.dumps(expected)
+
+    # A generic helper should see the precise union of the packages,
+    # including their dependency tuples, without rebuilding each row.
+    require = "fn require<T: { name: String; version: String; deps: List<String> }>(x: T): T { x }\n"
+    check = require + f"let packages = [{flat}]\n"
+    yield "generic-for", check + "for p in packages { require(p).name }", json.dumps(names)
+    yield "generic-map", check + "packages.map(p => require(p).name)", json.dumps(names)
 
     fields = ";\n".join(f"[{json.dumps(key)}] = {row}" for key, row in packages.items())
     code = f"let packages = {{ {fields} }}\n"

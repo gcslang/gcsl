@@ -45,6 +45,52 @@ fn keys(row: &ObjectTy) -> Option<Vec<Key<'_>>> {
     (!keys.windows(2).any(|pair| pair[0] == pair[1])).then_some(keys)
 }
 
+fn plain_scalar(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int | Ty::Bool | Ty::String | Ty::Bytes | Ty::Range | Ty::None | Ty::Literal(_)
+    )
+}
+
+/// A generic call can give a type parameter the union of the records it
+/// was passed. If those very records all have one shape and no field can
+/// need conversion, grouping them by their keys and checking every pair
+/// would produce no plan. In particular, keep floats, marks and callbacks
+/// on the ordinary path, including inside lists.
+pub(super) fn same_plain_rows(source: &Ty, target: &Ty) -> bool {
+    fn plain_column(ty: &Ty) -> bool {
+        match ty {
+            Ty::List(item) => plain_scalar(item),
+            Ty::Tuple(items) => items.iter().all(plain_scalar),
+            _ => plain_scalar(ty),
+        }
+    }
+
+    let (Ty::Union(inputs), Ty::Union(rows)) = (source, target) else {
+        return false;
+    };
+    let Some(Ty::Object(first)) = rows.first() else {
+        return false;
+    };
+    inputs.len() == rows.len()
+        && inputs.iter().zip(rows.iter()).all(|(input, row)| {
+            let (Ty::Object(input), Ty::Object(row)) = (input, row) else {
+                return false;
+            };
+            Arc::ptr_eq(input, row)
+                && row.is_plain()
+                && row.definitions().is_empty()
+                && row.fields().len() == first.fields().len()
+                && row
+                    .fields()
+                    .iter()
+                    .zip(first.fields())
+                    .all(|((name, ty), (key, _))| name == key && plain_column(ty))
+        })
+        // The shared field names must also be unique.
+        && first.is_data_record()
+}
+
 /// Flatten a union of simple rows for a full projection. Grouping keeps
 /// each shape at its first occurrence, and these fields never convert.
 /// Visiting the very same alias again would therefore add no information.
@@ -67,18 +113,7 @@ pub(super) fn scalar_rows(members: &[Ty]) -> Option<Vec<Ty>> {
             Ty::Object(row)
                 if row.is_plain()
                     && row.definitions().is_empty()
-                    && row.fields().iter().all(|(_, field)| {
-                        matches!(
-                            field,
-                            Ty::Int
-                                | Ty::Bool
-                                | Ty::String
-                                | Ty::Bytes
-                                | Ty::Range
-                                | Ty::None
-                                | Ty::Literal(_)
-                        )
-                    })
+                    && row.fields().iter().all(|(_, field)| plain_scalar(field))
                     && keys(row).is_some() =>
             {
                 rows.push(ty.clone());
