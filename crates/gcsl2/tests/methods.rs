@@ -87,6 +87,22 @@ fn strings_can_be_changed_and_taken_apart() {
 }
 
 #[test]
+fn repeating_and_padding_copy_whole_patterns_before_the_partial_tail() {
+    let pattern = "é🙂a";
+    for count in [0, 1, 2, 7, 8, 9, 255, 256, 257] {
+        let expected = pattern.repeat(count);
+        let width = 3 * count + 3;
+        assert_eq!(
+            show(&format!(
+                r#"let p = "{pattern}"
+                [p.repeat({count}), "📦".padEnd({width}, fill = p), "📦".padStart({width}, fill = p)]"#
+            )),
+            format!(r#"["{expected}", "📦{expected}é🙂", "{expected}é🙂📦"]"#),
+        );
+    }
+}
+
+#[test]
 fn trimming_uses_a_set_of_code_points_or_unicode_whitespace() {
     cases(&[
         (
@@ -96,6 +112,24 @@ fn trimming_uses_a_set_of_code_points_or_unicode_whitespace() {
         (
             r#"["é🙂été🙂".trim("é🙂"), "é🙂été🙂".trimStart("é🙂"), "é🙂été🙂".trimEnd("é🙂"), "é🙂".trim(chars = "é🙂"), " é ".trim(""), "  ".trim()]"#,
             r#"["t", "té🙂", "é🙂ét", "", " é ", ""]"#,
+        ),
+    ]);
+}
+
+#[test]
+fn trimming_long_sets_can_search_further_and_reuse_earlier_matches() {
+    cases(&[
+        (
+            r#"let set = "x".repeat(20000) + "é🙂a📦"
+            let text = "é".repeat(10000) + "🙂" + "éa" + "ok" + "📦aé"
+            [text.trim(set), text.trimStart(set), text.trimEnd(set).len(), "é".repeat(10000).trim(set)]"#,
+            r#"["ok", "ok📦aé", 10005, ""]"#,
+        ),
+        (
+            r#"let set = "x".repeat(1000) + "🙂"
+            let text = "🙂".repeat(100) + "y" + "🙂".repeat(100)
+            [text.trim(set), "xé🙂".trim(set), "abc".trim(set), "".trim(set)]"#,
+            r#"["y", "é", "abc", ""]"#,
         ),
     ]);
 }

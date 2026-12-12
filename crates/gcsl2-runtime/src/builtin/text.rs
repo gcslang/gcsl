@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::{Answer, ErrorKind, Value, flag, integer, length, string};
 
 // A count or a short pattern can ask for a string many times larger than
@@ -97,19 +99,44 @@ pub(super) fn transform(args: &[Value]) -> Answer {
 
 pub(super) fn trim(args: &[Value]) -> Answer {
     let text = string(&args[0]);
-    let chars = match args[1].plain_ref() {
-        Value::None => None,
-        Value::String(chars) => Some(chars.as_ref()),
+    let side = string(&args[2]);
+    let trimmed = match args[1].plain_ref() {
+        Value::None => trim_where(text, side, char::is_whitespace),
+        Value::String(chars) if chars.len() <= 64 => trim_where(text, side, |c| chars.contains(c)),
+        Value::String(chars) => {
+            // Short trims rarely need more than a couple of lookups. For
+            // longer runs, scan a large set once instead of once per scalar.
+            // Index only as far as needed, even for a very long set.
+            let mut remaining = chars.chars();
+            let mut seen = HashSet::new();
+            let mut probes = 0;
+            trim_where(text, side, |c| {
+                if probes < 16 {
+                    probes += 1;
+                    return chars.contains(c);
+                }
+                seen.contains(&c)
+                    || remaining.any(|next| {
+                        seen.insert(next);
+                        next == c
+                    })
+            })
+        }
         _ => unreachable!("an optional string"),
     };
-    let matches = |ch: char| chars.map_or_else(|| ch.is_whitespace(), |set| set.contains(ch));
-    let trimmed = match string(&args[2]) {
+    if trimmed.len() == text.len() {
+        return Ok(args[0].plain_ref().clone());
+    }
+    Ok(Value::from(trimmed))
+}
+
+fn trim_where<'a>(text: &'a str, side: &str, matches: impl FnMut(char) -> bool) -> &'a str {
+    match side {
         "both" => text.trim_matches(matches),
         "start" => text.trim_start_matches(matches),
         "end" => text.trim_end_matches(matches),
         _ => unreachable!("a trimming direction"),
-    };
-    Ok(Value::from(trimmed))
+    }
 }
 
 fn nonnegative(number: &crate::Int) -> Option<usize> {
@@ -125,6 +152,23 @@ fn reserve(size: usize) -> Option<String> {
     Some(output)
 }
 
+/// The caller has checked the size and reserved space for every copy.
+fn append_copies(output: &mut String, text: &str, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let start = output.len();
+    output.push_str(text);
+    // Copy whole patterns from the initialized prefix. Even the last,
+    // shorter copy ends on a scalar boundary.
+    let mut written = 1;
+    while written < count {
+        let next = written.min(count - written);
+        output.extend_from_within(start..start + next * text.len());
+        written += next;
+    }
+}
+
 pub(super) fn repeat(args: &[Value]) -> Answer {
     let text = string(&args[0]);
     let count = integer(&args[1]);
@@ -134,9 +178,7 @@ pub(super) fn repeat(args: &[Value]) -> Answer {
         }
         let count = nonnegative(count)?;
         let mut output = reserve(text.len().checked_mul(count)?)?;
-        for _ in 0..count {
-            output.push_str(text);
-        }
+        append_copies(&mut output, text, count);
         Some(output)
     };
     Ok(repeated().map_or(Value::None, Value::from))
@@ -166,9 +208,7 @@ pub(super) fn pad(args: &[Value]) -> Answer {
         if at_end {
             output.push_str(text);
         }
-        for _ in 0..repeats {
-            output.push_str(fill);
-        }
+        append_copies(&mut output, fill, repeats);
         output.push_str(&fill[..tail]);
         if !at_end {
             output.push_str(text);
