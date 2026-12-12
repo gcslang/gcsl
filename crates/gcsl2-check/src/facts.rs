@@ -1853,33 +1853,24 @@ impl Checker<'_> {
                 _ => None,
             })
             .collect();
-        match names.as_deref() {
-            Some([name]) => self.note_field(span, ty, name, Access::Read),
-            Some(names) => {
-                for name in names {
-                    let origins = ty.field_origins(name);
-                    self.note_cold_fields(origins, span, Cold::ComputedKey);
-                }
-            }
+        let fields = match names.as_deref() {
+            Some([name]) => return self.note_field(span, ty, name, Access::Read),
+            Some(names) => computed_key_fields(ty, names.iter().copied()),
             None => {
                 let operational = ty.operational();
                 let objects = operational.members();
-                // field_origins already visits every member. Asking again
-                // for a name common to many rows records the same places
-                // once for each row, only to discard them on finishing.
-                let mut seen = std::collections::HashSet::new();
-                for member in objects.iter() {
-                    if let Ty::Object(object) = member {
-                        for (name, _) in object.fields() {
-                            if objects.len() == 1 || seen.insert(name) {
-                                let origins = ty.field_origins(name);
-                                self.note_cold_fields(origins, span, Cold::ComputedKey);
-                            }
-                        }
-                    }
-                }
+                let names = objects
+                    .iter()
+                    .filter_map(|member| match member {
+                        Ty::Object(object) => Some(object.fields()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|(name, _)| name.as_ref());
+                computed_key_fields(ty, names)
             }
-        }
+        };
+        self.note_cold_fields(fields, span, Cold::ComputedKey);
     }
 
     /// Notes that a value of type `ty`, a module's top directory's object,
@@ -3010,6 +3001,96 @@ pub fn scope_order(at: ScopeAt) -> (u8, u32, Option<SpanKey>) {
         ScopeAt::Prelude => (1, 0, None),
         ScopeAt::Unit(unit) => (2, unit, None),
         ScopeAt::Block(span) => (3, 0, Some(SpanKey::of(span))),
+    }
+}
+
+/// The places reached by any of `names`. A union of closed records can
+/// list them row by row, without visiting every row for every name. The
+/// names come from the operational type or a set of literal keys, but
+/// each origin belongs to the original type, even after narrowing.
+fn computed_key_fields<'a>(ty: &Ty, names: impl Iterator<Item = &'a str>) -> Vec<SymbolKey> {
+    if matches!(ty, Ty::Object(_)) {
+        return names.flat_map(|name| ty.field_origins(name)).collect();
+    }
+    // Ask only once for each name shared across many members. For
+    // narrow key sets keep using direct field lookups on wide records.
+    let wanted: std::collections::BTreeSet<_> = names.collect();
+    let list_row = |row: &Ty| match row {
+        Ty::Object(object) => {
+            object.spreads().is_empty()
+                && object
+                    .origins()
+                    .is_none_or(|origins| origins.len() <= wanted.len())
+        }
+        _ => false,
+    };
+    if let Ty::Union(rows) = ty
+        && rows.iter().all(list_row)
+    {
+        let mut seen = std::collections::HashSet::new();
+        let mut fields = Vec::new();
+        for row in rows.iter() {
+            let Ty::Object(object) = row else {
+                unreachable!()
+            };
+            let Some(origins) = object.origins() else {
+                continue;
+            };
+            for (name, _) in origins.iter() {
+                // Like field_origins, use the first listing on duplicates.
+                if wanted.contains(name.as_ref())
+                    && let Some(places) = object.field_origins(name)
+                {
+                    fields.extend(places.iter().filter(|place| seen.insert(*place)).cloned());
+                }
+            }
+        }
+        return fields;
+    }
+    wanted
+        .into_iter()
+        .flat_map(|name| ty.field_origins(name))
+        .collect()
+}
+
+#[test]
+fn computed_key_origins_match_individual_lookups() {
+    use crate::ty::ObjectTy;
+    let row = |fields: &[(&str, &str)]| {
+        let origins = fields
+            .iter()
+            .map(|&(name, place)| {
+                (
+                    Arc::from(name),
+                    Arc::from([SymbolKey::BuiltIn(place.into())]),
+                )
+            })
+            .collect();
+        let fields = fields
+            .iter()
+            .map(|(name, _)| (Arc::from(*name), Ty::Int))
+            .collect();
+        Ty::Object(Arc::new(ObjectTy::new(fields).with_origins(Some(origins))))
+    };
+    let left = row(&[("a", "first"), ("a", "shadowed"), ("b", "shared")]);
+    let right = row(&[("b", "shared"), ("c", "last")]);
+    let open = Ty::Object(Arc::new(ObjectTy::spreading(
+        vec![right.clone()],
+        Vec::new(),
+    )));
+    for other in [right, open] {
+        let ty = Ty::Union(Arc::from([left.clone(), other]));
+        for names in [&["b", "c"][..], &["a", "b", "b", "c", "missing"]] {
+            let mut expected: Vec<_> = names
+                .iter()
+                .flat_map(|name| ty.field_origins(name))
+                .collect();
+            expected.sort();
+            expected.dedup();
+            let mut found = computed_key_fields(&ty, names.iter().copied());
+            found.sort();
+            assert_eq!(found, expected);
+        }
     }
 }
 

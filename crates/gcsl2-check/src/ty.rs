@@ -3285,7 +3285,7 @@ mod tests {
                         object.field_origins(&name),
                         object.origins().and_then(|all| all
                             .iter()
-                            .find_map(|(field, places)| (&**field == name).then_some(places)))
+                            .find_map(|(field, places)| (**field == name).then_some(places)))
                     );
                 }
             };
