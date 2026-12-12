@@ -60,52 +60,108 @@ pub(crate) fn similar<'c>(
     name: &str,
     candidates: impl IntoIterator<Item = &'c str>,
 ) -> Option<&'c str> {
-    let length = name.chars().count();
-    candidates
-        .into_iter()
-        .filter(|candidate| *candidate != name)
-        .map(|candidate| (distance(name, candidate), candidate))
-        .filter(|(distance, _)| close(*distance, length))
-        .min_by_key(|(distance, candidate)| (*distance, *candidate))
-        .map(|(_, candidate)| candidate)
+    let mut spelling = Spelling::new(name);
+    let length = spelling.name.len();
+    if length < 2 {
+        return None;
+    }
+    let mut limit = (length / 3).max(1);
+    let mut best = None;
+    for candidate in candidates {
+        if candidate != name
+            && let Some(distance) = spelling.distance(candidate, limit)
+            && best.is_none_or(|before| (distance, candidate) < before)
+        {
+            best = Some((distance, candidate));
+            // Another spelling may tie and come first alphabetically.
+            limit = distance;
+        }
+    }
+    best.map(|(_, candidate)| candidate)
 }
 
 /// Whether [`similar`] can offer `candidate` for `name`, or `candidate` is
 /// `name`: see [`crate::may_suggest`].
 pub(crate) fn near(name: &str, candidate: &str) -> bool {
-    candidate == name || close(distance(name, candidate), name.chars().count())
+    candidate == name || similar(name, [candidate]).is_some()
 }
 
-/// Whether a candidate `distance` edits from a name `length` characters
-/// long is close enough to offer: about one edit in three, and never every
-/// character.
-fn close(distance: usize, length: usize) -> bool {
-    distance <= (length / 3).max(1) && distance < length
+/// The same name and three rows of edit distances for every candidate.
+/// Work in characters, including for names outside ASCII.
+struct Spelling {
+    name: Vec<char>,
+    rows: [Vec<usize>; 3],
 }
 
-/// The edit distance between `a` and `b`: how many characters must be
-/// inserted, removed, replaced or swapped with their neighbor to turn one
-/// into the other.
-fn distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    // Three rows of the usual table: two back, one back, and this one.
-    let mut before: Vec<usize> = Vec::new();
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    for i in 1..=a.len() {
-        let mut row = vec![i; b.len() + 1];
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            row[j] = (previous[j] + 1)
-                .min(row[j - 1] + 1)
-                .min(previous[j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                row[j] = row[j].min(before[j - 2] + 1);
-            }
+impl Spelling {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.chars().collect(),
+            rows: Default::default(),
         }
-        before = std::mem::replace(&mut previous, row);
     }
-    previous[b.len()]
+
+    /// Insertions, deletions, substitutions and swaps of adjacent
+    /// characters. None if the distance exceeds `limit`.
+    fn distance(&mut self, candidate: &str, limit: usize) -> Option<usize> {
+        let name = &self.name;
+        let n = name.len();
+        let m = candidate.chars().count();
+        if n.abs_diff(m) > limit {
+            return None;
+        }
+        if n.abs_diff(m) == limit {
+            // All edits must be insertions or all deletions.
+            let fits = if n >= m {
+                let mut longer = name.iter();
+                candidate.chars().all(|c| longer.any(|&x| x == c))
+            } else {
+                let mut longer = candidate.chars();
+                name.iter().all(|&c| longer.any(|x| x == c))
+            };
+            return fits.then_some(limit);
+        }
+        if n == 0 || m == 0 {
+            return Some(n.max(m));
+        }
+        let [mut before, mut previous, mut row] = self.rows.each_mut();
+        for buffer in [&mut *before, &mut *previous, &mut *row] {
+            buffer.resize(n + 1, 0);
+        }
+        for (j, value) in previous.iter_mut().enumerate() {
+            *value = j;
+        }
+        let mut last = None;
+        for (at, c) in candidate.chars().enumerate() {
+            let i = at + 1;
+            // Outside this band the difference in prefix lengths alone
+            // costs too much. Set the two edges before reusing a row.
+            let start = i.saturating_sub(limit).max(1);
+            let end = (i + limit).min(n);
+            row[start - 1] = if start == 1 { i } else { limit + 1 };
+            if end < n {
+                row[end + 1] = limit + 1;
+            }
+            let mut least = limit + 1;
+            for j in start..=end {
+                let cost = usize::from(c != name[j - 1]);
+                let mut edits = (previous[j] + 1)
+                    .min(row[j - 1] + 1)
+                    .min(previous[j - 1] + cost);
+                if j > 1 && c == name[j - 2] && last == Some(name[j - 1]) {
+                    edits = edits.min(before[j - 2] + 1);
+                }
+                row[j] = edits;
+                least = least.min(edits);
+            }
+            if least > limit {
+                return None;
+            }
+            (before, previous, row) = (previous, row, before);
+            last = Some(c);
+        }
+        (previous[n] <= limit).then_some(previous[n])
+    }
 }
 
 #[cfg(test)]
@@ -128,11 +184,52 @@ mod tests {
     }
 
     #[test]
-    fn distances() {
-        assert_eq!(distance("count", "count"), 0);
-        assert_eq!(distance("cuont", "count"), 1);
-        assert_eq!(distance("cont", "count"), 1);
-        assert_eq!(distance("kitten", "sitting"), 3);
+    fn bounded_distances_agree_with_the_full_table() {
+        fn full(a: &str, b: &str) -> usize {
+            let a: Vec<_> = a.chars().collect();
+            let b: Vec<_> = b.chars().collect();
+            let mut cost = vec![vec![0; b.len() + 1]; a.len() + 1];
+            for i in 0..=a.len() {
+                for j in 0..=b.len() {
+                    cost[i][j] = if i == 0 || j == 0 {
+                        i + j
+                    } else {
+                        let mut d = (cost[i - 1][j] + 1)
+                            .min(cost[i][j - 1] + 1)
+                            .min(cost[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]));
+                        if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                            d = d.min(cost[i - 2][j - 2] + 1);
+                        }
+                        d
+                    };
+                }
+            }
+            cost[a.len()][b.len()]
+        }
+        let mut names = vec![String::new()];
+        for len in 0..4 {
+            for i in 0..names.len() {
+                if names[i].chars().count() == len {
+                    for c in ['a', 'b', 'γ'] {
+                        names.push(format!("{}{c}", names[i]));
+                    }
+                }
+            }
+        }
+        for a in &names {
+            let mut spelling = Spelling::new(a);
+            for b in &names {
+                let distance = full(a, b);
+                for limit in 0..=4 {
+                    assert_eq!(
+                        spelling.distance(b, limit),
+                        (distance <= limit).then_some(distance),
+                        "{a:?}, {b:?}, {limit}"
+                    );
+                }
+            }
+        }
+        assert_eq!(Spelling::new("kitten").distance("sitting", 3), Some(3));
     }
 
     #[test]
@@ -144,5 +241,7 @@ mod tests {
         assert_eq!(similar("height", names), None);
         assert_eq!(similar("c", ["b"]), None);
         assert_eq!(similar("ab", ["ac"]), Some("ac"));
+        assert_eq!(similar("ac", ["bc", "aa", "ac"]), Some("aa"));
+        assert_eq!(similar("füß", ["fßü", "fσß"]), Some("fßü"));
     }
 }

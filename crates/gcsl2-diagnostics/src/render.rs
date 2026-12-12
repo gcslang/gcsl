@@ -1,9 +1,12 @@
 //! Showing diagnostics in a terminal.
 
+use std::collections::HashMap;
+use std::ops::Range;
+
 use annotate_snippets::renderer::DecorStyle;
 use annotate_snippets::{AnnotationKind, Group, Level, Patch, Renderer, Snippet};
 
-use crate::{Diagnostic, FileId, Label, Severity, SourceMap, Suggestion};
+use crate::{Diagnostic, FileId, Label, Severity, SourceMap, Span, Suggestion};
 
 /// Whether rendered diagnostics use terminal colors.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -17,115 +20,176 @@ pub enum Color {
 /// Renders `diagnostics` as text for a terminal, each followed by a blank
 /// line.
 pub fn render(diagnostics: &[Diagnostic], sources: &SourceMap, color: Color) -> String {
-    let renderer = match color {
-        Color::Never => Renderer::plain(),
-        Color::Always => Renderer::styled(),
-    }
-    .decor_style(DecorStyle::Unicode);
-
-    let mut out = String::new();
-    for diagnostic in diagnostics {
-        let mut report = vec![group(diagnostic, sources)];
-        report.extend(
-            diagnostic
-                .secondary
-                .iter()
-                .filter(|label| label.related)
-                .map(|label| related(label, sources)),
-        );
-        report.extend(
-            diagnostic
-                .suggestions
-                .iter()
-                .map(|suggestion| suggested(suggestion, sources)),
-        );
-        out.push_str(&renderer.render(&report));
-        out.push_str("\n\n");
-    }
-    out
-}
-
-/// A suggestion, shown as the source with its edits made.
-fn suggested<'a>(suggestion: &'a Suggestion, sources: &'a SourceMap) -> Group<'a> {
-    let mut group = Group::with_title(Level::HELP.secondary_title(suggestion.message.as_str()));
-    let mut files: Vec<FileId> = Vec::new();
-    for edit in &suggestion.edits {
-        if !files.contains(&edit.span.file) {
-            files.push(edit.span.file);
-        }
-    }
-    for file in files {
-        let source = sources.file(file);
-        let mut snippet = Snippet::source(&**source.text()).path(source.name());
-        for edit in suggestion
-            .edits
-            .iter()
-            .filter(|edit| edit.span.file == file)
-        {
-            let range = edit.span.range;
-            snippet = snippet.patch(Patch::new(
-                range.start().into()..range.end().into(),
-                edit.replacement.as_str(),
-            ));
-        }
-        group = group.element(snippet);
-    }
-    group
-}
-
-/// A note that points at a place of its own.
-fn related<'a>(label: &'a Label, sources: &'a SourceMap) -> Group<'a> {
-    let source = sources.file(label.span.file);
-    let range = label.span.range;
-    Group::with_title(Level::NOTE.secondary_title(label.message.as_str())).element(
-        Snippet::source(&**source.text())
-            .path(source.name())
-            .annotation(AnnotationKind::Context.span(range.start().into()..range.end().into())),
-    )
-}
-
-fn group<'a>(diagnostic: &'a Diagnostic, sources: &'a SourceMap) -> Group<'a> {
-    let level = match diagnostic.severity {
-        Severity::Error => Level::ERROR,
-        Severity::Warning => Level::WARNING,
+    let mut snippets = Snippets {
+        sources,
+        lines: HashMap::new(),
     };
-    let mut group = Group::with_title(level.primary_title(diagnostic.message.as_str()));
+    snippets.render(diagnostics, color)
+}
 
-    // One snippet per file, in the order its labels first appear, so that the
-    // primary label's file comes first.
-    let mut files: Vec<FileId> = Vec::new();
-    for label in labels(diagnostic) {
-        if !files.contains(&label.span.file) {
-            files.push(label.span.file);
-        }
-    }
-    for file in files {
-        let source = sources.file(file);
-        let mut snippet = Snippet::source(&**source.text()).path(source.name());
-        for label in labels(diagnostic).filter(|label| label.span.file == file) {
-            let kind = if std::ptr::eq(label, &diagnostic.primary) {
-                AnnotationKind::Primary
-            } else {
-                AnnotationKind::Context
-            };
-            let range = label.span.range;
-            let annotation = kind.span(range.start().into()..range.end().into());
-            snippet = snippet.annotation(if label.message.is_empty() {
-                annotation
-            } else {
-                annotation.label(label.message.as_str())
-            });
-        }
-        group = group.element(snippet);
+/// The snippet renderer builds a source map for each snippet it receives.
+/// Index a file's lines once per report and give it only the lines that
+/// can be displayed. Leave unrelated files in the source map untouched.
+struct Snippets<'a> {
+    sources: &'a SourceMap,
+    lines: HashMap<FileId, Vec<usize>>,
+}
+
+/// Whole lines covering all annotations or edits in one snippet.
+struct Window<'a> {
+    path: &'a str,
+    text: &'a str,
+    line: usize,
+    offset: usize,
+}
+
+impl<'a> Window<'a> {
+    fn snippet<T: Clone>(&self) -> Snippet<'a, T> {
+        Snippet::source(self.text)
+            .path(self.path)
+            .line_start(self.line)
     }
 
-    for note in &diagnostic.notes {
-        group = group.element(Level::NOTE.message(note.as_str()));
+    fn range(&self, span: Span) -> Range<usize> {
+        usize::from(span.range.start()) - self.offset..usize::from(span.range.end()) - self.offset
     }
-    for help in &diagnostic.help {
-        group = group.element(Level::HELP.message(help.as_str()));
+}
+
+impl<'a> Snippets<'a> {
+    fn window(&mut self, span: Span) -> Window<'a> {
+        let source = self.sources.file(span.file);
+        let text = &**source.text();
+        let lines = self.lines.entry(span.file).or_insert_with(|| {
+            std::iter::once(0)
+                .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+                .collect()
+        });
+        // Keep the preceding line. An empty marker at the start of a
+        // line counts the preceding newline differently for gutter width,
+        // and EOF after a newline points into the last physical line.
+        let first = lines
+            .partition_point(|&at| at <= usize::from(span.range.start()))
+            .saturating_sub(2);
+        let after = lines.partition_point(|&at| at <= usize::from(span.range.end()));
+        let offset = lines[first];
+        let end = lines.get(after).copied().unwrap_or(text.len());
+        Window {
+            path: source.name(),
+            text: &text[offset..end],
+            line: first + 1,
+            offset,
+        }
     }
-    group
+
+    fn render(&mut self, diagnostics: &'a [Diagnostic], color: Color) -> String {
+        let renderer = match color {
+            Color::Never => Renderer::plain(),
+            Color::Always => Renderer::styled(),
+        }
+        .decor_style(DecorStyle::Unicode);
+
+        let mut out = String::new();
+        for diagnostic in diagnostics {
+            let mut report = vec![self.group(diagnostic)];
+            report.extend(
+                diagnostic
+                    .secondary
+                    .iter()
+                    .filter(|label| label.related)
+                    .map(|label| self.related(label)),
+            );
+            report.extend(
+                diagnostic
+                    .suggestions
+                    .iter()
+                    .map(|suggestion| self.suggested(suggestion)),
+            );
+            out.push_str(&renderer.render(&report));
+            out.push_str("\n\n");
+        }
+        out
+    }
+
+    /// A suggestion, shown as the source with its edits made.
+    fn suggested(&mut self, suggestion: &'a Suggestion) -> Group<'a> {
+        let mut group = Group::with_title(Level::HELP.secondary_title(suggestion.message.as_str()));
+        for span in per_file(suggestion.edits.iter().map(|edit| edit.span)) {
+            let window = self.window(span);
+            let mut snippet = window.snippet();
+            for edit in suggestion
+                .edits
+                .iter()
+                .filter(|edit| edit.span.file == span.file)
+            {
+                snippet = snippet.patch(Patch::new(
+                    window.range(edit.span),
+                    edit.replacement.as_str(),
+                ));
+            }
+            group = group.element(snippet);
+        }
+        group
+    }
+
+    /// A note that points at a place of its own.
+    fn related(&mut self, label: &'a Label) -> Group<'a> {
+        let window = self.window(label.span);
+        Group::with_title(Level::NOTE.secondary_title(label.message.as_str())).element(
+            window
+                .snippet()
+                .annotation(AnnotationKind::Context.span(window.range(label.span))),
+        )
+    }
+
+    fn group(&mut self, diagnostic: &'a Diagnostic) -> Group<'a> {
+        let level = match diagnostic.severity {
+            Severity::Error => Level::ERROR,
+            Severity::Warning => Level::WARNING,
+        };
+        let mut group = Group::with_title(level.primary_title(diagnostic.message.as_str()));
+
+        // One snippet per file, in the order its labels first appear, so that the
+        // primary label's file comes first.
+        for span in per_file(labels(diagnostic).map(|label| label.span)) {
+            let window = self.window(span);
+            let mut snippet = window.snippet();
+            for label in labels(diagnostic).filter(|label| label.span.file == span.file) {
+                let kind = if std::ptr::eq(label, &diagnostic.primary) {
+                    AnnotationKind::Primary
+                } else {
+                    AnnotationKind::Context
+                };
+                let annotation = kind.span(window.range(label.span));
+                snippet = snippet.annotation(if label.message.is_empty() {
+                    annotation
+                } else {
+                    annotation.label(label.message.as_str())
+                });
+            }
+            group = group.element(snippet);
+        }
+
+        for note in &diagnostic.notes {
+            group = group.element(Level::NOTE.message(note.as_str()));
+        }
+        for help in &diagnostic.help {
+            group = group.element(Level::HELP.message(help.as_str()));
+        }
+        group
+    }
+}
+
+/// One covering span per file, ordered by first appearance.
+fn per_file(spans: impl Iterator<Item = Span>) -> Vec<Span> {
+    let mut files: Vec<Span> = Vec::new();
+    for span in spans {
+        if let Some(previous) = files.iter_mut().find(|s| s.file == span.file) {
+            *previous = previous.cover(span);
+        } else {
+            files.push(span);
+        }
+    }
+    files
 }
 
 fn labels(diagnostic: &Diagnostic) -> impl Iterator<Item = &Label> {
@@ -138,13 +202,55 @@ mod tests {
     use text_size::{TextRange, TextSize};
 
     use super::*;
-    use crate::Span;
+    use crate::{Applicability, Edit};
 
     fn span(file: FileId, start: u32, end: u32) -> Span {
         Span::new(
             file,
             TextRange::new(TextSize::new(start), TextSize::new(end)),
         )
+    }
+
+    #[test]
+    fn windows_render_like_the_full_files() {
+        for ending in ["\n", "\r\n"] {
+            let mut sources = SourceMap::new();
+            let line = format!("\tgrand café ☕{ending}");
+            let width = line.len() as u32;
+            let file = sources.add("example", line.repeat(110));
+            let other = sources.add("second", format!("{}last", line.repeat(20)));
+            let at = |n| span(file, n * width + 1, n * width + 6);
+            let second = span(other, 20 * width, 20 * width + 4);
+            let mut cases = vec![
+                Diagnostic::warning("spelling", at(98))
+                    .with_label(at(94), "earlier")
+                    .with_label(second, "elsewhere")
+                    .with_related(at(103), "later")
+                    .with_edits(
+                        "replace words",
+                        vec![
+                            Edit::new(at(96), "longer"),
+                            Edit::new(second, "end"),
+                            Edit::new(at(98), "new"),
+                        ],
+                        Applicability::Certain,
+                    ),
+                Diagnostic::error("multiple lines", span(file, 77 * width + 1, 90 * width)),
+            ];
+            for n in [0, 1, 9, 10, 99, 100, 110] {
+                let empty = span(file, n * width, n * width);
+                cases.push(Diagnostic::error("insert", empty).with_suggestion("try", empty, "x"));
+            }
+            for color in [Color::Never, Color::Always] {
+                // Without any line breaks in the index each snippet is
+                // the entire file, as when passing it directly.
+                let mut full = Snippets {
+                    sources: &sources,
+                    lines: HashMap::from([(file, vec![0]), (other, vec![0])]),
+                };
+                assert_eq!(render(&cases, &sources, color), full.render(&cases, color));
+            }
+        }
     }
 
     #[test]
