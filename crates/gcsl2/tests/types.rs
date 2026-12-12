@@ -787,6 +787,15 @@ fn types_are_fields_and_functions_are_attached_to_them() {
             "type Version = distinct String\nfn Version(text: String): Version { Version{ if text == \"\" { \"0\" } else { text } } }\nlet v = Version(\"\")\n[v, Version(\"1.3\"), Version{ \"raw\" }]",
             "[Version{ \"0\" }, Version{ \"1.3\" }, Version{ \"raw\" }]",
         ),
+        // The constructor example in Learn, under "One name, one meaning".
+        (
+            r#"let type Version = distinct String
+fn Version(text: String): Version {
+    Version{ if text == "" { "0" } else { text } }
+}
+[Version(""), Version("1.3"), Version{ "raw" }]"#,
+            r#"[Version{ "0" }, Version{ "1.3" }, Version{ "raw" }]"#,
+        ),
     ]);
 }
 

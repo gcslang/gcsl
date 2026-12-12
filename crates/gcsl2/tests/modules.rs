@@ -1607,6 +1607,25 @@ fn a_sealed_type_is_made_only_in_its_directory() {
 }
 
 #[test]
+fn a_constructor_attaches_to_the_private_type_of_its_own_file() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/lib/a.gcsl",
+            "let type T = distinct Int\nlet fn T(n: Int): T { T{ n + 1 } }\na = T(1)",
+        ),
+        (
+            "/proj/lib/b.gcsl",
+            "let type T = distinct Int\nlet fn T(n: Int): T { T{ n + 2 } }\nb = T(1)",
+        ),
+        ("/proj/main.gcsl", "import lib\n[lib.a, lib.b]"),
+        ("/proj/bad/a.gcsl", "import lib\nlib.T(1)"),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "[T{ 2 }, T{ 3 }]");
+    assert!(failure(&files, "/proj/bad/a.gcsl").contains("declares no `T`"));
+}
+
+#[test]
 fn a_function_of_a_types_name_elsewhere_hides_it() {
     let files = [
         ("/proj/mod.gcsl", "type Version = distinct String"),

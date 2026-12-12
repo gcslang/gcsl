@@ -729,13 +729,17 @@ impl Checker<'_> {
             }
             declared.insert(key, name_span);
             // A definition of a type's name declared beside it is attached
-            // to the type: calling the type calls it. A property is not.
+            // to the type: calling the type calls it. Include a private
+            // type of this file, but never one in another file or an
+            // enclosing scope. A property is not a constructor.
+            let scope = self
+                .scopes
+                .scopes
+                .last()
+                .expect("a block is being declared");
             let type_binding = self
                 .scopes
-                .current()
-                .names
-                .get(&name)
-                .copied()
+                .in_scope(scope, &name)
                 .filter(|_| form != DefForm::Property)
                 .filter(|id| {
                     matches!(
