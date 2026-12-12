@@ -2133,6 +2133,7 @@ impl Ty {
             strict,
             convert,
             assumed: Vec::new(),
+            complete: None,
         }
         .fits(self, other)
     }
@@ -2614,6 +2615,24 @@ impl Ty {
     }
 }
 
+/// A field's identity within one comparison. Separate uses of an alias
+/// expand to fresh payloads, so use the declaration when it determines
+/// the entire expansion. A merge can produce a shared object directly.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum FitNode {
+    Alias(*const TypeDef),
+    Object(*const ObjectTy),
+}
+
+impl FitNode {
+    fn of(ty: &Ty) -> Option<Self> {
+        match ty {
+            Ty::Object(object) => Some(Self::Object(Arc::as_ptr(object))),
+            _ => ty.fixed_alias().map(Self::Alias),
+        }
+    }
+}
+
 /// Working out whether one type fits another.
 struct Fitting {
     /// Whether an object only fits an object type with the same fields.
@@ -2624,9 +2643,38 @@ struct Fitting {
     /// are taken to fit while they are: two such types fit if nothing
     /// tells them apart.
     assumed: Vec<(Ty, Ty)>,
+    /// The values keep both keys alive, including fields of temporary
+    /// types. Nothing survives a change of strictness or conversion mode.
+    complete: Option<HashMap<(FitNode, FitNode), (Ty, Ty)>>,
 }
 
 impl Fitting {
+    /// If a record has the same pair of subtrees under several keys,
+    /// checking every path can take exponential time. Reuse a successful
+    /// comparison only when it began outside any recursive assumption.
+    fn field_fits(&mut self, mine: &Ty, theirs: &Ty) -> bool {
+        let (Some(a), Some(b)) = (FitNode::of(mine), FitNode::of(theirs)) else {
+            return self.fits(mine, theirs);
+        };
+        if !self.assumed.is_empty() {
+            return self.fits(mine, theirs);
+        }
+        if self
+            .complete
+            .as_ref()
+            .is_some_and(|done| done.contains_key(&(a, b)))
+        {
+            return true;
+        }
+        if !self.fits(mine, theirs) {
+            return false;
+        }
+        self.complete
+            .get_or_insert_default()
+            .insert((a, b), (mine.clone(), theirs.clone()));
+        true
+    }
+
     /// Whether an object of type `mine` holds each definition of another
     /// kind that `theirs` says its objects hold, of a type that fits. No
     /// written type names one, so this only tells apart the types the
@@ -2848,11 +2896,11 @@ impl Fitting {
                 }
                 let fields_fit = theirs.fields.iter().all(|(name, theirs)| {
                     mine.lookup(name)
-                        .is_some_and(|mine| self.fits(&mine, theirs))
+                        .is_some_and(|mine| self.field_fits(&mine, theirs))
                 });
                 let keyed_fit = theirs.keyed.iter().all(|(key, theirs)| {
                     mine.keyed_field(key)
-                        .is_some_and(|mine| self.fits(&mine.clone(), theirs))
+                        .is_some_and(|mine| self.field_fits(mine, theirs))
                 });
                 fields_fit
                     && keyed_fit
@@ -3655,6 +3703,40 @@ mod tests {
         assert_eq!(equality.cutoffs, 1);
         assert!(equality.complete.is_none());
         recursive.clear();
+    }
+
+    #[test]
+    fn fitting_shared_object_fields_keeps_directions_and_modes_separate() {
+        let tree = |mut ty: Ty, aliases: bool| {
+            for i in 0..14 {
+                if aliases {
+                    let span =
+                        Span::new(gcsl2_diagnostics::FileId::from_index(i), Default::default());
+                    let id = DeclId::At(span, Role::Type);
+                    let def = Arc::new(TypeDef::new(id, "Node".into(), vec![], DefKind::Alias));
+                    def.set_target(ty);
+                    ty = Ty::Named(Arc::new(NamedTy::new(def, vec![])));
+                }
+                ty = object(&[("left", ty.clone()), ("right", ty)]);
+            }
+            ty
+        };
+        let values = tree(Ty::Int, false);
+        let required = tree(Ty::Float, true);
+        let mut fitting = Fitting {
+            strict: false,
+            convert: true,
+            assumed: Vec::new(),
+            complete: None,
+        };
+        assert!(fitting.fits(&values, &required));
+        assert_eq!(fitting.complete.as_ref().unwrap().len(), 13);
+        assert!(!fitting.fits(&required, &values));
+        assert!(!values.fits(&required));
+        let wide = tree(object(&[("x", Ty::Int), ("y", Ty::Int)]), true);
+        let narrow = tree(object(&[("x", Ty::Int)]), false);
+        assert!(wide.fits(&narrow));
+        assert!(!wide.fits_strictly(&narrow));
     }
 
     #[test]
