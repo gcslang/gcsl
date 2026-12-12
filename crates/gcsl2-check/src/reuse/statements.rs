@@ -202,6 +202,7 @@ impl Groups {
             hints,
             impls,
             calls,
+            evaluations,
             kinds,
             scopes,
             units,
@@ -240,6 +241,9 @@ impl Groups {
         }
         for item in calls {
             parts[group(item.span.file)].calls.push(item);
+        }
+        for item in evaluations {
+            parts[group(item.span.file)].evaluations.push(item);
         }
         for item in kinds {
             parts[group(item.name.file)].kinds.push(item);

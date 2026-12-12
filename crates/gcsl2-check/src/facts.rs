@@ -28,6 +28,8 @@
 //!   written, its signature, with the call's own types once they are worked
 //!   out, and the parameters each argument fills, by the rules calls are
 //!   matched by. See [`CallFact`].
+//! - **Evaluation:** where checking requires an ordered step and how a
+//!   `try` handles its result. See [`EvaluationFact`].
 //! - **Types:** each expression's, as checked, which for a name is the
 //!   type narrowing gives it there; each binding's and parameter's whose
 //!   type was not written; and each definition's and lambda's result whose
@@ -459,6 +461,42 @@ pub struct ImplFact {
     pub methods: Vec<(SymbolKey, Option<SymbolKey>)>,
 }
 
+/// A static evaluation rule, independent of which branch is selected,
+/// which items are read or how a host answers a request.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct EvaluationFact {
+    /// The expression to which the rule applies.
+    pub span: Span,
+    /// The keyword or callee to show the rule on.
+    pub at: Span,
+    /// A direct operand whose evaluation the rule can help explain.
+    pub input: Option<Span>,
+    /// What the checker established at this use.
+    pub kind: EvaluationKind,
+}
+
+/// How an expression requests work. None of these facts asserts that
+/// the program reaches this expression.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EvaluationKind {
+    /// A call of a function with an ordered signature.
+    Ordered,
+    /// A call given an ordered callback that it runs in place.
+    OrderedCallback,
+    /// An ordered step inside a function whose caller supplies the
+    /// callback, which might itself be unordered.
+    ForwardedCallback,
+    /// The checker has seen both the body and the handler of a `try`.
+    Try {
+        /// Whether this `try` is lowered as an ordered step.
+        ordered: bool,
+        /// Whether the body has any potential errors to catch.
+        fallible: bool,
+        /// Whether its successful result is a list.
+        list: bool,
+    },
+}
+
 /// A call of something callable, as signature help shows it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CallFact {
@@ -862,6 +900,8 @@ pub struct Facts {
     pub impls: Vec<ImplFact>,
     /// Each call of something callable, in order of where it is.
     pub calls: Vec<CallFact>,
+    /// Evaluation rules in source order, by whole expression.
+    pub evaluations: Vec<EvaluationFact>,
     /// The names that refer to a kind and one of its definitions.
     pub kinds: Vec<KindUse>,
     /// What each scope declared, in order of the scopes: see the
@@ -1033,6 +1073,7 @@ pub(crate) struct Recorder {
     defaults: Defaults,
     /// Each call of something callable, by the call's place.
     calls: Fast<Span, (CallRecord, Within)>,
+    evaluations: Fast<Span, (EvaluationFact, Within)>,
     kinds: Vec<(KindUse, Within)>,
     /// What each path through a dotted binding names, as `dev.peios` and
     /// `dev.peios.installerd` through `dev`: see [`Checker::note_dotted`].
@@ -1308,6 +1349,62 @@ impl Checker<'_> {
         }
     }
 
+    /// Record the same ordering decision that lowers this call. The
+    /// declared signature alone cannot say how a callback was supplied.
+    #[inline(never)]
+    pub(crate) fn note_ordered_call(&mut self, span: Span, kind: EvaluationKind) {
+        if let Some((recorder, owner)) = self.recording()
+            && let Some((call, _)) = recorder.calls.get(&span)
+        {
+            let fact = EvaluationFact {
+                span,
+                at: call.callee,
+                input: None,
+                kind,
+            };
+            recorder.evaluations.insert(span, (fact, owner));
+        }
+    }
+
+    /// Use the body's type before it is combined with the fallback.
+    #[inline(never)]
+    pub(crate) fn note_try_evaluation(
+        &mut self,
+        expr: &gcsl2_syntax::ast::TryExpr,
+        ty: &Ty,
+        fallible: bool,
+        ordered: bool,
+    ) {
+        let Some(token) = expr.try_token() else {
+            return;
+        };
+        let span = self.span(expr.syntax());
+        let at = Span::new(self.file, token.text_range());
+        let input = expr
+            .body()
+            .map(|body| self.span(crate::function::unparenthesized(&body).syntax()));
+        let list = matches!(ty.unfold(), Ty::List(_) | Ty::Tuple(_));
+        let kind = EvaluationKind::Try {
+            ordered,
+            fallible,
+            list,
+        };
+        if let Some((recorder, owner)) = self.recording() {
+            recorder.evaluations.insert(
+                span,
+                (
+                    EvaluationFact {
+                        span,
+                        at,
+                        input,
+                        kind,
+                    },
+                    owner,
+                ),
+            );
+        }
+    }
+
     /// Notes that the callee of `call` was just checked, so that the call
     /// is recorded with what it calls, which is found next: see
     /// [`Checker::calling`].
@@ -1353,6 +1450,8 @@ impl Checker<'_> {
             arguments: self.call_arguments(function, matched, call.trailing()),
         };
         if let Some((recorder, owner)) = self.recording() {
+            // Rechecking on trial can decide on a different order.
+            recorder.evaluations.remove(&span);
             recorder.calls.insert(span, (record, owner));
         }
     }
@@ -2891,8 +2990,16 @@ impl Checker<'_> {
             .collect();
         kinds.sort_unstable_by_key(|usage| SpanKey::of(usage.name));
         kinds.dedup();
+        let mut evaluations: Vec<_> = recorder
+            .evaluations
+            .into_values()
+            .filter(|(_, owner)| keep(owner))
+            .map(|(fact, _)| fact)
+            .collect();
+        evaluations.sort_unstable_by_key(|fact| SpanKey::of(fact.span));
         Some(Facts {
             kinds,
+            evaluations,
             occurrences: occurrences.into_values().collect(),
             more,
             links,

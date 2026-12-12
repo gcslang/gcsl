@@ -366,6 +366,17 @@ impl Checker<'_> {
             } else {
                 self.ordered_at(span);
             }
+            if self.recorder.is_some() {
+                use crate::facts::EvaluationKind;
+                self.note_ordered_call(
+                    span,
+                    if call_only {
+                        EvaluationKind::ForwardedCallback
+                    } else {
+                        EvaluationKind::Ordered
+                    },
+                );
+            }
             return true;
         }
         let runs = |index: usize| {
@@ -404,6 +415,17 @@ impl Checker<'_> {
             self.ordered_at(span);
         } else if maybe {
             self.maybe_ordered();
+        }
+        if self.recorder.is_some() && (given_ordered || maybe) {
+            use crate::facts::EvaluationKind;
+            self.note_ordered_call(
+                span,
+                if given_ordered {
+                    EvaluationKind::OrderedCallback
+                } else {
+                    EvaluationKind::ForwardedCallback
+                },
+            );
         }
         given_ordered || maybe
     }
@@ -1168,6 +1190,14 @@ impl Checker<'_> {
             return Typed { node: None, ty };
         };
         let node = self.add(NodeKind::Try(Box::new(TryNode { body, catch })), span);
+        if self.recorder.is_some() {
+            self.note_try_evaluation(
+                expr,
+                &value.ty,
+                caught != Ty::Never,
+                self.stepped_since(mark),
+            );
+        }
         // A `try` with ordered code in it runs where it is written.
         self.step_if_stepped(mark, Typed::new(node, ty), span)
     }
