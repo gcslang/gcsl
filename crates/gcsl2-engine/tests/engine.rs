@@ -266,6 +266,18 @@ fn an_answer_that_comes_out_the_same_does_not_recompute_what_uses_it() {
 }
 
 #[test]
+fn evicting_a_derived_answer_refreshes_its_dependents() {
+    let mut engine = Engine::new(world(&[("a", "hello")]));
+    assert_eq!(engine.ask(&Twice("a")), 10);
+    engine.evict(&Length("a"));
+    assert_eq!(engine.ask(&Twice("a")), 10);
+    assert_eq!(engine.env().computed(Length("a")), 2);
+    assert_eq!(engine.env().computed(Twice("a")), 2);
+    engine.set(&Text("a"), "a".into());
+    assert_eq!(engine.ask(&Twice("a")), 2);
+}
+
+#[test]
 fn an_invalidated_input_is_read_again_when_next_needed() {
     let mut engine = Engine::new(world(&[("a", "hello")]));
     assert_eq!(engine.ask(&Twice("a")), 10);

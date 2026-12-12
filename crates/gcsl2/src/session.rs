@@ -66,6 +66,17 @@ pub struct Session {
     overlay: Arc<Overlay>,
     /// Every file the session has found, as the last request read them.
     sources: Arc<SourceMap>,
+    /// At most one completed analysis. The session options and host are
+    /// fixed, and editing any input advances the engine revision.
+    last_analysis: Option<Snapshot>,
+}
+
+struct Snapshot {
+    path: PathBuf,
+    module: bool,
+    revision: u64,
+    analysis: Arc<Analysis>,
+    sources: Arc<SourceMap>,
 }
 
 impl Session {
@@ -78,6 +89,7 @@ impl Session {
             front: Front::new(env),
             overlay,
             sources: Arc::new(SourceMap::new()),
+            last_analysis: None,
         }
     }
 
@@ -101,6 +113,7 @@ impl Session {
             front: Front::new(env),
             overlay,
             sources: Arc::new(SourceMap::new()),
+            last_analysis: None,
         }
     }
 
@@ -111,6 +124,7 @@ impl Session {
     pub fn set_text(&mut self, path: &Path, text: impl Into<Arc<str>>) {
         let path = normalize(path);
         let text: Arc<str> = text.into();
+        self.last_analysis = None;
         let added = self.overlay.texts().insert(path.clone(), text.clone());
         self.front.set(&Text(Source::Path(path.clone())), Ok(text));
         // A file that was not given before may not be on disk, and is now
@@ -127,8 +141,20 @@ impl Session {
         if self.overlay.texts().remove(&path).is_none() {
             return;
         }
-        self.front.invalidate(&Text(Source::Path(path.clone())));
+        self.last_analysis = None;
+        self.retire(&path);
         self.invalidate_dirs_above(&path);
+    }
+
+    // File identifiers live for the entire session. The lossless syntax
+    // tree of a retired file need not. Requests that still hold a parse or
+    // a source snapshot retain their own references.
+    fn retire(&mut self, path: &Path) {
+        let source = Source::Path(path.to_owned());
+        if let Some(file) = self.front.env().known_file(&source) {
+            self.front.evict(&files::Parsed(file));
+        }
+        self.front.invalidate(&Text(source));
     }
 
     /// Says that the file or directory at `path` on disk changed, was made
@@ -138,6 +164,7 @@ impl Session {
     /// disk: a tool tells it. A file whose text a tool has given is read
     /// from that text until it is cleared.
     pub fn disk_changed(&mut self, path: &Path) {
+        self.last_analysis = None;
         let path = normalize(path);
         let (files, dirs) = {
             let read = self.overlay.read();
@@ -150,7 +177,7 @@ impl Session {
             (files, dirs)
         };
         for file in files {
-            self.front.invalidate(&Text(Source::Path(file)));
+            self.retire(&file);
         }
         for dir in dirs {
             self.front.invalidate(&Entries(dir));
@@ -195,7 +222,11 @@ impl Session {
     /// # Errors
     ///
     /// If `path` is in no module.
-    pub fn parse_module(&mut self, jobs: &dyn Jobs, path: &Path) -> io::Result<crate::ParsedModule> {
+    pub fn parse_module(
+        &mut self,
+        jobs: &dyn Jobs,
+        path: &Path,
+    ) -> io::Result<crate::ParsedModule> {
         let module = crate::parse_module_in(&self.front, jobs, path)?;
         self.sources = Arc::new(self.snapshot());
         Ok(module)
@@ -239,6 +270,9 @@ impl Session {
     ///
     /// If `path` is in no module.
     pub fn analyze_module(&mut self, jobs: &dyn Jobs, path: &Path) -> io::Result<Arc<Analysis>> {
+        if let Some(answer) = self.cached(path, true) {
+            return Ok(answer);
+        }
         let checked = self.module_checked(jobs, path, true);
         let mut phases = Phases::start();
         self.sources = Arc::new(self.snapshot());
@@ -246,7 +280,7 @@ impl Session {
         let (checked, facts) = checked?;
         let analysis = Arc::new(Analysis::new(checked.diagnostics, facts, &self.sources));
         phases.end(self.front.env(), "merging facts");
-        Ok(analysis)
+        Ok(self.remember(path, true, analysis))
     }
 
     /// Checks the program that running `path` would load, keeping what
@@ -257,14 +291,42 @@ impl Session {
     ///
     /// If the file at `path` cannot be read.
     pub fn analyze_file(&mut self, jobs: &dyn Jobs, path: &Path) -> io::Result<Arc<Analysis>> {
+        if let Some(answer) = self.cached(path, false) {
+            return Ok(answer);
+        }
         let checked = self.file_checked(jobs, path, true, None);
         self.sources = Arc::new(self.snapshot());
         let checked = checked?;
-        Ok(Arc::new(Analysis::new(
+        let analysis = Arc::new(Analysis::new(
             checked.diagnostics,
             checked.facts,
             &self.sources,
-        )))
+        ));
+        Ok(self.remember(path, false, analysis))
+    }
+
+    fn cached(&mut self, path: &Path, module: bool) -> Option<Arc<Analysis>> {
+        let last = self.last_analysis.as_ref()?;
+        if last.revision == self.front.revision()
+            && last.module == module
+            && last.path == path
+            && Arc::ptr_eq(&last.sources, &self.sources)
+        {
+            return Some(last.analysis.clone());
+        }
+        self.last_analysis = None;
+        None
+    }
+
+    fn remember(&mut self, path: &Path, module: bool, analysis: Arc<Analysis>) -> Arc<Analysis> {
+        self.last_analysis = Some(Snapshot {
+            path: path.to_owned(),
+            module,
+            revision: self.front.revision(),
+            analysis: analysis.clone(),
+            sources: self.sources.clone(),
+        });
+        analysis
     }
 
     /// Every file the session has found, each by its [`FileId`], with its

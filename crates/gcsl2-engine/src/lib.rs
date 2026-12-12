@@ -877,6 +877,20 @@ impl<E: Send + Sync + 'static> Engine<E> {
         });
     }
 
+    /// Releases a cached answer, including its dependencies, immediately.
+    /// A dependent keeps the slot and refreshes it by key as usual. Since
+    /// there is no old answer to compare with, this also makes dependents
+    /// recompute on their next use. Prefer [`Self::invalidate`] for inputs
+    /// which are likely to be read again with the same contents.
+    pub fn evict<Q: Question<E>>(&mut self, question: &Q) {
+        self.revision += 1;
+        self.with_table(|table: &Answers<Q, E>| {
+            if let Some(slot) = lock(table.shard(question)).get(question) {
+                *lock(&slot.state) = State::Empty;
+            }
+        });
+    }
+
     /// Forgets the answer to the input `question`, so that it is read again
     /// the next time it is needed, starting a new revision. What depends on
     /// it is computed again only if it reads differently.

@@ -86,6 +86,60 @@ fn what_each_kind_of_edit_computes_again() {
     assert_eq!(shown, COUNTS);
 }
 
+#[test]
+fn an_analysis_and_its_sources_are_reused_and_retired_together() {
+    let mut session = Session::new(Arc::new(module()), &Options::new());
+    let path = Path::new("/proj/run/few.gcsls");
+    let first = session.analyze_file(&Sequential, path).unwrap();
+    let sources = session.sources();
+    let id = session.file(path).unwrap();
+    let text = sources.file(id).text().clone();
+    assert!(Arc::ptr_eq(
+        &first,
+        &session.analyze_file(&Sequential, path).unwrap()
+    ));
+    assert!(Arc::ptr_eq(&sources, &session.sources()));
+    session.set_text(path, "unknownVariable");
+    let next = session.analyze_file(&Sequential, path).unwrap();
+    assert!(!next.diagnostics.is_empty());
+    assert!(!Arc::ptr_eq(&first, &next));
+    assert_eq!(&**session.sources().file(id).text(), "unknownVariable");
+    assert_eq!(sources.file(id).text(), &text);
+    session.clear_text(path);
+    assert!(
+        session
+            .analyze_file(&Sequential, path)
+            .unwrap()
+            .diagnostics
+            .is_empty()
+    );
+    assert_eq!(session.sources().file(id).text(), &text);
+}
+
+#[test]
+fn a_retired_overlay_releases_its_parse_but_keeps_its_file_number() {
+    use crate::files::Parsed;
+    let mut session = Session::new(
+        Arc::new(MemoryHost::new().with_file("/p/mod.gcsl", "")),
+        &Options::new(),
+    );
+    let top = Path::new("/p");
+    let file = Path::new("/p/temp.gcsl");
+    session.set_text(file, format!("# {}\nv = 1", "x".repeat(128 * 1024)));
+    session.parse_module(&Sequential, top).unwrap();
+    let id = session.file(file).unwrap();
+    let old = Arc::downgrade(&session.front.ask(&Parsed(id)));
+    assert!(old.upgrade().is_some());
+    session.clear_text(file);
+    session.parse_module(&Sequential, top).unwrap();
+    assert!(old.upgrade().is_none());
+    assert!(session.sources().file(id).text().is_empty());
+    session.set_text(file, "v = 2");
+    session.parse_module(&Sequential, top).unwrap();
+    assert_eq!(session.file(file), Some(id));
+    assert_eq!(&**session.sources().file(id).text(), "v = 2");
+}
+
 /// What each analysis computed. With no edit, or one to a file the module
 /// does not load, the program is the same, and nothing of it is computed
 /// again. After any edit to a file it loads, every definition is checked
@@ -106,7 +160,6 @@ cold: 0 diagnostics
   ProgramDeclared: 1
   Text: 68
 nothing changed: 0 diagnostics
-  (restarts): 1
 a file the module does not load changed: 0 diagnostics
   (restarts): 1
   Entries: 2
