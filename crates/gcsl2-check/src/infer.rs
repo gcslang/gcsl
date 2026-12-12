@@ -30,7 +30,7 @@ use gcsl2_syntax::ast::{Arg, Expr, TypeExpr};
 
 use crate::expr::quoted;
 use crate::function::{BodySyntax, Given, Spreading, is_call_only, lambda_body, unparenthesized};
-use crate::ty::{DeclId, FnTy, Literal, NamedTy, ObjectTy, TypeVar, spread_into};
+use crate::ty::{AppliedAlias, DeclId, FnTy, Literal, NamedTy, ObjectTy, TypeVar, spread_into};
 use crate::{Checker, Ty, Typed};
 
 /// What a call's arguments say about a type parameter: each type found,
@@ -415,14 +415,23 @@ fn substitute_known(ty: &Ty, vars: &[Arc<TypeVar>], found: &Found) -> Ty {
 /// parameters among `vars` that `param`, the type it is given where,
 /// mentions. The argument is at `at`.
 pub(crate) fn unify(param: &Ty, arg: &Ty, vars: &[Arc<TypeVar>], found: &mut Found, at: Span) {
-    unify_in(param, arg, vars, found, at, &mut Vec::new());
+    unify_in(param, arg, vars, found, at, &mut Matching::default());
 }
 
 /// Matching a recursive alias may meet the same parameter and argument
 /// again. Each expansion makes fresh aliases, so compare their meanings
 /// as written, including the type arguments on both sides. An anonymous
 /// chain can still give a different type at each step.
-type Path = Vec<(Arc<NamedTy>, Ty)>;
+#[derive(Default)]
+struct Matching {
+    active: Vec<(Arc<NamedTy>, Ty)>,
+    // One argument contributes the union of the types found. Repeating
+    // the same pair can only contribute the same candidates at the same
+    // span. Retain both types so the application keys stay valid.
+    matched: Option<AliasMatches>,
+}
+
+type AliasMatches = HashMap<(AppliedAlias, AppliedAlias), (Ty, Ty)>;
 
 fn unify_in(
     param: &Ty,
@@ -430,7 +439,7 @@ fn unify_in(
     vars: &[Arc<TypeVar>],
     found: &mut Found,
     at: Span,
-    path: &mut Path,
+    path: &mut Matching,
 ) {
     if matches!(arg, Ty::Error) {
         return;
@@ -448,17 +457,28 @@ fn unify_in(
                 .push((arg.clone(), at));
         }
         Ty::Named(named) if named.def.is_alias() => {
-            if path.iter().any(|(p, a)| p == named && a == arg) {
+            if path.active.iter().any(|(p, a)| p == named && a == arg) {
                 return;
             }
-            path.push((named.clone(), arg.clone()));
+            if !path.active.is_empty()
+                && let Some(left) = AppliedAlias::of(param)
+                && let Some(right) = AppliedAlias::of(arg)
+            {
+                let std::collections::hash_map::Entry::Vacant(entry) =
+                    path.matched.get_or_insert_default().entry((left, right))
+                else {
+                    return;
+                };
+                entry.insert((param.clone(), arg.clone()));
+            }
+            path.active.push((named.clone(), arg.clone()));
             let from_impl = named.def.is_trait()
                 && !named.def.params.is_empty()
                 && unify_through_impls(named, arg, vars, found, at, path);
             if !from_impl {
                 unify_in(named.payload(), arg, vars, found, at, path);
             }
-            path.pop();
+            path.active.pop();
         }
         Ty::Named(named) => {
             if let Ty::Named(given) = arg.unfold()
@@ -576,7 +596,7 @@ fn unify_through_impls(
     vars: &[Arc<TypeVar>],
     found: &mut Found,
     at: Span,
-    path: &mut Path,
+    path: &mut Matching,
 ) -> bool {
     let Some(shape) = trait_use.def.shape() else {
         return false;
@@ -606,7 +626,11 @@ fn unify_through_impls(
             _ => {
                 for head in &shape.heads {
                     let mut own: Found = HashMap::new();
+                    // Each impl infers its own variables independently.
+                    // Only the active recursion path crosses this boundary.
+                    let outer = path.matched.take();
                     unify_in(&head.ty, &member, &head.vars, &mut own, at, path);
+                    path.matched = outer;
                     let map: HashMap<DeclId, Ty> = head
                         .vars
                         .iter()
@@ -660,4 +684,65 @@ fn without_fields(arg: &Ty, object: &ObjectTy) -> Ty {
 /// Whether `ty` mentions any of `vars`.
 pub(crate) fn mentions(ty: &Ty, vars: &[Arc<TypeVar>]) -> bool {
     ty.any_var(|var| vars.iter().any(|known| known.id() == var.id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ty::{DefKind, Role, TypeDef};
+    use gcsl2_diagnostics::FileId;
+
+    #[test]
+    fn repeated_alias_pairs_supply_each_distinct_candidate_once() {
+        let at = |i: u32| Span::new(FileId::from_index(0), TextRange::empty(i.into()));
+        let var = |i| Arc::new(TypeVar::new(DeclId::At(at(i), Role::Param), "T".into()));
+        let pair = |a, b| {
+            Ty::Object(Arc::new(ObjectTy::new(vec![
+                ("a".into(), a),
+                ("b".into(), b),
+            ])))
+        };
+        let applied =
+            |def: &Arc<TypeDef>, arg| Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![arg])));
+        let mut previous = None;
+        for i in 0..12 {
+            let t = var(i);
+            let def = Arc::new(TypeDef::new(
+                DeclId::At(at(i), Role::Type),
+                format!("Branch{i}").into(),
+                vec![t.clone()],
+                DefKind::Alias,
+            ));
+            def.set_target(match &previous {
+                Some(child) => pair(
+                    applied(child, Ty::Var(t.clone())),
+                    applied(child, Ty::Var(t)),
+                ),
+                None => Ty::Var(t),
+            });
+            def.check_recursion();
+            previous = Some(def);
+        }
+        let top = previous.unwrap();
+        let t = var(12);
+        let item = applied(&top, Ty::Var(t.clone()));
+        let param = pair(item.clone(), item);
+        let argument = pair(applied(&top, Ty::Int), applied(&top, Ty::String));
+        let mut found = Found::new();
+        unify(
+            &param,
+            &argument,
+            std::slice::from_ref(&t),
+            &mut found,
+            at(20),
+        );
+        let candidates = &found[t.id()];
+        assert_eq!(candidates.len(), 2);
+        for ((candidate, span), expected) in candidates.iter().zip([Ty::Int, Ty::String]) {
+            // Branch0<T> names T. Inference preserves the written alias.
+            assert!(matches!(candidate, Ty::Named(_)));
+            assert_eq!(candidate.unfold(), &expected);
+            assert_eq!(*span, at(20));
+        }
+    }
 }
