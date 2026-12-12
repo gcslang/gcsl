@@ -2,7 +2,7 @@
 //! evaluator resumes it after forcing just that part. Already computed
 //! host values and object keys use the same tests without a machine.
 
-use super::{Machine, Task, equal};
+use super::{Machine, Task, values_equal};
 use crate::ir::Program;
 use crate::lazy::Lazy;
 use crate::types::{RtType, TypeDefKind};
@@ -184,7 +184,7 @@ impl TypeTesting {
                 self,
                 !matches!(value, Value::Marked(_))
                     && std::mem::discriminant(&literal) == std::mem::discriminant(&value)
-                    && equal(&literal, &value),
+                    && values_equal(&literal, &value),
             ),
             RtType::Union(members) => {
                 let lazy = Lazy::done(value);
