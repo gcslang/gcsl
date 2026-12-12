@@ -398,6 +398,29 @@ fn an_endless_iterator_gives_as_much_as_is_asked() {
 }
 
 #[test]
+fn sorting_keeps_marks_and_unrequested_payloads() {
+    cases(&[
+        (
+            r#"fn key(_x: Int): Int { abort "key" }
+[1].sort(key).first()"#,
+            "1",
+        ),
+        (
+            r#"type Box = distinct { k: Int; v: String }
+let xs = [Box{ k = 1; v = "b" }, Box{ k = 1; v = "a" }, Box{ k = 0; v = "c" }]
+xs.sort(x => x.k)"#,
+            r#"[Box{ k = 0; v = "c" }, Box{ k = 1; v = "b" }, Box{ k = 1; v = "a" }]"#,
+        ),
+        (
+            r#"fn fail(): String { throw "payload" }
+let xs = [{ k = 3; value = fail() }, { k = 1; value = "good" }, { k = 2; value = "also good" }]
+xs.sort(x => x.k).take(2).map(x => x.value)"#,
+            r#"["good", "also good"]"#,
+        ),
+    ]);
+}
+
+#[test]
 fn sort_is_stable_in_both_directions() {
     let text = r#"let xs = [{ k = 1; n = "a" }, { k = 0; n = "b" }, { k = 1; n = "c" }, { k = 0; n = "d" }]
 [xs.sort(x => x.k).map(x => x.n), xs.sort(x => x.k, descending = true).map(x => x.n)]"#;

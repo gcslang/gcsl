@@ -82,6 +82,23 @@ fn nothing_read_from_another_directory_is_kept_once_the_value_is_dropped() {
 }
 
 #[test]
+fn sorting_does_not_convert_every_remaining_row_after_each_item() {
+    let peak = |n: usize| {
+        let program = format!("let xs = for i in 0..{n} {{ (i * 7919) % {n} }}\nxs.sort().len()");
+        let (peak, left) = measure(&program);
+        assert_eq!(left, 0);
+        peak
+    };
+    let (small, large) = (peak(128), peak(512));
+    // Four times as many rows and two extra levels of merging. Converting
+    // both tails on every step used to retain a quadratic number of slots.
+    assert!(
+        large <= 7 * small,
+        "128 rows held {small}, 512 held {large}"
+    );
+}
+
+#[test]
 fn a_loop_that_reads_another_directory_keeps_only_what_is_still_needed() {
     let main = |n: usize| {
         format!(

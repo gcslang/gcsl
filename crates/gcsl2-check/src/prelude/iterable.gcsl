@@ -330,7 +330,10 @@ let fn sorted<T>(keyed: List<{ key: Comparable; item: T }>, descending: Bool): L
     mergeSorted(keyed, if descending { -1 } else { 1 }).map(each => each.item)
 }
 
-let fn mergeSorted<T>(items: List<{ key: Comparable; item: T }>, sign: Int): List<{ key: Comparable; item: T }> {
+# Keep each row's type across a split and every step of a merge. Only
+# the key is needed here. Giving the tail a new object type on each
+# step would convert all its remaining items repeatedly.
+let fn mergeSorted<Row: { key: Comparable }>(items: List<Row>, sign: Int): List<Row> {
     let count = items.len()
     if count < 2 { return items }
     let half = count // 2
@@ -339,8 +342,8 @@ let fn mergeSorted<T>(items: List<{ key: Comparable; item: T }>, sign: Int): Lis
 
 # Two lists in order, merged in order: an item of `right` goes first only if
 # its key comes strictly first.
-let fn merged<T>(left: List<{ key: Comparable; item: T }>, right: List<{ key: Comparable; item: T }>, sign: Int): List<{ key: Comparable; item: T }> {
-    listPulled({ left = left; right = right }, (state: { left: List<{ key: Comparable; item: T }>; right: List<{ key: Comparable; item: T }> }) => {
+let fn merged<Row: { key: Comparable }>(left: List<Row>, right: List<Row>, sign: Int): List<Row> {
+    listPulled({ left = left; right = right }, (state: { left: List<Row>; right: List<Row> }) => {
         let mine = listNext(state.left)
         let theirs = listNext(state.right)
         if mine is None and theirs is None { return none }
