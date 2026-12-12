@@ -35,6 +35,8 @@ use crate::ir::{CallShape, Program};
 use crate::key::Key;
 use crate::value::{MarkId, Shape, Value};
 
+mod inspect;
+
 /// A type, as a value.
 #[derive(Clone, Debug)]
 pub enum RtType {
@@ -427,6 +429,7 @@ impl Program {
         Fitting {
             program: self,
             assumed: Vec::new(),
+            inspect: false,
         }
         .fits(a, b)
     }
@@ -472,6 +475,9 @@ impl RtObject {
 /// Working out whether one type fits another.
 struct Fitting<'p> {
     program: &'p Program,
+    /// A trait inspection has the generic implementation heads needed
+    /// to specialize each trait use, even inside another receiver type.
+    inspect: bool,
     /// The pairs of types being compared, one of which is declared, that
     /// enclose the comparison under way. Each is taken to fit while it is
     /// being worked out, so that types that refer to themselves can be
@@ -514,6 +520,15 @@ impl Fitting<'_> {
     /// what it means.
     fn unfold(&mut self, a: &RtType, b: &RtType) -> bool {
         use RtType as T;
+        if self.inspect
+            && let (T::Named(mine), T::Named(theirs)) = (a, b)
+            && mine.def == theirs.def
+            && !mine.args.is_empty()
+            && let Some(info) = self.program.inspected_trait(mine.def)
+            && self.arguments_fit(&mine.args, &theirs.args, &info.variance)
+        {
+            return true;
+        }
         let alias = |ty: &RtType| match ty {
             T::Named(named) => matches!(self.program.type_def(named.def).kind, TypeDefKind::Alias),
             _ => false,
@@ -522,14 +537,14 @@ impl Fitting<'_> {
             let T::Named(named) = a else {
                 unreachable!("checked above")
             };
-            let payload = self.program.payload(named);
+            let payload = self.alias_payload(named);
             return self.fits(&payload, b);
         }
         if alias(b) {
             let T::Named(named) = b else {
                 unreachable!("checked above")
             };
-            let payload = self.program.payload(named);
+            let payload = self.alias_payload(named);
             return self.fits(a, &payload);
         }
         match (a, b) {

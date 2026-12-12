@@ -76,6 +76,10 @@ fn a_loaded_unit_can_declare_another_member() {
             "/proj/main.gcsl",
             "import \"inspect\"\nimport Shape from shapes\nimport more\ninspect.members(Shape)",
         );
+    check_files(files, "[Shape::Circle]");
+}
+
+fn check_files(files: MemoryHost, expected: &str) {
     let mut sources = SourceMap::new();
     let outcome = run_file(
         &mut sources,
@@ -89,7 +93,63 @@ fn a_loaded_unit_can_declare_another_member() {
         "{}",
         render(&outcome.diagnostics, &sources, Color::Never)
     );
-    assert_eq!(outcome.value.unwrap().to_string(), "[Shape::Circle]");
+    assert_eq!(outcome.value.unwrap().to_string(), expected);
+}
+
+#[test]
+fn linked_answers_share_their_impl_heads() {
+    let files = MemoryHost::new()
+        .with_file("/proj/mod.gcsl", "")
+        .with_file(
+            "/proj/source/source.gcsl",
+            "type Source<T> = trait { fn first(): T }",
+        )
+        .with_file(
+            "/proj/more/more.gcsl",
+            "import Source from source
+type Box<T> = distinct { value: T }
+impl<T> Source<T> for Box<T> { fn first(): T { this.value } }
+fn boxed() { Box<Int> }",
+        )
+        .with_file(
+            "/proj/main.gcsl",
+            "import \"inspect\"
+import Source from source
+import more
+let item = more.boxed()
+[inspect.implements(item, type Source<Int>), inspect.implements(item, type Source<Bool>)]",
+        );
+    check_files(files, "[true, false]");
+}
+
+#[test]
+fn inspection_specializes_traits_on_both_sides_and_in_impl_receivers() {
+    check(
+        "type Source<T> = trait { fn first(): T }
+type Node<T> = distinct { value: T; next: Source<T>? }
+impl<T> Source<T> for Node<T> { fn first(): T { this.value } }
+type Alias = Source<Int>
+type Heads<T> = trait { fn head(): T }
+impl<T> Heads<T> for List<Source<T>> { fn head(): T { this[0].first() } }
+[inspect.implements(Alias, Source<Int>),
+ inspect.implements(Source<Int>, Source<String>),
+ inspect.implements(Source<Int>, Source<Int | String>),
+ inspect.implements(List<Node<Int>>, Heads<Int>),
+ inspect.implements(List<Node<Int>>, Heads<String>)]",
+        "[true, false, true, true, false]",
+    );
+}
+
+#[test]
+fn a_recursive_alias_can_be_a_trait_receiver() {
+    check(
+        "type Source<T> = trait { fn first(): T }
+type Chain = { n: Int; next: Chain? }
+type Similar = { n: Int; next: Similar? }
+impl Source<Int> for Chain { fn first(): Int { this.n } }
+[inspect.implements(Similar, Source<Int>), inspect.implements(Chain, Source<String>)]",
+        "[true, false]",
+    );
 }
 
 #[test]
@@ -115,6 +175,18 @@ impl Source<Int> for Int { fn first(): Int { this } }
  inspect.implements(Box<String>, Source<Int>),
  inspect.implements(Int, Source<Int | String>),
  inspect.implements(Int, Source<String>)]",
+        "[true, false, true, false]",
+    );
+    check(
+        "type Sink<Item> = trait { fn put(item: Item): Bool }
+type Narrow = distinct Int
+type Broad = distinct Int
+impl Sink<Int> for Narrow { fn put(_item: Int): Bool { true } }
+impl Sink<Int | String> for Broad { fn put(_item: Int | String): Bool { true } }
+[inspect.implements(Broad, Sink<Int>),
+ inspect.implements(Narrow, Sink<Int | String>),
+ inspect.implements(Sink<Int | String>, Sink<Int>),
+ inspect.implements(Sink<Int>, Sink<Int | String>)]",
         "[true, false, true, false]",
     );
 }

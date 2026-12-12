@@ -71,12 +71,17 @@ impl Checker<'_> {
         // inspected. The ordinary table already holds the union for a
         // plain trait. A generic trait additionally needs its impl heads.
         let mut traits = HashMap::new();
-        for id in self.trait_order.clone() {
-            let Some(&index) = self.rt_defs.get(&id) else {
+        // Translating an impl can register further declarations, e.g. a
+        // trait used only as a parameter bound. Follow those as well.
+        let mut cursor = 0;
+        while let Some(def) = self.rt_decls.get(cursor).cloned() {
+            cursor += 1;
+            if !def.is_trait() {
                 continue;
-            };
+            }
+            let index = self.rt_defs[def.id()];
             let mut info = InspectedTrait::default();
-            if let Some(shape) = self.traits[&id].def.shape() {
+            if let Some(shape) = def.shape() {
                 info.variance = shape.variance.iter().map(|v| (v.given, v.taken)).collect();
                 info.heads = shape
                     .heads
