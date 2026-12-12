@@ -243,13 +243,17 @@ impl Analysis {
                 ..Self::default()
             };
         };
-        let mut declared = owned(facts.declared);
-        let impls = std::mem::take(&mut declared.impls);
         let mut all = Vec::with_capacity(facts.answers.len() + 2);
-        all.push(declared);
-        all.push(facts.program);
-        all.extend(facts.answers.into_iter().map(owned));
+        all.push(facts.declared);
+        all.push(Arc::new(facts.program));
+        all.extend(facts.answers);
         let mut merged = Merged::with_room(&all, Places::new(&facts.order));
+        // A session may retain every answer. Clone shared facts one
+        // answer at a time, after sizing the destination from references.
+        let mut all = all.into_iter().map(Arc::unwrap_or_clone);
+        let mut declared = all.next().expect("declarations come first");
+        let impls = std::mem::take(&mut declared.impls);
+        merged.add(declared);
         for facts in all {
             merged.add(facts);
         }
@@ -679,10 +683,6 @@ const _: fn() = {
 
 /// The facts of `facts`, taken from it if nothing else holds them, as
 /// nothing does once the check that made them is dropped.
-fn owned(facts: Arc<Facts>) -> Facts {
-    Arc::try_unwrap(facts).unwrap_or_else(|shared| (*shared).clone())
-}
-
 /// Where each file comes in the order the request found its files, which
 /// is what puts places in different files, and the symbols declared at
 /// them, in order, rather than the numbers the files were given: see
@@ -718,7 +718,7 @@ struct Merged {
     /// Where each file comes.
     places: Places,
     /// Where in `known` each symbol is, by its key, in their order.
-    symbols: BTreeMap<SymbolKey, usize>,
+    symbols: HashMap<SymbolKey, usize>,
     /// What is known of each symbol, in the order found, and whether a
     /// computation that declared or checked it gave its type, which no
     /// later fact replaces: apart from `symbols`, so that the map moves
@@ -749,8 +749,8 @@ impl Merged {
     /// Facts being merged, with room for every fact about a place in
     /// `all`, which are merged into lists made once, not grown, and files
     /// in order by `places`.
-    fn with_room(all: &[Facts], places: Places) -> Self {
-        let room = |count: fn(&Facts) -> usize| all.iter().map(count).sum();
+    fn with_room(all: &[Arc<Facts>], places: Places) -> Self {
+        let room = |count: fn(&Facts) -> usize| all.iter().map(|facts| count(facts)).sum();
         Self {
             places,
             occurrences: Vec::with_capacity(room(|facts| facts.occurrences.len())),
@@ -849,23 +849,19 @@ impl Merged {
         // the order the request found them, so that one program's symbols
         // are numbered the same by any request that found its files in
         // that order, whatever numbers the files were given.
-        let mut keys: Vec<(&SymbolKey, usize)> = self
-            .symbols
-            .iter()
-            .map(|(key, index)| (key, *index))
-            .collect();
-        keys.sort_by_cached_key(|(key, _)| key.ordered_by(|file| places.of(file)));
-        let ids: HashMap<&SymbolKey, SymbolId> = keys
-            .iter()
-            .enumerate()
-            .map(|(index, (key, _))| {
-                (
-                    *key,
-                    SymbolId(u32::try_from(index).expect("fewer than 2 ** 32 symbols")),
-                )
-            })
-            .collect();
-        let id = |key: &SymbolKey| ids.get(key).copied();
+        // The ordering key includes the file identifier and the name,
+        // so it uniquely orders distinct symbols. Reuse the lookup table
+        // from merging, translating discovery order to source order.
+        let mut order: Vec<_> = (0..known.len()).collect();
+        order.sort_by_cached_key(|&index| {
+            let (fact, _) = known[index].as_ref().expect("each symbol once");
+            fact.key.ordered_by(|file| places.of(file))
+        });
+        let mut ids = vec![SymbolId(0); order.len()];
+        for (number, &index) in order.iter().enumerate() {
+            ids[index] = SymbolId(u32::try_from(number).expect("fewer than 2 ** 32 symbols"));
+        }
+        let id = |key: &SymbolKey| self.symbols.get(key).map(|&index| ids[index]);
         // Each kind of fact about places in turn, the facts merged let go
         // as the analysis's are made, so that few are held twice at once.
         let mut types = self.types;
@@ -984,9 +980,9 @@ impl Merged {
                 ty: hint.ty,
             });
         }
-        let symbols = keys
-            .iter()
-            .map(|(_, index)| known[*index].take().expect("each symbol once").0)
+        let symbols = order
+            .into_iter()
+            .map(|index| known[index].take().expect("each symbol once").0)
             .map(|mut fact| {
                 // One computation's facts give a symbol's places in the
                 // order of the files' numbers.
