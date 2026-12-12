@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use gcsl2::diagnostics::{Applicability, FileId, Severity, Span};
-use gcsl2::{Analysis, DirEntry, Files, Options, Sequential, Session, SourceMap, Target};
+use gcsl2::{Analysis, DirEntry, Files, Options, Session, SourceMap, Target};
 use gcsl2_syntax::{Parse, SyntaxNode};
 use lsp_types::{
     Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location,
@@ -233,10 +233,10 @@ pub(crate) fn check(
         let mut checker = session(disk.clone(), &job.documents);
         let diagnostics = program.and_then(|program| match program {
             Program::Module(top) => checker
-                .check_module(&Sequential, &top)
+                .check_module(&crate::jobs::EditorJobs, &top)
                 .map(|c| c.diagnostics),
             Program::File(file) => checker
-                .check_file(&Sequential, &file)
+                .check_file(&crate::jobs::EditorJobs, &file)
                 .map(|c| c.diagnostics),
         });
         match diagnostics {

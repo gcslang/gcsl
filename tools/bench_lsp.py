@@ -23,21 +23,20 @@ class Client:
         data = json.dumps({"jsonrpc": "2.0", **body}).encode()
         self.server.stdin.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
 
+    async def receive(self):
+        raw = await self.server.stdout.readuntil(b"\r\n\r\n")
+        headers = dict(line.split(b":", 1) for line in raw.strip().splitlines())
+        size = int(headers[b"Content-Length"])
+        return json.loads(await self.server.stdout.readexactly(size))
+
     async def request(self, method, params):
         self.next_id += 1
         self.send(id=self.next_id, method=method, params=params)
         await self.server.stdin.drain()
         while True:
-            raw = await self.server.stdout.readuntil(b"\r\n\r\n")
-            headers = dict(line.split(b":", 1) for line in raw.strip().splitlines())
-            size = int(headers[b"Content-Length"])
-            message = json.loads(await self.server.stdout.readexactly(size))
-            if "method" in message and "id" in message:
-                if message["method"] != "client/registerCapability":
-                    raise RuntimeError(message)
-                self.send(id=message["id"], result=None)
-            elif "id" in message:
-                if message["id"] != self.next_id or "error" in message:
+            message = await self.receive()
+            if "id" in message:
+                if message["id"] != self.next_id or "result" not in message:
                     raise RuntimeError(message)
                 return message["result"]
 
@@ -45,6 +44,12 @@ class Client:
         caps = {"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": watching}}}
         await self.request("initialize", {"capabilities": caps})
         self.send(method="initialized", params={})
+        if watching:
+            await self.server.stdin.drain()
+            registration = await self.receive()
+            if registration.get("method") != "client/registerCapability":
+                raise RuntimeError(registration)
+            self.send(id=registration["id"], result=None)
         text = path.read_text()
         document = {"uri": path.as_uri()}
         self.send(method="textDocument/didOpen", params={"textDocument": {

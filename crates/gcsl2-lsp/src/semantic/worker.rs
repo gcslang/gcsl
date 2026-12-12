@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
-use gcsl2::{Files, Sequential, Session};
+use gcsl2::{Files, Session};
 use lsp_server::{Connection, ErrorCode, RequestId, Response};
 
 use crate::analysis::{Documents, Program, Snapshot, session};
@@ -269,8 +269,8 @@ impl State {
             return Ok(None);
         }
         let analysis = match &program {
-            Program::Module(top) => engine.analyze_module(&Sequential, top),
-            Program::File(file) => engine.analyze_file(&Sequential, file),
+            Program::Module(top) => engine.analyze_module(&crate::jobs::EditorJobs, top),
+            Program::File(file) => engine.analyze_file(&crate::jobs::EditorJobs, file),
         }?;
         let snapshot = Arc::new(Snapshot {
             program,

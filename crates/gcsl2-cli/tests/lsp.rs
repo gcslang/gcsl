@@ -573,6 +573,51 @@ fn semantic_reuse_respects_watched_and_unwatched_disk_changes() {
 }
 
 #[test]
+fn registering_a_watcher_refreshes_changes_missed_during_registration() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    let sibling = dir.join("sibling.gcsl");
+    std::fs::write(&path, "").unwrap();
+    std::fs::write(&sibling, "fn answer(): Int { 42 }").unwrap();
+    let mut server = Server::start(dir);
+    server.request(
+        1,
+        "initialize",
+        json!({
+            "capabilities": {"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}}}
+        }),
+    );
+    server.notify("initialized", json!({}));
+    let Message::Request(watch) = server.receive() else {
+        panic!("missing watch request")
+    };
+    server.open(&path, "answer()");
+    let position = json!({
+        "textDocument": {"uri": uri(&path)}, "position":{"line":0,"character":3}
+    });
+    let hover = server.request(2, "textDocument/hover", position.clone());
+    assert_eq!(hover["contents"]["value"], "fn answer(): Int");
+
+    // There was no watcher yet to send didChangeWatchedFiles.
+    std::fs::write(&sibling, "fn answer(): String { \"new\" }").unwrap();
+    server.send(Response::new_ok(watch.id, Value::Null).into());
+    let hover = server.request(3, "textDocument/hover", position.clone());
+    assert_eq!(hover["contents"]["value"], "fn answer(): String");
+
+    // A save is an independent synchronization point, even before a
+    // matching file notification arrives.
+    std::fs::write(&sibling, "fn answer(): Int { 42 }").unwrap();
+    server.notify(
+        "textDocument/didSave",
+        json!({"textDocument":{"uri":uri(&path)}}),
+    );
+    let hover = server.request(4, "textDocument/hover", position);
+    assert_eq!(hover["contents"]["value"], "fn answer(): Int");
+    server.stop(5);
+}
+
+#[test]
 fn workspace_symbols_find_unopened_members_and_follow_unsaved_and_saved_edits() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

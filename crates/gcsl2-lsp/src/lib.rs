@@ -28,10 +28,13 @@ use serde_json::json;
 
 mod actions;
 mod analysis;
+mod jobs;
 mod search;
 mod semantic;
 mod source;
 mod syntax;
+#[cfg(test)]
+mod tests;
 
 use analysis::{Document, Documents, Job, Reports};
 use source::{Encoding, file_path};
@@ -311,7 +314,14 @@ impl Server<'_> {
                         }
                     }
                     Message::Response(response) if response.id == watch_id => {
-                        search.watching = response.response_result.is_ok();
+                        let watching = response.response_result.is_ok();
+                        // A disk edit between our first read and the client
+                        // installing its watcher may never be reported.
+                        if watching && !search.watching && !self.paths.is_empty() {
+                            self.schedule();
+                            self.disk_revision = self.revision;
+                        }
+                        search.watching = watching;
                     }
                     Message::Response(_) => {}
                 },
