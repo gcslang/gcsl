@@ -121,6 +121,12 @@ the value as their first argument. When a field hides a method of the same
 name, the field's completion detail shows how to reach the method if the
 checker knows a name for it.
 
+When a parameter's type lists strings, completion offers them as you
+write that argument, including inside the quotes. For example,
+`mode: "debug" | "release" | String` suggests `"debug"` and `"release"`
+while accepting any string. You can give the argument by position or
+by name.
+
 In Clackatoo, press `Ctrl+Space` in insert mode to ask for suggestions.
 Selecting a template such as `match` inserts its skeleton. Use `Tab` to
 move between the parts to fill in.

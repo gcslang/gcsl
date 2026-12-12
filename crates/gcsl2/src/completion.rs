@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use gcsl2_check::facts::{
     CasesFact, ExpectedFact, MemberFact, MemberFrom, Receiver, ReceiverFact, ScopeAt, ScopeFact,
-    SymbolKey, UnitFact,
+    StringArguments, SymbolKey, UnitFact,
 };
 use gcsl2_diagnostics::{FileId, SourceMap, Span, TextRange, TextSize};
 use gcsl2_syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
@@ -37,7 +37,9 @@ pub struct Completions {
     pub place: Place,
     /// The part of a name already typed at the offset, from the name's
     /// start to the offset, which may be empty: what a tool replaces. The
-    /// candidates are not filtered by it.
+    /// candidates are not filtered by it. For a string argument it
+    /// includes the opening quote. See [`Origin::StringArgument`] for
+    /// how much of an existing string to replace.
     pub typed: Span,
     /// What could be written there, each once. Names are in the order a
     /// lookup would find them, nearest first.
@@ -70,7 +72,8 @@ pub enum Place {
     /// A name in a type: the types and type parameters visible there.
     TypeName,
     /// Inside a call's parentheses, where an argument can begin: the
-    /// parameters not given yet, and every name visible there.
+    /// parameters not given yet, suggested string literals and every name
+    /// visible there. Inside quotes only literal values are offered.
     Argument {
         /// The call.
         call: Span,
@@ -113,7 +116,7 @@ pub enum Place {
 /// Something that could be written at a place.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Candidate {
-    /// What is written: a name, a keyword, or a type in a `match` case.
+    /// What is written: a name, a keyword, a quoted string, or a type in a `match` case.
     pub name: Arc<str>,
     /// What it is, if it is a symbol, a field or a method.
     pub role: Option<Role>,
@@ -186,6 +189,11 @@ pub enum Origin {
     Shared,
     /// A parameter of the call not given yet.
     Parameter,
+    /// A string literal in the current parameter's type.
+    StringArgument {
+        /// The span to replace, including any existing quotes.
+        replace: Span,
+    },
     /// A field of the type the block has to fit, not written yet.
     ExpectedField,
     /// A case a `match` has not handled, or an error a `catch` has not.
@@ -319,9 +327,48 @@ pub(crate) struct Tables {
     cases: BTreeMap<FileId, Vec<(TextRange, Cases)>>,
     /// Where each import path in each file leads, in order.
     targets: BTreeMap<FileId, Vec<(TextRange, u32)>>,
+    /// Only calls with literal suggestions, sorted in call order.
+    strings: BTreeMap<FileId, Vec<(TextRange, StringArguments)>>,
 }
 
 impl Tables {
+    /// The merger visits each call once, ordered by start and end.
+    pub(crate) fn record_strings(&mut self, call: Span, strings: StringArguments) {
+        self.strings
+            .entry(call.file)
+            .or_default()
+            .push((call.range, strings));
+    }
+
+    fn string_arguments(&self, call: Span, parameter: usize, replace: Span) -> Vec<Candidate> {
+        let Some(calls) = self.strings.get(&call.file) else {
+            return Vec::new();
+        };
+        let Ok(index) = calls
+            .binary_search_by_key(&(call.range.start(), call.range.end()), |(range, _)| {
+                (range.start(), range.end())
+            })
+        else {
+            return Vec::new();
+        };
+        calls[index]
+            .1
+            .iter()
+            .filter(|(param, _)| *param == parameter)
+            .map(|(_, name)| Candidate {
+                name: name.clone(),
+                role: None,
+                ty: None,
+                signature: None,
+                documentation: None,
+                symbol: None,
+                more: Vec::new(),
+                origin: Origin::StringArgument { replace },
+                hides: None,
+            })
+            .collect()
+    }
+
     /// The tables of what `recorded`, merged from every computation in
     /// the order added, with symbols numbered by `id`.
     pub(crate) fn new(recorded: Recorded, id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Self {
@@ -835,6 +882,7 @@ impl Tables {
         text += &per_file("expected", &self.expected, by_name);
         text += &per_file("cases", &self.cases, by_name);
         text += &per_file("targets", &self.targets, by_name);
+        text += &per_file("strings", &self.strings, by_name);
         text
     }
 }
@@ -940,6 +988,9 @@ impl Analysis {
                 candidates,
             };
         }
+        if let Some(string) = self.quoted_argument(&root, file, offset) {
+            return string;
+        }
         let at = At::new(&root, file, offset);
         let empty = Completions {
             place: Place::Nothing,
@@ -968,6 +1019,56 @@ impl Analysis {
             typed: at.typed,
             candidates,
         }
+    }
+
+    /// Only a direct argument is replaceable. A quote in a nested
+    /// expression, tagged string or interpolation must preserve that code.
+    fn quoted_argument(
+        &self,
+        root: &SyntaxNode,
+        file: FileId,
+        offset: TextSize,
+    ) -> Option<Completions> {
+        let token = root.token_at_offset(offset).left_biased()?;
+        if !matches!(
+            token.kind(),
+            SyntaxKind::StringOpen | SyntaxKind::StringContent
+        ) {
+            return None;
+        }
+        let string = token.parent()?;
+        if string.kind() != SyntaxKind::StringExpr
+            || !matches!(
+                string.parent()?.kind(),
+                SyntaxKind::ArgList | SyntaxKind::NamedArg
+            )
+            || string.first_token()?.text() != "\""
+            || string.children().next().is_some()
+            || string.text().contains_char('\n')
+            || string.text().contains_char('\r')
+        {
+            return None;
+        }
+        let found = self.call_at(file, offset)?;
+        let range = string.text_range();
+        let typed = Span::new(file, TextRange::new(range.start(), offset));
+        // When the closing quote is missing, the lexer may have consumed
+        // the rest of the line. Preserve anything after the cursor.
+        let replace = if string.last_token()?.kind() == SyntaxKind::StringClose {
+            Span::new(file, range)
+        } else {
+            typed
+        };
+        let candidates = self
+            .tables
+            .string_arguments(found.call.span, found.parameter?, replace);
+        (!candidates.is_empty()).then_some(Completions {
+            place: Place::Argument {
+                call: found.call.span,
+            },
+            typed,
+            candidates,
+        })
     }
 
     /// What can be written at `offset` in `file`, whose tree is `root`,
@@ -1098,6 +1199,24 @@ impl Analysis {
         at: &At,
     ) -> Option<(Place, Vec<Candidate>)> {
         let before = at.before.as_ref()?;
+        if before.kind() == SyntaxKind::Eq && before.parent()?.kind() == SyntaxKind::NamedArg {
+            // In an unfinished call, the argument ends at the equals
+            // sign, before the whitespace where the cursor may be.
+            let found = self.call_at(file, before.text_range().end())?;
+            let mut candidates =
+                self.tables
+                    .string_arguments(found.call.span, found.parameter?, at.typed);
+            if candidates.is_empty() {
+                return None;
+            }
+            self.add_expression_candidates(&mut candidates, file, offset);
+            return Some((
+                Place::Argument {
+                    call: found.call.span,
+                },
+                candidates,
+            ));
+        }
         if !matches!(before.kind(), SyntaxKind::LParen | SyntaxKind::Comma)
             || before.parent()?.kind() != SyntaxKind::ArgList
         {
@@ -1117,7 +1236,8 @@ impl Analysis {
                 }
             }
         };
-        let call = self.call_at(file, offset)?.call;
+        let found = self.call_at(file, offset)?;
+        let call = found.call;
         let mut given = vec![false; call.signature.params.len()];
         for argument in &call.arguments {
             if argument.span.range.contains_inclusive(offset) {
@@ -1150,6 +1270,9 @@ impl Analysis {
             })
             .collect();
         if !named {
+            if let Some(parameter) = found.parameter {
+                candidates.extend(self.tables.string_arguments(call.span, parameter, at.typed));
+            }
             self.add_expression_candidates(&mut candidates, file, offset);
         }
         Some((Place::Argument { call: call.span }, candidates))

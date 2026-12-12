@@ -38,16 +38,34 @@ pub(super) fn complete(
     let range = view.lines.range(typed, view.encoding);
     let mut offers = Vec::new();
     for candidate in &suggestions.candidates {
-        if candidate.origin == Origin::Keyword && prefix.starts_with('`') {
+        if matches!(
+            candidate.origin,
+            Origin::Keyword | Origin::StringArgument { .. }
+        ) && prefix.starts_with('`')
+        {
             continue;
         }
         let Some(name) = candidate.name.strip_prefix(import_prefix) else {
             continue;
         };
+        // At an unquoted prefix such as compile(de, match the contents
+        // but still insert the complete, properly escaped string.
+        let name = if matches!(candidate.origin, Origin::StringArgument { .. })
+            && !prefix.starts_with('"')
+        {
+            name.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(name)
+        } else {
+            name
+        };
         if let Some(quality) = quality(name, query, &folded) {
             let contextual = matches!(
                 candidate.origin,
-                Origin::Parameter | Origin::ExpectedField | Origin::Case
+                Origin::Parameter
+                    | Origin::ExpectedField
+                    | Origin::Case
+                    | Origin::StringArgument { .. }
             );
             let rank = if contextual {
                 0
@@ -80,6 +98,23 @@ pub(super) fn complete(
         .enumerate()
         .map(|(index, (_, offer))| {
             let mut item = match offer {
+                Offer::Candidate(
+                    Candidate {
+                        origin: Origin::StringArgument { replace },
+                        name,
+                        ..
+                    },
+                    filter,
+                ) => CompletionItem {
+                    label: name.to_string(),
+                    kind: Some(CompletionItemKind::VALUE),
+                    filter_text: Some(filter.to_owned()),
+                    text_edit: Some(edit(
+                        view.lines.range(replace.range, view.encoding),
+                        name.to_string(),
+                    )),
+                    ..Default::default()
+                },
                 Offer::Candidate(candidate, name) => candidate_item(
                     candidate,
                     name,

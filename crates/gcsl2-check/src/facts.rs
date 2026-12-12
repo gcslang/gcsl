@@ -443,6 +443,9 @@ pub struct CallFact {
     /// The signature of what it calls, as the call sees it before working
     /// out its own type arguments. Calls of one callable share one.
     pub signature: Arc<Signature>,
+    /// Suggested strings from the declared parameter types, including
+    /// aliases and open unions such as `"release" | String`.
+    pub strings: Option<StringArguments>,
     /// The signature with this call's types in place, if it has any: a
     /// generic callable's, with the type arguments the checker worked out
     /// for the call, and a lambda's checked at each call, with the types
@@ -452,6 +455,11 @@ pub struct CallFact {
     /// Each argument written, in order, the block after them last.
     pub arguments: Vec<Argument>,
 }
+
+/// A call's string literal suggestions, in declaration order, each with
+/// its parameter index and its complete GCSL spelling (including quotes).
+/// Calls of one callable share the list.
+pub type StringArguments = Arc<[(usize, Arc<str>)]>;
 
 /// An argument written in a call.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -2137,6 +2145,7 @@ impl Checker<'_> {
         // Calls of one callable share its signature, shown once: what is
         // called is held until all are shown, so no two are at one place.
         let mut signatures: HashMap<*const FnTy, Arc<Signature>> = HashMap::new();
+        let mut choices = HashMap::new();
         let mut shown = |function: &Arc<FnTy>, texts: &mut Texts| {
             signatures
                 .entry(Arc::as_ptr(function))
@@ -2162,6 +2171,12 @@ impl Checker<'_> {
                     callee: record.callee,
                     inside: record.inside,
                     signature,
+                    // Use the written parameter, not a type variable
+                    // instantiated from the value the user just typed.
+                    strings: choices
+                        .entry(Arc::as_ptr(&record.function))
+                        .or_insert_with(|| texts.string_arguments(&record.function))
+                        .clone(),
                     instantiated: record
                         .instantiated
                         .as_ref()
@@ -3280,6 +3295,21 @@ impl Texts {
         }
         signature.result = unknown;
         signature
+    }
+
+    fn string_arguments(&mut self, function: &FnTy) -> Option<StringArguments> {
+        let mut choices = Vec::new();
+        for (index, param) in function.params.iter().enumerate() {
+            let mut seen = std::collections::HashSet::new();
+            for member in param.ty.members().iter() {
+                if let Ty::Literal(crate::ty::Literal::String(text)) = member
+                    && seen.insert(text)
+                {
+                    choices.push((index, self.text(member).full));
+                }
+            }
+        }
+        (!choices.is_empty()).then(|| choices.into())
     }
 
     /// The signature of `function`, whose parameters' defaults, as

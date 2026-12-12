@@ -1130,6 +1130,99 @@ fn completion_uses_the_current_scope_and_keeps_the_rest_of_the_file() {
 }
 
 #[test]
+fn completion_inserts_string_choices_and_follows_open_union_edits() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    let library = dir.join("options.gcsl");
+    let options = r#"fn compile(mode: "debug" | "release" | String): String { mode }
+fn closed(mode: "fast" | "slow" | "a{{b}}"): String { mode }
+"#;
+    let source = r#"first = compile()
+second = compile("rex")
+third = closed(mode = "")
+fourth = compile(de)
+fifth = closed("a")
+sixth = compile("custom")
+seventh = compile("de"#;
+    std::fs::write(&path, source).unwrap();
+    std::fs::write(&library, options).unwrap();
+    let mut server = Server::start(dir);
+    let initialized = server.initialize_semantics();
+    assert!(
+        initialized["capabilities"]["completionProvider"]["triggerCharacters"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("\""))
+    );
+    server.open(&path, source);
+    server.open(&library, options);
+    let complete = |server: &mut Server, id, line, prefix: &str| {
+        server.request(
+            id,
+            "textDocument/completion",
+            json!({
+                "textDocument":{"uri":uri(&path)},
+                "position":{"line":line,"character":prefix.encode_utf16().count()}
+            }),
+        )["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let literals = |items: &[Value]| {
+        items
+            .iter()
+            .filter(|item| item["kind"] == 12)
+            .map(|item| item["label"].clone())
+            .collect::<Vec<_>>()
+    };
+    let empty = complete(&mut server, 2, 0, "first = compile(");
+    assert_eq!(literals(&empty), [json!("\"debug\""), json!("\"release\"")]);
+    assert!(empty.iter().any(|item| item["label"] == "mode ="));
+    let prefix = "second = compile(\"re";
+    let partial = complete(&mut server, 3, 1, prefix);
+    assert_eq!(partial.len(), 1);
+    assert_eq!(
+        partial[0]["textEdit"],
+        json!({
+            "newText":"\"release\"",
+            "range":{"start":{"line":1,"character":prefix.len() - 3},
+                     "end":{"line":1,"character":prefix.len() + 2}}
+        })
+    );
+    let named = complete(&mut server, 4, 2, "third = closed(mode = \"");
+    assert_eq!(
+        literals(&named),
+        [json!("\"fast\""), json!("\"slow\""), json!("\"a{{b}}\"")]
+    );
+    let bare = complete(&mut server, 5, 3, "fourth = compile(de");
+    assert_eq!(bare[0]["textEdit"]["newText"], "\"debug\"");
+    assert_eq!(bare[0]["filterText"], "debug");
+    let escaped = complete(&mut server, 6, 4, "fifth = closed(\"a");
+    assert_eq!(escaped[0]["textEdit"]["newText"], "\"a{{b}}\"");
+    assert!(complete(&mut server, 7, 5, "sixth = compile(\"cust").is_empty());
+    let unfinished = complete(&mut server, 8, 6, "seventh = compile(\"de");
+    assert_eq!(unfinished[0]["textEdit"]["newText"], "\"debug\"");
+
+    // The accepted set of strings is unchanged, but the suggestions
+    // at every call must follow the unsaved edit to the declaration.
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri(&library),"version":2},
+            "contentChanges":[{"text":options.replace("debug", "trace")}]
+        }),
+    );
+    let changed = complete(&mut server, 9, 0, "first = compile(");
+    assert_eq!(
+        literals(&changed),
+        [json!("\"trace\""), json!("\"release\"")]
+    );
+    server.stop(10);
+}
+
+#[test]
 fn keywords_and_snippets_share_the_list_with_visible_names() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

@@ -1051,6 +1051,9 @@ impl Merged {
         let mut found = self.calls;
         last_of_each(&mut found, |call| call.span);
         for call in found {
+            if let Some(strings) = call.strings {
+                analysis.tables.record_strings(call.span, strings);
+            }
             let symbol = analysis
                 .occurrences(call.callee.file)
                 .binary_search_by_key(&SpanKey::of(call.callee), |occurrence| {

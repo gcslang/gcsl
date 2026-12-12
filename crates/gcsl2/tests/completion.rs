@@ -704,6 +704,58 @@ fn f(s: Size): Int {
 // Arguments of a call.
 
 #[test]
+fn string_arguments_come_from_the_parameter_type_even_in_open_unions() {
+    for call in [
+        "compile(1, ‸)",
+        "compile(1, \"‸\")",
+        "compile(1, \"re‸\")",
+        "compile(1, \"re‸",
+        "compile(1, mode = ‸)",
+        "compile(1, mode = \"‸\")",
+        "compile(mode = \"re‸\", jobs = 1)",
+    ] {
+        let asked = one(&format!(
+            "type Mode = \"debug\" | \"release\" | String | \"debug\"\nfn compile(jobs: Int, mode: Mode) {{ mode }}\nresult = {call}"
+        ));
+        let found = asked.completions();
+        let literals: Vec<_> = found
+            .candidates
+            .iter()
+            .filter(|c| matches!(c.origin, Origin::StringArgument { .. }))
+            .map(|c| &*c.name)
+            .collect();
+        assert_eq!(
+            literals,
+            ["\"debug\"", "\"release\""],
+            "{call} {}",
+            asked.diagnostics()
+        );
+        if typed(&asked, &found).starts_with('"') {
+            assert_eq!(found.candidates.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn string_suggestions_only_apply_to_a_direct_argument() {
+    let source = "fn mode(x: \"test\" | String) { x }\n";
+    for call in [
+        "mode(\"{1}‸\")",
+        "mode(r\"‸\")",
+        "mode(\"x\" + \"‸\")",
+        "mode({ let ignored = \"‸\"; \"test\" })",
+        "mode(\"a\n‸b\")",
+        "mode(# ‸\n)",
+        "mode(\"text\"‸)",
+    ] {
+        let found = one(&format!("{source}value = {call}")).completions();
+        assert!(!offers(&found, "\"test\""), "{call}");
+    }
+    let found = one("fn echo<T>(x: T): T { x }\nvalue = echo(\"my‸input\")").completions();
+    assert!(found.candidates.is_empty());
+}
+
+#[test]
 fn parameters_not_given_yet_and_names_inside_a_call() {
     let asked = one(
         "fn area(width: Int, height: Int, scale: Int = 1): Int { width * height * scale }
