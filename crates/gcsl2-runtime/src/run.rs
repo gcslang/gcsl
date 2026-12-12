@@ -51,7 +51,7 @@ use std::sync::Arc;
 use crate::error::EvalError;
 use crate::eval::{Machine, Needed, Stopped, Strand};
 use crate::graph::Graph;
-use crate::operation::{CallId, LazyValue, Line, Need, RawDemand};
+use crate::operation::{CallId, Demands, LazyValue, Line, Need, RawDemand};
 use crate::value::Value;
 
 /// A request into a program's graph: what it computes, and the main line
@@ -175,7 +175,8 @@ impl Run {
     /// when they stop, adding to `demands` each call one waits for that is
     /// not there already.
     fn help(&self, mut needed: Vec<Needed>, demands: &mut Vec<RawDemand>) {
-        let mut begun = HashSet::new();
+        let mut begun = HashSet::with_capacity(needed.len());
+        let mut demands = Demands::new(demands);
         let mut next = 0;
         while let Some(wanted) = needed.get(next) {
             next += 1;
@@ -184,14 +185,19 @@ impl Run {
             {
                 continue;
             }
+            // An already suspended value may still wait on the same
+            // unordered call, with nothing else to discover. No new
+            // strand is needed just to repeat that demand.
+            if let Some(demand) = wanted.waiting() {
+                demands.add(demand.call, || demand);
+                continue;
+            }
             let machine = Machine::needing(&self.graph, wanted.clone(), self.line.clone());
             // A strand that finishes, or fails, leaves what it computed in
             // the values; one that stops leaves its work in them.
             if let Stopped::Waiting(_, found, more) = machine.run_until_stopped() {
                 for demand in found {
-                    if demands.iter().all(|known| known.call != demand.call) {
-                        demands.push(demand);
-                    }
+                    demands.add(demand.call, || demand);
                 }
                 needed.extend(more);
             }

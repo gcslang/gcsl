@@ -385,6 +385,36 @@ impl fmt::Debug for RawDemand {
     }
 }
 
+/// Preserve the first trace of each call and its place in a stop's
+/// report. Small waits need no table. Large ones look up each call once.
+pub(crate) struct Demands<'a> {
+    output: &'a mut Vec<RawDemand>,
+    index: Option<HashSet<CallId>>,
+}
+
+impl<'a> Demands<'a> {
+    pub(crate) fn new(output: &'a mut Vec<RawDemand>) -> Self {
+        Self {
+            output,
+            index: None,
+        }
+    }
+
+    pub(crate) fn add(&mut self, call: CallId, demand: impl FnOnce() -> RawDemand) {
+        const SEARCHED: usize = 16;
+        let fresh = if self.output.len() < SEARCHED {
+            self.output.iter().all(|known| known.call != call)
+        } else {
+            self.index
+                .get_or_insert_with(|| self.output.iter().map(|known| known.call).collect())
+                .insert(call)
+        };
+        if fresh {
+            self.output.push(demand());
+        }
+    }
+}
+
 /// A call of an operation, as it is issued to the host.
 pub struct RawCall<'c> {
     pub(crate) id: CallId,

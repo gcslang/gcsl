@@ -819,6 +819,62 @@ fn a_late_error_reports_the_files_overtaken_calls_once() {
 }
 
 #[test]
+fn repeated_waits_for_shared_calls_preserve_order_and_the_first_trace() {
+    let pending = Arc::new(Mutex::new(Vec::new()));
+    let later = pending.clone();
+    let mut bindings = Bindings::new();
+    bindings.function("test:read", move |call: &OperationCall<'_>, n: i64| {
+        let (pending, fulfil) = call.pending();
+        later.lock().unwrap().push((n, call.id(), fulfil));
+        Answer::Pending(pending)
+    });
+    // More than the linear lookup threshold. The second half shares the
+    // calls but needs them at different places in the source.
+    let items = (0..64)
+        .map(|i| format!("wrap({})", i % 32))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let text =
+        format!("extern fn read(n: Int): Int\nfn wrap(n: Int): Int {{ read(n) }}\n[{items}]");
+    let p = program(Program::load_text(load(bindings), "input.gcsls", &text));
+    let mut request = p.test_request(Want::Complete(p.root()));
+    let first = waiting(&mut request);
+    let mut calls = std::mem::take(&mut *pending.lock().unwrap());
+    assert_eq!(calls.len(), 32);
+    assert_eq!(first.len(), calls.len());
+    for demand in &first {
+        assert!(!demand.chain.is_empty());
+    }
+    // Leave the main strand waiting on its first call. Repeated
+    // requests must still see every other call, until settled. Unordered
+    // host calls can be issued in a different order to the demands.
+    for (i, demand) in first.iter().enumerate().rev() {
+        let again = waiting(&mut request);
+        assert_eq!(again.len(), i + 1);
+        for (new, old) in again.iter().zip(&first) {
+            assert_eq!(new.call, old.call);
+            assert_eq!(new.place, old.place);
+            assert_eq!(new.chain, old.chain);
+        }
+        let at = calls
+            .iter()
+            .position(|(_, id, _)| *id == demand.call)
+            .unwrap();
+        let (n, _, fulfil) = calls.swap_remove(at);
+        fulfil.value(int(n));
+    }
+    let result = finished(&mut request).unwrap();
+    let Some(View::List(values)) = result.view() else {
+        panic!("a list of answers")
+    };
+    assert_eq!(values.len(), 64);
+    for (i, value) in values.iter().enumerate() {
+        assert_eq!(integer(value), (i % 32) as i64);
+    }
+    assert!(pending.lock().unwrap().is_empty());
+}
+
+#[test]
 fn an_earlier_failure_overtakes_a_later_failure_but_not_recovery_work() {
     let pending = Arc::new(Mutex::new(Vec::new()));
     let answer = pending.clone();
@@ -1330,6 +1386,10 @@ fn earlier_host_cases_agree_across_eight_request_threads() {
         (
             stringify!(a_late_error_reports_the_files_overtaken_calls_once),
             a_late_error_reports_the_files_overtaken_calls_once,
+        ),
+        (
+            stringify!(repeated_waits_for_shared_calls_preserve_order_and_the_first_trace),
+            repeated_waits_for_shared_calls_preserve_order_and_the_first_trace,
         ),
         (
             stringify!(an_earlier_failure_overtakes_a_later_failure_but_not_recovery_work),

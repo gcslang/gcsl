@@ -117,7 +117,7 @@ use crate::key::{Key, KeyFilter};
 use crate::lazy::{
     Activation, Code, Context, Env, Lazy, RunId, State, capture, catcher, entered_outside, within,
 };
-use crate::operation::{CallId, Given, Line, Need, Pending, RawDemand, Settle};
+use crate::operation::{CallId, Demands, Given, Line, Need, Pending, RawDemand, Settle};
 use crate::types::RtType;
 use crate::value::{
     Cursor, FieldName, Function, Gathered, List, MarkId, Marked, Next, Object, Range, Shape, Value,
@@ -959,7 +959,7 @@ impl Mark {
 /// what needed each value being computed, the value a piece of work cut
 /// from a strand needs next, and each call under way, as steps of a trace;
 /// and the values it will certainly need.
-fn marks(tasks: &[Task]) -> impl Iterator<Item = Mark> + '_ {
+fn marks(tasks: &[Task]) -> impl DoubleEndedIterator<Item = Mark> + '_ {
     tasks.iter().rev().filter_map(|task| match task {
         Task::Fill {
             need: Some(span), ..
@@ -2847,40 +2847,17 @@ impl<'p> Machine<'p> {
     /// Otherwise the call whose result is not given, what settles it, where
     /// the call is written, and what each piece followed says of where it
     /// is ([`marks`]), the first followed first.
-    fn follow(&self, mut wait: Wait) -> Result<Vec<Lazy>, FollowedTo> {
+    fn follow(&self, wait: Wait) -> Result<Vec<Lazy>, FollowedTo> {
         let mut pieces = Vec::new();
         let mut passed = Vec::new();
-        loop {
-            let lazy = match wait {
-                Wait::Result {
-                    call,
-                    pending,
-                    place,
-                    ..
-                } => {
-                    if pending.is_settled() {
-                        return Ok(passed);
-                    }
-                    return Err((call, pending.settle().clone(), place, pieces));
-                }
-                Wait::Value(lazy) => lazy,
-            };
-            if lazy.computed().is_some() {
-                return Ok(passed);
-            }
-            let state = lazy.lock();
-            let work = match &*state {
-                State::Suspended { work, .. } => work,
-                _ => return Ok(passed),
-            };
+        let waiting = follow_wait(wait, |lazy, work| {
             pieces.push(marks(&work.tasks).collect::<Vec<_>>());
-            let next = waits_for(work);
-            drop(state);
-            passed.push(lazy);
-            match next {
-                Some(next) => wait = next,
-                None => return Ok(passed),
-            }
+            passed.push(lazy.clone());
+            true
+        });
+        match waiting {
+            Some((call, settle, place, _)) => Err((call, settle, place, pieces)),
+            None => Ok(passed),
         }
     }
 
@@ -4441,25 +4418,25 @@ impl Machine<'_> {
         if !self.line.has_pending() && !self.graph.entry_line().has_pending() {
             return;
         }
+        let mut demands = Demands::new(demands);
         for (step, need, _) in self.awaited(true) {
             let Err((call, settle, place, pieces)) = self.follow(Wait::Value(step)) else {
                 continue;
             };
-            if demands.iter().any(|known| known.call == call) {
-                continue;
-            }
-            // The piece followed last is the top of the work.
-            let steps = pieces
-                .into_iter()
-                .rev()
-                .flatten()
-                .filter_map(|mark| mark.step());
-            let chain = chain_of(place, steps.chain(need.map(TraceStep::Value)));
-            demands.push(RawDemand {
-                call,
-                place,
-                chain,
-                settle,
+            demands.add(call, || {
+                // The piece followed last is the top of the work.
+                let steps = pieces
+                    .into_iter()
+                    .rev()
+                    .flatten()
+                    .filter_map(|mark| mark.step());
+                let chain = chain_of(place, steps.chain(need.map(TraceStep::Value)));
+                RawDemand {
+                    call,
+                    place,
+                    chain,
+                    settle,
+                }
             });
         }
     }
@@ -5019,6 +4996,75 @@ fn waits_for(work: &Strand) -> Option<Wait> {
             line: order.as_ref().map(|(line, _)| line.clone()),
         }),
         _ => None,
+    }
+}
+
+/// Follows a chain of suspensions to an unsettled call, locking only one
+/// value at a time. The visitor can stop early by returning false. The
+/// last flag says whether the call is ordered, hence possibly overtaken.
+fn follow_wait(
+    mut wait: Wait,
+    mut visit: impl FnMut(&Lazy, &Strand) -> bool,
+) -> Option<(CallId, Arc<Settle>, Span, bool)> {
+    loop {
+        let lazy = match wait {
+            Wait::Result {
+                call,
+                pending,
+                place,
+                line,
+            } => {
+                return (!pending.is_settled())
+                    .then(|| (call, pending.settle().clone(), place, line.is_some()));
+            }
+            Wait::Value(lazy) => lazy,
+        };
+        if lazy.computed().is_some() {
+            return None;
+        }
+        let state = lazy.lock();
+        let State::Suspended { work, .. } = &*state else {
+            return None;
+        };
+        if !visit(&lazy, work) {
+            return None;
+        }
+        wait = waits_for(work)?;
+    }
+}
+
+impl Needed {
+    /// If a helper strand would only report one unordered call, report
+    /// it directly. Ordered calls can be overtaken and an awaiter or a
+    /// further need may reveal other calls, so leave those to the machine.
+    pub(crate) fn waiting(&self) -> Option<RawDemand> {
+        let mut steps = Vec::new();
+        let (call, settle, place, ordered) =
+            follow_wait(Wait::Value(self.lazy.clone()), |_, work| {
+                // Pieces are reached outermost first. Reverse the steps in
+                // each piece too, then read the whole trace backwards.
+                for mark in marks(&work.tasks).rev() {
+                    let Mark::Step(step) = mark else {
+                        return false;
+                    };
+                    steps.push(step);
+                }
+                true
+            })?;
+        if ordered {
+            return None;
+        }
+        let steps = steps
+            .into_iter()
+            .rev()
+            .chain(self.need.map(TraceStep::Value))
+            .chain(self.below.steps());
+        Some(RawDemand {
+            call,
+            settle,
+            place,
+            chain: chain_of(place, steps),
+        })
     }
 }
 

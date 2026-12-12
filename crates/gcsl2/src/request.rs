@@ -185,11 +185,17 @@ pub struct Demand {
 }
 
 impl Demand {
-    fn new(program: &Program, raw: RawDemand) -> Self {
+    fn new(program: &Program, mut raw: RawDemand) -> Self {
+        // The public demand only needs source spans. Retain the raw
+        // settlement and callback data without keeping a second trace.
+        let chain = std::mem::take(&mut raw.chain)
+            .into_iter()
+            .map(|step| step.span())
+            .collect();
         Self {
             call: raw.call,
             place: raw.place,
-            chain: raw.chain.iter().map(TraceStep::span).collect(),
+            chain,
             raw,
             program: program.clone(),
         }
