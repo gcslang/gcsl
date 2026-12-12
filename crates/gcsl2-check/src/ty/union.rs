@@ -53,17 +53,25 @@ impl Ty {
             others.push((at, Ty::Bool));
         }
         RecordIndex::new(&others).simplify(&mut others);
-        let mut kept = others;
-        kept.reserve(literals.len());
-        let others_kept = kept.len();
-        for (index, literal) in literals {
-            if !kept[..others_kept]
+        // A dependency list may mix thousands of literal names with
+        // records or tuples. Neither can hold a scalar literal. An object
+        // with a spread can stand for its type parameter, so keep those
+        // alongside aliases and other potential holders.
+        if literals.len() >= 16 && others.len() >= 16 {
+            let holders: Vec<_> = others
                 .iter()
-                .any(|(_, other)| literal.fits_strictly(other))
-            {
-                kept.push((index, literal));
-            }
+                .filter_map(|(_, ty)| match ty {
+                    Ty::Object(row) if row.spreads().is_empty() => None,
+                    Ty::Tuple(_) | Ty::List(_) | Ty::None => None,
+                    _ => Some(ty),
+                })
+                .collect();
+            literals.retain(|(_, ty)| !holders.iter().any(|other| ty.fits_strictly(other)));
+        } else {
+            literals.retain(|(_, ty)| !others.iter().any(|(_, other)| ty.fits_strictly(other)));
         }
+        let mut kept = others;
+        kept.extend(literals);
         kept.sort_by_key(|(index, _)| *index);
         let mut kept: Vec<Ty> = kept.into_iter().map(|(_, ty)| ty).collect();
         match kept.len() {
@@ -495,6 +503,25 @@ mod tests {
         ]);
         rows.push(Ty::String);
         check_record_index(rows);
+    }
+
+    #[test]
+    fn names_mixed_with_records_retain_order_and_can_fit_a_spread() {
+        let rows: Vec<_> = (0..32)
+            .flat_map(|i| {
+                let name = string(&format!("pkg-{i}"));
+                [name.clone(), object(&[("name", name)]), int(i)]
+            })
+            .collect();
+        assert_eq!(Ty::union(rows.clone()).members().as_ref(), rows);
+        let spread = Ty::Object(Arc::new(ObjectTy::spreading(vec![Ty::String], vec![])));
+        let actual = Ty::union(rows.iter().cloned().chain([spread.clone(), Ty::Int]));
+        let expected: Vec<_> = rows
+            .into_iter()
+            .filter(|ty| matches!(ty, Ty::Object(_)))
+            .chain([spread, Ty::Int])
+            .collect();
+        assert_eq!(actual.members().as_ref(), expected);
     }
 
     #[test]
