@@ -1,0 +1,120 @@
+//! Converting objects to and from unions without forcing their fields.
+
+use gcsl2::diagnostics::{Color, render};
+use gcsl2::{SourceMap, run};
+
+fn check(source: &str, expected: &str) {
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "input", source);
+    assert!(
+        outcome.diagnostics.is_empty(),
+        "{source}\n{}",
+        render(&outcome.diagnostics, &sources, Color::Never)
+    );
+    assert_eq!(outcome.value.unwrap().to_string(), expected, "{source}");
+}
+
+#[test]
+fn an_inferred_union_keeps_the_fallback_object() {
+    check(
+        r#"fn read<P>(_p: List<P>, fallback: P): P { fallback }
+let xs: List<{ seconds: Int }?> = []
+read(xs, { name = "vm" })"#,
+        r#"{ name = "vm" }"#,
+    );
+    check(
+        r#"property timeout(seconds: Int)
+fn read<P>(_p: Property<P>, fallback: P): P { fallback }
+read(timeout, { name = "vm" })"#,
+        r#"{ name = "vm" }"#,
+    );
+}
+
+#[test]
+fn an_exact_member_is_still_a_choice_when_it_needs_no_conversion() {
+    check("let x: { a: Int } | { b: Int } = { b = 3 }\nx", "{ b = 3 }");
+    check(
+        "let x: { a: Int } | { a: Int; b: Int } = { a = 1; b = 2 }\nx",
+        "{ a = 1; b = 2 }",
+    );
+    check(
+        "let x: { [1]: Int } | { [1]: Int; [2]: Int } = { [1] = 3; [2] = 4 }\nx",
+        "{ [1] = 3; [2] = 4 }",
+    );
+    check(
+        "let xs: List<{ a: Int } | { b: Int }> = [{ a = 1 }, { a = 2 }]\nxs",
+        "[{ a = 1 }, { a = 2 }]",
+    );
+    check(
+        "let x: { a: Int } | { a: Int; b: Int }? = if true { { a = 1; b = 2 } } else { none }\nx",
+        "{ a = 1; b = 2 }",
+    );
+}
+
+#[test]
+fn only_fitting_object_types_compete_for_the_most_fields() {
+    check(
+        r#"let x: { a: Int } | { b: Int } = { a = "wrong"; b = 3 }
+x"#,
+        "{ b = 3 }",
+    );
+    check(
+        r#"let x: { a: Int; b: Float } | { a: String; b: Int } = { a = "ok"; b = 3 }
+x"#,
+        r#"{ a = "ok"; b = 3 }"#,
+    );
+    check(
+        r#"let xs: List<{ a: Int } | { b: Int }> = [{ a = "x"; b = 1 }, { a = "y"; b = 2 }]
+xs"#,
+        "[{ b = 1 }, { b = 2 }]",
+    );
+    check(
+        "let x: { a: Float } | { b: Int } = { a = 3; extra = 1 // 0 }\nx",
+        "{ a = 3.0 }",
+    );
+}
+
+#[test]
+fn aliased_union_members_still_participate_in_runtime_selection() {
+    check(
+        "type AB = { a: Int } | { b: Float }
+fn f(): AB | { c: Int } { { b = 1; extra = 2 } }
+f()",
+        "{ b = 1.0 }",
+    );
+}
+
+#[test]
+fn a_union_result_does_not_require_the_fields_of_its_only_projection() {
+    check(
+        "fn f<T>(x: T): T | { a: Int } { x }\nf({ b = 3 })",
+        "{ b = 3 }",
+    );
+    check(
+        "type B = distinct { b: Int }\nfn f(): { a: Int } | B { B{ b = 3 } }\nf()",
+        "B{ b = 3 }",
+    );
+}
+
+#[test]
+fn a_field_listed_on_only_one_branch_stays_optional() {
+    check(
+        "fn f(flag: Bool) {
+    let x: { a: Float; b?: Float } = if flag { { a = 2 } } else { { a = 1; b = 3 } }
+    x
+}
+[f(true), f(false)]",
+        "[{ a = 2.0 }, { a = 1.0; b = 3.0 }]",
+    );
+    check(
+        "let x: { [Int]: Float } = if true { { [1] = 2 } } else { { [2] = 3 } }\nx",
+        "{ [1] = 2.0 }",
+    );
+    check(
+        r#"let x: { name: String; [String]: Float } = if false {
+    { name = "a"; x = 1 }
+} else { { name = "b"; y = 2 } }
+x"#,
+        r#"{ name = "b"; y = 2.0 }"#,
+    );
+}

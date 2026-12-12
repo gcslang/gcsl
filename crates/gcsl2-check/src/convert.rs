@@ -6,9 +6,9 @@
 //! others, inside lists and other objects too. The new object shares the
 //! original's lazy values, so nothing is computed by converting.
 //!
-//! The checker works out a [`Coercion`] from the type expected, which the
-//! runtime applies to whatever value arrives. The value's own type only
-//! decides whether converting is needed at all.
+//! The checker works out a [`Coercion`] from the type expected. Where it
+//! knows the value's type too, it can rule out incompatible alternatives
+//! without forcing fields and omit unnecessary conversions.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,6 +27,39 @@ type AliasPlans = HashMap<*const TypeDef, Option<Arc<Coercion>>>;
 /// For a conversion from a known type, the source, target and whether
 /// fields are stripped all matter.
 type FieldPlans = HashMap<(AliasPair, bool), Option<Arc<Coercion>>>;
+
+/// A distinct type, a type parameter or `Any` may carry an object too.
+/// An aliased union can hold more than one alternative on its own.
+fn object_choice(members: &[Ty]) -> bool {
+    let mut seen = false;
+    for member in members {
+        match member.unfold() {
+            Ty::Union(_) => return true,
+            Ty::Object(_) | Ty::Named(_) | Ty::Var(_) | Ty::Any => {
+                if seen {
+                    return true;
+                }
+                seen = true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// An object projection reads each field unconditionally. Even a single
+/// projection needs the runtime union's shape check if another member can
+/// supply an object unchanged, e.g. `T | { a: Int }`.
+fn union_plan(members: &[Ty], mut plans: Vec<Coercion>) -> Option<Coercion> {
+    match plans.as_slice() {
+        [] => None,
+        [Coercion::Object { .. } | Coercion::Recursive(_)] if object_choice(members) => {
+            Some(Coercion::Union(plans))
+        }
+        [_] => plans.pop(),
+        _ => Some(Coercion::Union(plans)),
+    }
+}
 
 /// Whether a value of type `source`, given type `target`, loses its mark:
 /// whether it can be of a distinct type or an enum's member that `target`
@@ -292,6 +325,10 @@ impl Checker<'_> {
                                 .fields()
                                 .iter()
                                 .all(|(name, _)| object.field(name).is_some())
+                            && target_object
+                                .keyed_fields()
+                                .iter()
+                                .all(|(key, _)| object.keyed_field(key).is_some())
                     });
                 if strip {
                     if exact && fields.iter().all(Option::is_none) {
@@ -304,6 +341,40 @@ impl Checker<'_> {
                     // for other fields take, that the target's types for
                     // other fields take too.
                     for (key, value) in target_object.rests() {
+                        // A field listed by one source alternative may be
+                        // absent from another. Keep these fields by testing
+                        // the keys actually present, just like a source
+                        // catch-all. The required fields in the shape above
+                        // take precedence over these tests.
+                        if objects.len() > 1 {
+                            let (keys, values): (Vec<_>, Vec<_>) = objects
+                                .iter()
+                                .flat_map(|object| crate::object::entries(object))
+                                .filter(|entry| {
+                                    let listed = match &entry.key {
+                                        Ty::Literal(crate::Literal::String(name)) => {
+                                            target_object.field(name).is_some()
+                                        }
+                                        other => target_object.keyed_field(other).is_some(),
+                                    };
+                                    !listed && entry.key.intersect(key) != Ty::Never
+                                })
+                                .map(|entry| (entry.key, entry.value))
+                                .unzip();
+                            if !keys.is_empty() {
+                                rests.push(gcsl2_runtime::ir::KeptRest {
+                                    keys: key.tests(),
+                                    within: Ty::written_union(keys).tests(),
+                                    coercion: self.field_plan(
+                                        &Ty::union(values),
+                                        value,
+                                        strip,
+                                        plans,
+                                    ),
+                                });
+                            }
+                            continue;
+                        }
                         for object in &objects {
                             for (name, ty) in object.fields() {
                                 let literal = Ty::Literal(crate::Literal::String(name.clone()));
@@ -394,7 +465,12 @@ impl Checker<'_> {
                     .any(Option::is_some)
                     .then_some(Coercion::Tuple(items))
             }
-            Ty::Union(members) => {
+            Ty::Union(_) => {
+                let members = target.members();
+                let inputs = source.members();
+                let objects = inputs.iter().filter(|ty| matches!(ty, Ty::Object(_)));
+                let choose = object_choice(&members);
+                let mut exact = false;
                 // An integer stays one where the union takes integers.
                 let takes_ints = Ty::Int.fits(target);
                 let mut coercions: Vec<Coercion> = Vec::new();
@@ -402,13 +478,39 @@ impl Checker<'_> {
                     if takes_ints && member.unfold() == &Ty::Float {
                         continue;
                     }
-                    coercions.extend(self.marked_coercion(source, member, strip, plans));
+                    if let Ty::Object(row) = member
+                        && choose
+                    {
+                        // The runtime can compare keys without forcing the
+                        // fields, but only the checker can rule out members
+                        // with incompatible field types.
+                        let fits = |ty: &Ty| ty.fits_converting(member);
+                        if exact || !objects.clone().any(fits) {
+                            continue;
+                        }
+                        let plan = self.marked_coercion(source, member, strip, plans);
+                        if plan.is_none()
+                            && strip
+                            && row.spreads().is_empty()
+                            && row.rests().is_empty()
+                            && objects.clone().all(fits)
+                        {
+                            // Every possible object already has exactly
+                            // these fields. Only an earlier member keeping
+                            // just as many can win the runtime tie-break.
+                            exact = true;
+                            let width = row.fields().len() + row.keyed_fields().len();
+                            coercions.retain(|plan| {
+                                !matches!(plan, Coercion::Object { shape, .. }
+                                if shape.fields().len() < width)
+                            });
+                        }
+                        coercions.extend(plan);
+                    } else {
+                        coercions.extend(self.marked_coercion(source, member, strip, plans));
+                    }
                 }
-                match coercions.len() {
-                    0 => None,
-                    1 => coercions.pop(),
-                    _ => Some(Coercion::Union(coercions)),
-                }
+                union_plan(&members, coercions)
             }
             _ => None,
         }
@@ -517,13 +619,16 @@ impl Checker<'_> {
                     if takes_ints && member.unfold() == &Ty::Float {
                         continue;
                     }
-                    coercions.extend(self.full_plan(member, aliases).map(Arc::unwrap_or_clone));
+                    if let Some(plan) = self.full_plan(member, aliases) {
+                        // An alias for a union participates in the same
+                        // choice. A nested union has no shape of its own.
+                        match Arc::unwrap_or_clone(plan) {
+                            Coercion::Union(inner) => coercions.extend(inner),
+                            plan => coercions.push(plan),
+                        }
+                    }
                 }
-                match coercions.len() {
-                    0 => None,
-                    1 => coercions.pop(),
-                    _ => Some(Coercion::Union(coercions)),
-                }
+                union_plan(members, coercions)
             }
             // A distinct type's values, a member's and a type parameter's
             // stay as they are: only values of the type itself are given
