@@ -143,6 +143,20 @@ fn decode(
     // A reader already produced a complete tree. With the format-neutral
     // recursive Data type there are no constructors or projections, so
     // validate once with the iterative type tester and keep the tree.
+    if plain_data(program, ty) && computed_fits(program, value.clone(), ty.clone()) {
+        return Ok(vec![Action::Push(value.clone())]);
+    }
+    let mut decoder = Decoder {
+        program,
+        allow_extra,
+        actions: Vec::new(),
+        active: Vec::new(),
+    };
+    decoder.convert(value, ty, "$", 0)?;
+    Ok(decoder.actions)
+}
+
+fn plain_data(program: &Program, ty: &RtType) -> bool {
     if let RtType::Named(named) = ty
         && program.data_constructor(named.def).is_none()
         && matches!(program.type_def(named.def).kind, TypeDefKind::Alias)
@@ -156,22 +170,14 @@ fn decode(
             RtType::List(item),
             RtType::Object(map),
         ] = members.as_ref()
-        && matches!(item.as_ref(), RtType::Named(child) if child.def == named.def)
-        && map.fields.is_empty()
-        && matches!(map.rests.as_slice(), [(RtType::String, RtType::Named(child))] if child.def == named.def)
-        && named.args.is_empty()
-        && computed_fits(program, value.clone(), ty.clone())
     {
-        return Ok(vec![Action::Push(value.clone())]);
+        named.args.is_empty()
+            && matches!(item.as_ref(), RtType::Named(child) if child.def == named.def)
+            && map.fields.is_empty()
+            && matches!(map.rests.as_slice(), [(RtType::String, RtType::Named(child))] if child.def == named.def)
+    } else {
+        false
     }
-    let mut decoder = Decoder {
-        program,
-        allow_extra,
-        actions: Vec::new(),
-        active: Vec::new(),
-    };
-    decoder.convert(value, ty, "$", 0)?;
-    Ok(decoder.actions)
 }
 
 struct Decoder<'p, 'v> {
@@ -179,6 +185,14 @@ struct Decoder<'p, 'v> {
     allow_extra: bool,
     actions: Vec<Action>,
     active: Vec<(&'v Value, RtType)>,
+}
+
+fn child_path(path: &str, key: &Key, written: &str) -> String {
+    let name = key.as_name().unwrap_or(written);
+    let mut child = String::with_capacity(path.len() + name.len() + 1);
+    child.push_str(path);
+    crate::builtin::document::field_path(&mut child, name, None);
+    child
 }
 
 impl<'v> Decoder<'_, 'v> {
@@ -257,6 +271,23 @@ impl<'v> Decoder<'_, 'v> {
                 Err(best.unwrap_or_else(mismatch))
             }
             (T::Named(named), _) => {
+                // A TOML timestamp with an offset already carries the
+                // Instant mark. Retain it for Instant and for a nested
+                // Data field. A generic mark alone cannot prove its args.
+                if let Value::Marked(marked) = value
+                    && named.args.is_empty()
+                    && self.program.data_constructor(named.def).is_none()
+                {
+                    let def = self.program.type_def(named.def);
+                    if (!def.sealed
+                        && matches!(&def.kind, TypeDefKind::Distinct(id) if marked.mark().id() == id))
+                        || plain_data(self.program, ty)
+                            && computed_fits(self.program, value.clone(), ty.clone())
+                    {
+                        self.actions.push(Action::Push(value.clone()));
+                        return Ok(());
+                    }
+                }
                 // A constructor can itself accept a union containing its
                 // result. Trying N as the input of N(x: N | Int) again
                 // has made no progress. A nested field, or a different
@@ -341,7 +372,7 @@ impl<'v> Decoder<'_, 'v> {
         let mut made = Vec::with_capacity(row.fields.len());
         let mut listed = vec![false; object.shape().fields().len()];
         for (key, written, ty) in &row.fields {
-            let child = format!("{path}.{}", key.as_name().unwrap_or(written));
+            let child = child_path(path, key, written);
             match object.shape().position(key) {
                 Some(at) => {
                     listed[at] = true;
@@ -369,7 +400,7 @@ impl<'v> Decoder<'_, 'v> {
             if listed[at] {
                 continue;
             }
-            let child = format!("{path}.{}", field.key.as_name().unwrap_or(&field.written));
+            let child = child_path(path, &field.key, &field.written);
             let Some((_, ty)) = row.rests.iter().find(|(constraint, _)| {
                 computed_fits(self.program, field.key.to_value(), constraint.clone())
             }) else {

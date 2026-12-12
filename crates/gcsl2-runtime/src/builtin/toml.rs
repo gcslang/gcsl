@@ -99,6 +99,12 @@ fn read_value(
             .ok_or_else(|| error("expected a finite float")),
         DeValue::Datetime(date) if date.offset.is_some() => {
             let mark = instant.ok_or_else(|| error("expected an Instant type"))?;
+            // TOML 1.1 permits HH:MM. The Instant parser expects an
+            // explicit second even if it is zero.
+            let mut date = *date;
+            if let Some(time) = &mut date.time {
+                time.second.get_or_insert(0);
+            }
             let nanos = super::time::instant::parse(&date.to_string())
                 .ok_or_else(|| error("expected a valid offset timestamp"))?;
             let payload = Value::object([("nanoseconds", Value::Int(nanos))]);
