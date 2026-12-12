@@ -453,6 +453,20 @@ fn unordered_sharing_uses_the_binding_depth_even_after_deeper_evaluation() {
 }
 
 #[test]
+fn a_projection_selected_by_source_shape_has_a_stable_identity() {
+    let text = "fn choose(x: { a: Int } | { a: String; b: Int }): { a: Int } | { b: Float } { x }
+choose";
+    let direct = program_of(text, 5, true);
+    let loaded = loaded_identity(text);
+    assert_eq!(
+        loaded,
+        definition(&mut CodeIdentities::new(direct), "choose")
+    );
+    assert_eq!(loaded, loaded_identity(&format!("\n\n{text}")));
+    assert_ne!(loaded, loaded_identity(&text.replace("b: Float", "b: Int")));
+}
+
+#[test]
 fn a_definition_checked_by_the_engine_has_its_in_place_identity() {
     let checked = gcsl2::check_definitions(
         &mut SourceMap::new(),

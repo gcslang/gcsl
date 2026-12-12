@@ -278,6 +278,45 @@ let item = { a = 1; hidden = 2 }
 }
 
 #[test]
+fn source_shapes_survive_an_inferred_function_boundary() {
+    check(
+        "fn make(t: Bool) {
+    if t { { a = { x = 1 } } } else { { a = { y = 1 // 0 }; b = 2 } }
+}
+let x: { a: { x: Int } } | { b: Float } = make(false)
+let y: { a: { x: Int } } | { b: Float } = make(true)
+[x, y]",
+        "[{ b = 2.0 }, { a = { x = 1 } }]",
+    );
+    check(
+        r#"fn make(flag: Bool) {
+    let part = { [1] = "bad"; b = 2 }
+    if flag { { [1] = 1 } } else { { ...part; hidden = 1 // 0 } }
+}
+let x: { [1]: Int } | { b: Float } = make(false)
+let y: { [1]: Int } | { b: Float } = make(true)
+[x, y]"#,
+        "[{ b = 2.0 }, { [1] = 1 }]",
+    );
+}
+
+#[test]
+fn optional_and_other_fields_do_not_prove_the_source_shape() {
+    for ty in ["{ a: Int; b?: String }", "{ a: Int; [String]: String }"] {
+        check(
+            &format!(
+                r#"fn make(t: Bool, item: {ty}) {{
+    if t {{ item }} else {{ {{ a = "wrong"; b = 2 }} }}
+}}
+let x: {{ a: Int }} | {{ b: Float }} = make(true, {{ a = 1; b = "also present" }})
+x"#
+            ),
+            "{ a = 1 }",
+        );
+    }
+}
+
+#[test]
 fn opaque_identical_shapes_never_panic_in_a_projection() {
     let mut sources = SourceMap::new();
     let text = r#"fn make(t: Bool) {

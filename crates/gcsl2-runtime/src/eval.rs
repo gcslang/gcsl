@@ -4848,7 +4848,7 @@ fn convert(
     // A value given a type it fits loses the mark of its own type, with the
     // fields it loses.
     let value = match (coercion, value) {
-        (Coercion::Recursive(_) | Coercion::Union(_), value) => value,
+        (Coercion::Recursive(_) | Coercion::Union(_) | Coercion::ByShape { .. }, value) => value,
         (_, value) => value.plain(),
     };
     Ok(match (coercion, value) {
@@ -5014,6 +5014,25 @@ fn convert(
                     })
                     .collect::<Vec<_>>(),
             ))
+        }
+        (Coercion::ByShape { choices, fallback }, value) => {
+            let plan = match value.plain_ref() {
+                Value::Object(object) => choices
+                    .iter()
+                    .find(|(shape, _)| {
+                        shape.fields().len() == object.fields().len()
+                            && shape
+                                .fields()
+                                .iter()
+                                .all(|field| object.shape().position(&field.key).is_some())
+                    })
+                    .map_or(fallback, |(_, plan)| plan),
+                _ => fallback,
+            };
+            if let Some(plan) = plan {
+                return convert(program, plan, value, span, context);
+            }
+            value
         }
         (Coercion::Union(members), value) => {
             // A member for a type that refers to itself is chosen by what it

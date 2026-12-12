@@ -636,6 +636,8 @@ impl Checker<'_> {
             Ty::Union(_) => {
                 let members = target.members();
                 let inputs = source.members();
+                let distinguish =
+                    strip && !plans.through_bound && objects::distinguish_inputs(&inputs, &members);
                 let members = list_choices(&members, Some(&inputs));
                 let members = objects::group(&members, Some(&inputs));
                 let objects = inputs.iter().filter(|ty| matches!(ty, Ty::Object(_)));
@@ -692,7 +694,27 @@ impl Checker<'_> {
                         coercions.extend(self.marked_coercion(source, member, strip, plans));
                     }
                 }
-                union_plan(&members, coercions)
+                let fallback = union_plan(&members, coercions);
+                if distinguish {
+                    let choices = inputs
+                        .iter()
+                        .map(|input| {
+                            let Ty::Object(row) = input else {
+                                unreachable!("only concrete inputs")
+                            };
+                            (
+                                Arc::new(row.shape()),
+                                self.field_plan(input, target, strip, plans),
+                            )
+                        })
+                        .collect();
+                    Some(Coercion::ByShape {
+                        choices,
+                        fallback: fallback.map(Arc::new),
+                    })
+                } else {
+                    fallback
+                }
             }
             _ => None,
         }

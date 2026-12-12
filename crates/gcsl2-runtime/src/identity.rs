@@ -1749,6 +1749,18 @@ impl CodeIdentities {
                 frame.out.push(8);
                 self.maybe_coercion(frame, payload.as_deref());
             }
+            Coercion::ByShape { choices, fallback } => {
+                frame.out.push(9);
+                number(&mut frame.out, choices.len());
+                for (shape, plan) in choices {
+                    number(&mut frame.out, shape.fields().len());
+                    for field in shape.fields() {
+                        self.key(frame, &field.key);
+                    }
+                    self.maybe_coercion(frame, plan.as_deref());
+                }
+                self.maybe_coercion(frame, fallback.as_deref());
+            }
         }
     }
 

@@ -972,6 +972,15 @@ pub enum Coercion {
     /// list, a `Tuple` of its length, otherwise a `List`; for an object, the
     /// `Object` with the most fields that the object has every one of.
     Union(Vec<Coercion>),
+    /// A union of closed source records whose key sets are distinct.
+    /// Each matching source shape has its own conversion, possibly a
+    /// no-op. Fall back to the ordinary union plan for other shapes.
+    ByShape {
+        /// The source keys and plan, in source type order.
+        choices: Vec<(Arc<Shape>, Option<Arc<Coercion>>)>,
+        /// The ordinary conversion from the whole union.
+        fallback: Option<Arc<Coercion>>,
+    },
     /// The conversion numbered `u32` in the program's table, for a type
     /// that refers to itself, whose conversion does too: see
     /// [`ProgramBuilder::reserve_coercion`].
@@ -1909,6 +1918,11 @@ impl Coercion {
                 Coercion::Union(members) => {
                     members.iter().any(|member| visit(member, program, seen))
                 }
+                Coercion::ByShape { choices, fallback } => choices
+                    .iter()
+                    .filter_map(|(_, plan)| plan.as_ref())
+                    .chain(fallback)
+                    .any(child),
                 Coercion::Recursive(index) => program.is_some_and(|table| {
                     let entry = table.coercion(*index);
                     seen.insert(entry) && visit(entry, program, seen)
@@ -1986,6 +2000,13 @@ impl Coercion {
                     .map(|member| member.retable_plan(types, coercions, shared))
                     .collect(),
             ),
+            Coercion::ByShape { choices, fallback } => Coercion::ByShape {
+                choices: choices
+                    .iter()
+                    .map(|(shape, plan)| (shape.clone(), plan.as_ref().map(&mut each)))
+                    .collect(),
+                fallback: fallback.as_ref().map(each),
+            },
             Coercion::Recursive(index) => Coercion::Recursive(coercions[*index as usize]),
             Coercion::Keep(fields) => Coercion::Keep(
                 fields

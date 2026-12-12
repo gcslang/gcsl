@@ -3,7 +3,7 @@
 //! fields must stay lazy too.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::{Literal, ObjectTy, Ty};
@@ -11,7 +11,6 @@ use crate::{Literal, ObjectTy, Ty};
 #[derive(PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Key<'a> {
     Name(&'a str),
-    String(&'a str),
     Int(&'a gcsl2_runtime::Int),
     Bool(bool),
     None,
@@ -26,6 +25,71 @@ fn closed(ty: &Ty) -> Option<&ObjectTy> {
     };
     (row.spreads().is_empty() && row.rests().is_empty() && row.definitions().is_empty())
         .then_some(row)
+}
+
+fn keys(row: &ObjectTy) -> Option<Vec<Key<'_>>> {
+    let mut keys: Vec<_> = row
+        .fields()
+        .iter()
+        .map(|(name, _)| Key::Name(name))
+        .collect();
+    for (key, _) in row.keyed_fields() {
+        keys.push(match key {
+            Ty::Literal(Literal::Int(value)) => Key::Int(value),
+            Ty::Literal(Literal::Bool(value)) => Key::Bool(*value),
+            Ty::None => Key::None,
+            _ => return None,
+        });
+    }
+    keys.sort_unstable();
+    (!keys.windows(2).any(|pair| pair[0] == pair[1])).then_some(keys)
+}
+
+/// Comparing target keys alone is ambiguous if two possible inputs have
+/// those keys but only one fits the corresponding field types. An exact
+/// test of the input's own keys can then recover the static choice without
+/// looking at any of the values. A bound, spread or optional field cannot
+/// promise that key set.
+pub(super) fn distinguish_inputs(inputs: &[Ty], members: &[Ty]) -> bool {
+    if inputs.len() < 2 || members.len() < 2 || !members.iter().all(|ty| closed(ty).is_some()) {
+        return false;
+    }
+    let mut shapes = HashSet::new();
+    for input in inputs {
+        let Some(keys) = closed(input).and_then(keys) else {
+            return false;
+        };
+        if !shapes.insert(keys) {
+            return false;
+        }
+    }
+    members.iter().any(|member| {
+        let target = closed(member).expect("only closed members");
+        let mut fits = false;
+        let mut misses = false;
+        for input in inputs {
+            let row = closed(input).expect("only closed inputs");
+            if target
+                .fields()
+                .iter()
+                .all(|(key, _)| row.field(key).is_some())
+                && target
+                    .keyed_fields()
+                    .iter()
+                    .all(|(key, _)| row.keyed_field(key).is_some())
+            {
+                if input.fits_converting(member) {
+                    fits = true;
+                } else {
+                    misses = true;
+                }
+                if fits && misses {
+                    return true;
+                }
+            }
+        }
+        false
+    })
 }
 
 /// Group only the conversion plans. Fitting, narrowing and result types
@@ -45,27 +109,12 @@ pub(super) fn group<'a>(members: &'a [Ty], inputs: Option<&[Ty]>) -> Cow<'a, [Ty
         return Cow::Borrowed(members);
     }
     let mut groups: HashMap<Vec<Key<'_>>, Vec<(usize, &ObjectTy)>> = HashMap::new();
-    'member: for (i, member) in members.iter().enumerate() {
+    for (i, member) in members.iter().enumerate() {
         let Some(row) = closed(member) else { continue };
         if inputs.is_some_and(|inputs| !inputs.iter().any(|ty| ty.fits_converting(member))) {
             continue;
         }
-        let mut keys: Vec<_> = row
-            .fields()
-            .iter()
-            .map(|(name, _)| Key::Name(name))
-            .collect();
-        for (key, _) in row.keyed_fields() {
-            keys.push(match key {
-                Ty::Literal(Literal::Int(value)) => Key::Int(value),
-                Ty::Literal(Literal::Bool(value)) => Key::Bool(*value),
-                Ty::Literal(Literal::String(value)) => Key::String(value),
-                Ty::None => Key::None,
-                _ => continue 'member,
-            });
-        }
-        keys.sort_unstable();
-        if !keys.windows(2).any(|pair| pair[0] == pair[1]) {
+        if let Some(keys) = keys(row) {
             groups.entry(keys).or_default().push((i, row));
         }
     }
