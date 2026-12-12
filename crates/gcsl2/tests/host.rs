@@ -1223,6 +1223,40 @@ fn a_range_reduction_waits_for_its_seed_only_when_the_result_is_read() {
 }
 
 #[test]
+fn a_range_of_appends_waits_only_for_its_initial_text() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let text = r#"extern fn command(): String
+let mut s = command()
+for i in -2..=2 { s += " src/{i}.rs" }
+[s, 7]"#;
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let list = finished(&mut program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::List(items)) = list.view() else {
+        panic!()
+    };
+    let value = &items[0];
+    let recipe = value.identity();
+    assert_eq!(
+        integer(&finished(&mut program.test_request(Want::Look(items[1].clone()))).unwrap()),
+        7
+    );
+    let mut request = program.test_request(Want::Look(value.clone()));
+    let demands = waiting(&mut request);
+    assert_eq!(demands.len(), 1);
+    assert_eq!(value.depends_on(), [demands[0].call]);
+    assert_eq!(value.identity(), recipe);
+    drop(request);
+    demands[0].take_fulfil().unwrap().value(Value::from("cc"));
+    let answer = finished(&mut program.test_request(Want::Complete(value.clone()))).unwrap();
+    let Some(View::String(text)) = answer.view() else {
+        panic!()
+    };
+    assert_eq!(&*text, "cc src/-2.rs src/-1.rs src/0.rs src/1.rs src/2.rs");
+    assert_eq!(value.identity(), recipe);
+}
+
+#[test]
 fn defer_all_reports_the_calls_found_by_a_complete_request() {
     let mut bindings = Bindings::new();
     bindings.defer_all();

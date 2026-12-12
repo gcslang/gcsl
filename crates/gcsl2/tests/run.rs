@@ -759,6 +759,50 @@ fn comparisons() {
 }
 
 #[test]
+fn appending_text_over_a_range_keeps_the_original_reads() {
+    programs(&[
+        (
+            r#"let mut s = "🚃"
+for i in (-9..=9).step(4) { s += "é{i}-{i}" }
+s"#,
+            r#""🚃é-9--9é-5--5é-1--1é3-3é7-7""#,
+        ),
+        (
+            r#"let mut s = ""
+for i in (-9223372036854775808..=9223372036854775807).step(9223372036854775807) {
+    s += "x{i}"
+}
+s"#,
+            r#""x-9223372036854775808x-1x9223372036854775806""#,
+        ),
+        (
+            r#"let mut s = 1
+for i in 0..4 { s := "{s}-{i}" }
+s"#,
+            r#""1-0-1-2-3""#,
+        ),
+        (
+            r#"let mut s = "z"
+for i in 0..3 { s := "{s}{s}{i}" }
+s"#,
+            r#""zz0zz01zz0zz012""#,
+        ),
+        (
+            r#"let mut s = ""
+for i in 0..10 { if i >= 3 { break }; s += "x{i}" }
+s"#,
+            r#""x0x1x2""#,
+        ),
+        (
+            r#"let mut s: String = throw "unused"
+for i in 0..9 { s += " {i}" }
+[s, 7][1]"#,
+            "7",
+        ),
+    ]);
+}
+
+#[test]
 fn strings() {
     values(&[
         (r#""hello""#, r#""hello""#),

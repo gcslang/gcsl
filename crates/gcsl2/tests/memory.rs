@@ -145,6 +145,24 @@ fn range_arithmetic_keeps_one_recipe_for_the_reduction() {
 }
 
 #[test]
+fn text_appends_keep_one_recipe_for_the_whole_range() {
+    for statement in [r#"s += "a""#, r#"s += " src/{i}.rs""#, r#"s := "{s}|{i}""#] {
+        let program = |n| {
+            format!(
+                "let mut s = \"cc\"\nlet mut total = 0\nfor i in ({n}..=0).step(-3) {{ {statement}; total += i }}\n[s.len(), total]"
+            )
+        };
+        let (small, _) = measure(&program(100));
+        let (large, left) = measure(&program(30_000));
+        assert!(
+            large <= small + KEPT,
+            "{statement} kept {small} then {large}"
+        );
+        assert_eq!(left, 0);
+    }
+}
+
+#[test]
 fn independent_updates_on_a_descending_range_keep_one_recipe_each() {
     let program = |n| {
         format!(

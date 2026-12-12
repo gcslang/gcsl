@@ -345,7 +345,7 @@ enum Task {
     /// An initializer that only reads its single capture. Keep the
     /// source of the read, as for a load in a full environment.
     LoadCaptured(SlotRef, Lazy, Span),
-    /// Run the arithmetic updates after computing the initial value.
+    /// Run a range reduction after computing its initial value.
     Fold(Arc<Fold>),
     /// Check an answer given as a handle after its own value is known.
     TestHandleAnswer(OpId, Span, bool),
@@ -1732,7 +1732,7 @@ impl<'p> Machine<'p> {
             Task::Force(lazy) => self.force(&lazy),
             Task::LoadCaptured(slot, lazy, span) => self.load(slot, lazy, span),
             Task::Fold(plan) => {
-                let initial = int(self.pop());
+                let initial = self.pop();
                 self.values
                     .push(plan.run(self.program.fragment(plan.fragment), initial)?);
             }

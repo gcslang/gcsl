@@ -1,13 +1,16 @@
-//! An unobserved succession of lazy integer updates can be kept as the
+//! An unobserved succession of integer updates or text appends can keep the
 //! range, the initial value and the code for one update. The loop still
 //! produces a lazy field. Only forcing that field needs the initial value,
 //! and only asking for its identity hashes the intermediate recipes.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 use super::{
     ArithOp, BodyId, EvalError, ExitKind, Fragment, FragmentId, Int, Items, NodeId, NodeKind,
     NumKind, Slot, SlotRef, Span, TraceStep, Value, int_arith, record,
 };
-use crate::ir::LoopNode;
+use crate::ir::{JoinKind, LoopNode};
 
 pub(crate) struct Fold {
     pub(crate) fragment: FragmentId,
@@ -16,7 +19,7 @@ pub(crate) struct Fold {
     items: Steps,
     pub(super) span: Span,
     pub(super) read: Span,
-    code: Vec<Instruction>,
+    update: Update,
 }
 
 /// A nonempty finite progression. The last value is an actual item,
@@ -64,6 +67,49 @@ impl Steps {
             count * (ends / 2)
         }
     }
+
+    /// Exact space for one appearance of every item in decimal, even
+    /// on a descending or stepped range. Count one digit per item and
+    /// each minus sign, then one more digit at each power of ten.
+    fn decimal_bytes(self) -> i128 {
+        let low = i128::from(self.first.min(self.last));
+        let high = i128::from(self.first.max(self.last));
+        let step = i128::from(self.by).abs();
+        let through = |n: i128| {
+            if n < low {
+                0
+            } else {
+                (n.min(high) - low) / step + 1
+            }
+        };
+        let count = self.count();
+        let mut bytes = count + through(-1);
+        let mut power = 10;
+        while power <= high.max(-low) {
+            bytes += through(-power) + count - through(power - 1);
+            power *= 10;
+        }
+        bytes
+    }
+
+    fn text_bytes(self, initial: usize, parts: &[Arc<str>]) -> Option<usize> {
+        let fixed = parts
+            .iter()
+            .try_fold(0usize, |n, text| n.checked_add(text.len()))?;
+        let count = usize::try_from(self.count()).ok()?;
+        let bytes = initial.checked_add(fixed.checked_mul(count)?)?;
+        if parts.len() == 1 {
+            return Some(bytes);
+        }
+        let numbers = usize::try_from(self.decimal_bytes()).ok()?;
+        bytes.checked_add(numbers.checked_mul(parts.len() - 1)?)
+    }
+}
+
+enum Update {
+    Arithmetic(Vec<Instruction>),
+    /// The text before, between and after appearances of the item.
+    Append(Box<[Arc<str>]>),
 }
 
 enum Instruction {
@@ -135,18 +181,33 @@ impl Fold {
             return None;
         }
         let root = code.body(body).initializer(slot)?;
-        let NodeKind::Arith(op, NumKind::Int, lhs, rhs) = code.node(root).kind else {
-            return None;
+        let previous = |lhs| matches!(code.node(lhs).kind, NodeKind::Load(slot) if slot == SlotRef::local(input));
+        let (lhs, update) = match &code.node(root).kind {
+            &NodeKind::Arith(op, NumKind::Int, lhs, rhs) if op != ArithOp::Div && previous(lhs) => {
+                let mut operations = Vec::new();
+                Self::compile(code, rhs, &mut operations)?;
+                operations.push(Instruction::Apply(op, root, rhs));
+                (lhs, Update::Arithmetic(operations))
+            }
+            &NodeKind::Join(JoinKind::String, lhs, rhs) if previous(lhs) => {
+                let suffix = match &code.node(rhs).kind {
+                    NodeKind::Const(Value::String(text)) => {
+                        Update::Append(Box::new([text.clone()]))
+                    }
+                    NodeKind::Interpolate { texts, values } => Self::suffix(code, texts, values)?,
+                    _ => return None,
+                };
+                (lhs, suffix)
+            }
+            NodeKind::Interpolate { texts, values } if texts[0].is_empty() => {
+                let (&lhs, rest) = values.split_first()?;
+                if !previous(lhs) {
+                    return None;
+                }
+                (lhs, Self::suffix(code, &texts[1..], rest)?)
+            }
+            _ => return None,
         };
-        let NodeKind::Load(previous) = code.node(lhs).kind else {
-            return None;
-        };
-        if previous != SlotRef::local(input) || op == ArithOp::Div {
-            return None;
-        }
-        let mut operations = Vec::new();
-        Self::compile(code, rhs, &mut operations)?;
-        operations.push(Instruction::Apply(op, root, rhs));
         Some(Self {
             fragment,
             body,
@@ -154,8 +215,18 @@ impl Fold {
             items,
             span: code.node(root).span,
             read: code.node(lhs).span,
-            code: operations,
+            update,
         })
+    }
+
+    /// No other captures, reads of the accumulator, or conversions.
+    fn suffix(code: &Fragment, texts: &[Arc<str>], values: &[NodeId]) -> Option<Update> {
+        let item = SlotRef::local(Slot::new(0));
+        (values.len() < 64
+            && values
+                .iter()
+                .all(|&id| matches!(code.node(id).kind, NodeKind::Load(slot) if slot == item)))
+        .then(|| Update::Append(texts.into()))
     }
 
     /// Cap the work spent looking for a small arithmetic expression,
@@ -188,12 +259,12 @@ impl Fold {
     /// Sum additions and subtractions directly only when no intermediate
     /// update could exceed the integer limit. A seed at the limit may fail
     /// before later terms cancel, so keep the original evaluation then.
-    fn summed(&self, initial: &Int) -> Option<Int> {
+    fn summed(&self, initial: &Int, operations: &[Instruction]) -> Option<Int> {
         const { assert!(crate::MAX_INT_BITS > 128) };
         let [
             term,
             Instruction::Apply(op @ (ArithOp::Add | ArithOp::Sub), _, _),
-        ] = self.code.as_slice()
+        ] = operations
         else {
             return None;
         };
@@ -212,14 +283,19 @@ impl Fold {
         int_arith(*op, initial, &change).ok()
     }
 
-    pub(super) fn run(&self, code: &Fragment, initial: Int) -> Result<Value, EvalError> {
-        if let Some(sum) = self.summed(&initial) {
+    pub(super) fn run(&self, code: &Fragment, initial: Value) -> Result<Value, EvalError> {
+        let operations = match &self.update {
+            Update::Append(parts) => return self.append(initial, parts),
+            Update::Arithmetic(operations) => operations,
+        };
+        let initial = super::int(initial);
+        if let Some(sum) = self.summed(&initial, operations) {
             return Ok(Value::Int(sum));
         }
-        let mut stack = Vec::with_capacity(self.code.len() + 1);
+        let mut stack = Vec::with_capacity(operations.len() + 1);
         stack.push(initial);
         for item in self.items() {
-            for instruction in &self.code {
+            for instruction in operations {
                 match instruction {
                     Instruction::Item => stack.push(Int::from(item)),
                     Instruction::Literal(n) => stack.push(n.clone()),
@@ -242,6 +318,30 @@ impl Fold {
         }
         Ok(Value::Int(stack.pop().expect("the accumulator")))
     }
+
+    fn append(&self, initial: Value, parts: &[Arc<str>]) -> Result<Value, EvalError> {
+        let seed = match initial.plain() {
+            Value::String(text) => text,
+            // The initial value in `s := "{s}..."` need not be text yet.
+            value => value.to_text().expect("an interpolated value").into(),
+        };
+        let (first, rest) = parts.split_first().expect("at least one text");
+        if first.is_empty() && rest.is_empty() {
+            return Ok(Value::String(seed));
+        }
+        let bytes = self.items.text_bytes(seed.len(), parts);
+        let mut result = super::text::buffer(bytes, self.span)?;
+        result.push_str(&seed);
+        for item in self.items() {
+            result.push_str(first);
+            for after in rest {
+                write!(result, "{item}").expect("writing to a string");
+                result.push_str(after);
+            }
+        }
+        debug_assert_eq!(Some(result.len()), bytes);
+        Ok(Value::String(result.into()))
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +354,24 @@ mod tests {
     use crate::lazy::Lazy;
     use crate::value::Range;
     use crate::{Graph, Need};
+
+    #[test]
+    fn impossible_lengths_are_refused_without_iterating_the_range() {
+        let steps = Steps {
+            first: 1,
+            last: i64::MAX,
+            by: 1,
+        };
+        assert_eq!(steps.text_bytes(0, &["abc".into()]), None);
+        assert_eq!(steps.text_bytes(0, &["".into(), "".into()]), None);
+        let one = Steps {
+            first: i64::MIN,
+            last: i64::MIN,
+            by: 1,
+        };
+        assert_eq!(one.text_bytes(5, &["".into(), "!".into()]), Some(26));
+        assert_eq!(one.text_bytes(usize::MAX, &["a".into()]), None);
+    }
 
     #[test]
     fn sums_and_counts_cover_the_full_signed_domain() {
@@ -270,6 +388,12 @@ mod tests {
                     let steps = Steps { first, last, by };
                     assert_eq!(steps.count(), i128::from(count));
                     assert_eq!(
+                        steps.decimal_bytes(),
+                        (0..count)
+                            .map(|i| (first + i * by).to_string().len() as i128)
+                            .sum::<i128>()
+                    );
+                    assert_eq!(
                         steps.sum(),
                         (0..count).map(|i| i128::from(first + i * by)).sum::<i128>()
                     );
@@ -280,17 +404,26 @@ mod tests {
 
     #[test]
     fn a_fold_keeps_the_chain_identity_before_and_after_it_runs() {
-        for (first, end, by, reads_item) in [
+        let ranges = [
             (-2, 100, 1, true),
             (-2, 100, 1, false),
             (100, -2, -4, true),
             (100, -2, -4, false),
             (i64::MAX, i64::MIN, i64::MIN, true),
             (i64::MIN, i64::MAX, i64::MAX, true),
-        ] {
+        ];
+        for ((first, end, by, reads_item), text) in ranges
+            .into_iter()
+            .flat_map(|range| [(range, false), (range, true)])
+        {
             let span = Span::new(FileId::from_index(0), TextRange::default());
             let mut builder = ProgramBuilder::new();
-            let seed = builder.add(NodeKind::Const(Value::from(1)), span);
+            let seed = if text {
+                Value::from("files:")
+            } else {
+                Value::from(1)
+            };
+            let seed = builder.add(NodeKind::Const(seed), span);
             let initial = builder.slot(seed);
             let bounds = Range {
                 start: Some(Int::from(first)),
@@ -302,15 +435,30 @@ mod tests {
             let body = builder.begin_body(2);
             let left = builder.add(NodeKind::Load(SlotRef::local(builder.input(1))), span);
             let right = if reads_item {
-                builder.add(NodeKind::Load(SlotRef::local(builder.input(0))), span)
+                let item = builder.add(NodeKind::Load(SlotRef::local(builder.input(0))), span);
+                if text {
+                    builder.add(
+                        NodeKind::Interpolate {
+                            texts: vec![" src/".into(), ".rs".into()],
+                            values: vec![item],
+                        },
+                        span,
+                    )
+                } else {
+                    item
+                }
+            } else if text {
+                builder.add(NodeKind::Const(Value::from(" x")), span)
             } else {
                 builder.add(NodeKind::Const(Value::from(1)), span)
             };
-            let sum = builder.add(
-                NodeKind::Arith(ArithOp::Add, NumKind::Int, left, right),
-                span,
-            );
-            let slot = builder.slot(sum);
+            let update = if text {
+                NodeKind::Join(JoinKind::String, left, right)
+            } else {
+                NodeKind::Arith(ArithOp::Add, NumKind::Int, left, right)
+            };
+            let update = builder.add(update, span);
+            let slot = builder.slot(update);
             let control = builder.add(NodeKind::Const(Value::from(0)), span);
             builder.set_entry(body, control);
             builder.end_body();
