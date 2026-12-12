@@ -168,6 +168,16 @@ calls its own `toString`. A spread copies the payload's fields, so `{
 A distinct type's payload can itself be a distinct type, and its values
 then carry both: `Stable{ Version{ "2" } }` is a `Stable` and a `Version`.
 
+A union that names the distinct type keeps its values, even when the
+payload could convert to another member. Here only the plain integer
+becomes a float.
+
+```gcsl
+type Count = distinct Int
+fn read(x: Count | Float): Any { x }
+[read(Count{ 3 }), read(3)]    # [Count{ 3 }, 3.0]
+```
+
 ## Sealed types
 
 `sealed` limits making a value of a distinct type, or of an enum's member,

@@ -519,6 +519,10 @@ impl Equatable for Version {
 [Version{ "1.10" } > Version{ "1.2" }, Version{ "1.0" } == Version{ "1" }]    # [true, true]
 ```
 
+`sort()`, `min()`, and `max()` use the same `compare` method. With this
+implementation, `[Version{ "1.10" }, Version{ "1.2" }].min()` gives
+`Version{ "1.2" }` because its string is shorter.
+
 `equalBy()` gives a value, and two values are equal when theirs are, by
 `==`, inside a list or an object too. `Equatable` is for a distinct type or
 an enum's member, whose values carry their type while the program runs.
