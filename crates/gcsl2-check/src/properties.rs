@@ -15,6 +15,7 @@
 //! `{ seconds: Int }?`; for one declared `repeated`, a list of them. See
 //! `docs/design/kinds.md`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
@@ -22,7 +23,8 @@ use gcsl2_runtime::ir::{DefinitionProperties, ListNode, ListSource, NodeId, Node
 use gcsl2_runtime::{ExternValue, PropertyData, Value};
 use gcsl2_syntax::SyntaxKind;
 use gcsl2_syntax::ast::{
-    Arg, BlockExpr, Expr, FnDef, ListItem, PrefixOp, PropertyUse, Stmt, StringPart, TypeParamList,
+    Arg, BlockExpr, Expr, FnDef, ListItem, Pattern, PrefixOp, PropertyUse, Stmt, StringPart,
+    TypeParamList,
 };
 use gcsl2_syntax::literal::{Number, parse_number};
 use gcsl2_syntax::name;
@@ -33,6 +35,30 @@ use crate::function::{DefForm, DefId, Given, StateArg};
 use crate::module::Imported;
 use crate::ty::{FnTy, NamedTy, ObjectTy};
 use crate::{Checker, SlotAt, Ty, Typed};
+
+/// Constants can cross between independently checked fragments. Keep
+/// their types here, not runtime type or conversion table indices, which
+/// only have meaning in the fragment that allocated them.
+pub(crate) type Constant = Arc<ConstantValue>;
+pub(crate) type Defaults = Arc<Vec<Option<Constant>>>;
+
+#[derive(Debug)]
+pub(crate) enum ConstantValue {
+    Literal(Value),
+    Type(Arc<Ty>),
+    List(Vec<Constant>),
+    Object(Vec<(Arc<str>, Constant)>),
+    Mark(Arc<NamedTy>, Constant),
+    Convert(Constant, Ty),
+}
+
+/// Names inside an object literal hide those around it. A property's
+/// earlier parameters also hide outer names but have no constant value.
+type Locals = Vec<(Arc<str>, Option<Constant>)>;
+
+/// Share each named constant's slot within a property body. The arguments
+/// and defaults keep the shared constants alive throughout lowering.
+type Lowered = HashMap<*const ConstantValue, (SlotAt, Ty)>;
 
 /// Where an argument of a property is not a constant, and what is there.
 pub(crate) struct NotConstant {
@@ -46,7 +72,7 @@ pub(crate) struct PutProperty {
     pub(crate) def: DefId,
     /// What each of its parameters is given, in order, a constant's value;
     /// `None` for one left to its default.
-    pub(crate) args: Vec<Option<Value>>,
+    pub(crate) args: Vec<Option<Constant>>,
     /// Where it is put.
     pub(crate) span: Span,
 }
@@ -67,12 +93,38 @@ impl Checker<'_> {
     /// The value of a property's body, being checked: the object of its
     /// parameters, as their bindings in it hold them.
     pub(crate) fn property_body(&mut self, span: Span) -> Typed {
-        let params = self
+        let callable = self
             .callables
             .last()
-            .expect("a property's body is being checked")
-            .params
-            .clone();
+            .expect("a property's body is being checked");
+        let id = callable.def_id.expect("a property is a declaration");
+        let mut params = callable.params.clone();
+        // A callable parameter's state is a second, hidden binding with
+        // the same index. Only the declared parameter names a field.
+        params.dedup_by_key(|(_, index)| *index);
+        let mut names = HashMap::new();
+        if let Some(list) = self.def_syntax(id).params() {
+            for param in list.params() {
+                let Some(Pattern::Name(name)) = param.pattern() else {
+                    self.report(
+                        Diagnostic::error(
+                            "a property's parameter needs a name",
+                            self.span(param.syntax()),
+                        )
+                        .with_note("its name is the field of the object the property gives"),
+                    );
+                    return Typed::ERROR;
+                };
+                let Some(name_text) = name.text() else {
+                    return Typed::ERROR;
+                };
+                let at = self.span(name.syntax());
+                if let Some(first) = names.insert(name_text.clone(), at) {
+                    self.report(self.declared_twice("the parameter", &name_text, at, first));
+                    return Typed::ERROR;
+                }
+            }
+        }
         let mut fields: Vec<(Arc<str>, Ty)> = Vec::with_capacity(params.len());
         let mut slots: Vec<Option<SlotAt>> = Vec::with_capacity(params.len());
         for (binding, _) in params {
@@ -175,6 +227,7 @@ impl Checker<'_> {
             }
         }
         let body = self.builder.begin_body(0);
+        let mut lowered = Lowered::new();
         let mut keys = Vec::with_capacity(groups.len());
         let mut items = Vec::with_capacity(groups.len());
         let mut ok = true;
@@ -186,7 +239,7 @@ impl Checker<'_> {
             let repeated = self.property_repeated(def);
             let objects: Option<Vec<SlotAt>> = uses
                 .iter()
-                .map(|property| self.property_object(def, &ty, property, span))
+                .map(|property| self.property_object(def, &ty, property, &mut lowered))
                 .collect();
             let Some(objects) = objects else {
                 ok = false;
@@ -220,8 +273,9 @@ impl Checker<'_> {
         def: DefId,
         ty: &FnTy,
         property: &PutProperty,
-        span: Span,
+        lowered: &mut Lowered,
     ) -> Option<SlotAt> {
+        let span = property.span;
         let defaults = self
             .property_defaults
             .get(&def)
@@ -238,13 +292,16 @@ impl Checker<'_> {
             // A rest parameter left empty is given an empty list.
             let value = match value {
                 Some(value) => value,
-                None if param.rest => Value::list([]),
+                None if param.rest => Arc::new(ConstantValue::List(Vec::new())),
                 None => return None,
             };
-            let mut node = self.add(NodeKind::Const(value), span);
-            if let Some(coercion) = self.full_coercion(&param.ty) {
-                node = self.add(NodeKind::Coerce(node, Arc::new(coercion)), span);
-            }
+            let target = if param.rest {
+                Ty::List(Arc::new(param.ty.clone()))
+            } else {
+                param.ty.clone()
+            };
+            let (slot, source) = self.lower_constant(&value, span, lowered)?;
+            let node = self.constant_as(slot, &source, &target, span);
             let name = param.name.clone()?;
             fields.push((name, self.slot(node)));
         }
@@ -252,6 +309,93 @@ impl Checker<'_> {
             fields.iter().map(|(name, slot)| (&**name, *slot)).collect();
         let object = self.object_of(&named, span);
         Some(self.slot(object))
+    }
+
+    /// Convert a checked constant by the same plan as a written binding.
+    fn constant_as(&mut self, slot: SlotAt, source: &Ty, target: &Ty, span: Span) -> NodeId {
+        let node = self.load(slot, span);
+        match self.coercion(source, target, true) {
+            Some(plan) => self.add(NodeKind::Coerce(node, Arc::new(plan)), span),
+            None => node,
+        }
+    }
+
+    /// Emit only constants the host can actually read. In particular a
+    /// type nested in an object gets its own node, so linking the fragment
+    /// renumbers it just as it does a type in ordinary code.
+    fn lower_constant(
+        &mut self,
+        value: &Constant,
+        span: Span,
+        lowered: &mut Lowered,
+    ) -> Option<(SlotAt, Ty)> {
+        let shared = Arc::strong_count(value) > 1;
+        let key = Arc::as_ptr(value);
+        if shared && let Some(made) = lowered.get(&key) {
+            return Some(made.clone());
+        }
+        let (node, ty) = match &**value {
+            ConstantValue::Literal(literal) => {
+                let ty = match literal {
+                    Value::Int(n) => Ty::Literal(crate::Literal::Int(n.clone())),
+                    Value::Float(_) => Ty::Float,
+                    Value::String(s) => Ty::Literal(crate::Literal::String(s.clone())),
+                    Value::Bool(b) => Ty::Literal(crate::Literal::Bool(*b)),
+                    Value::None => Ty::None,
+                    Value::Bytes(_) => Ty::Bytes,
+                    _ => return None,
+                };
+                (self.add(NodeKind::Const(literal.clone()), span), ty)
+            }
+            ConstantValue::Type(ty) => {
+                let typed = self.type_value(ty, span);
+                (typed.node?, typed.ty)
+            }
+            ConstantValue::List(items) => {
+                let mut slots = Vec::with_capacity(items.len());
+                let mut types = Vec::with_capacity(items.len());
+                for item in items {
+                    let (slot, ty) = self.lower_constant(item, span, lowered)?;
+                    slots.push(slot);
+                    types.push(ty);
+                }
+                (self.list_of(&slots, span), Ty::Tuple(types.into()))
+            }
+            ConstantValue::Object(fields) => {
+                let mut slots = Vec::with_capacity(fields.len());
+                let mut types = Vec::with_capacity(fields.len());
+                for (name, item) in fields {
+                    let (slot, ty) = self.lower_constant(item, span, lowered)?;
+                    slots.push((&**name, slot));
+                    types.push((name.clone(), ty));
+                }
+                (
+                    self.object_of(&slots, span),
+                    Ty::Object(Arc::new(ObjectTy::new(types))),
+                )
+            }
+            ConstantValue::Mark(named, value) => {
+                let (slot, source) = self.lower_constant(value, span, lowered)?;
+                let node = self.constant_as(slot, &source, named.payload(), span);
+                let mark = self.runtime_mark(named);
+                (
+                    self.add(NodeKind::Mark(node, Arc::new(mark)), span),
+                    Ty::Named(named.clone()),
+                )
+            }
+            ConstantValue::Convert(value, target) => {
+                let (slot, source) = self.lower_constant(value, span, lowered)?;
+                (
+                    self.constant_as(slot, &source, target, span),
+                    target.clone(),
+                )
+            }
+        };
+        let made = (self.slot(node), ty);
+        if shared {
+            lowered.insert(key, made.clone());
+        }
+        Some(made)
     }
 
     /// A list of the values in `items`, slots of the body being built.
@@ -273,23 +417,32 @@ impl Checker<'_> {
     /// property's declaration, checked here, where it is declared: each
     /// must be a constant, so that what a property put without it holds is
     /// known without running the program.
-    pub(crate) fn property_defaults(&mut self, syntax: &FnDef) -> Arc<Vec<Option<Value>>> {
+    pub(crate) fn property_defaults(&mut self, syntax: &FnDef) -> Defaults {
         let params: Vec<_> = syntax
             .params()
             .map(|list| list.params().collect())
             .unwrap_or_default();
         let mut defaults = Vec::with_capacity(params.len());
+        let mut locals = Locals::new();
         for param in params {
-            let Some(default) = param.default() else {
-                defaults.push(None);
-                continue;
-            };
-            match self.constant(&default) {
-                Ok(value) => defaults.push(Some(value)),
-                Err(not) => {
+            let before = locals.len();
+            match param
+                .default()
+                .map(|default| self.constant_in(&default, &mut locals))
+            {
+                Some(Ok(value)) => defaults.push(Some(value)),
+                None => defaults.push(None),
+                Some(Err(not)) => {
                     self.not_a_constant(&not, "a property's default");
                     defaults.push(None);
                 }
+            }
+            // A rejected default may have stopped partway through an object.
+            locals.truncate(before);
+            if let Some(Pattern::Name(name)) = param.pattern()
+                && let Some(text) = name.text()
+            {
+                locals.push((text.into(), None));
             }
         }
         Arc::new(defaults)
@@ -375,7 +528,6 @@ impl Checker<'_> {
         // kept but what it reports, since the arguments' values are
         // constants, worked out apart, after it, so that what they find
         // through imports is kept.
-        self.take_imports(list.syntax());
         let reported = self.diagnostics.len();
         let checkpoint = self.checkpoint();
         let mut spreads = self.spreads(&args);
@@ -397,15 +549,24 @@ impl Checker<'_> {
             self.report(diagnostic);
         }
         let mut values = Vec::with_capacity(given_args.len());
-        for given in &given_args {
+        for (given, param) in given_args.iter().zip(&ty.params) {
             let value = match given {
                 Given::Nothing => Ok(None),
+                Given::One(_) | Given::Rest(_) if matches!(&param.ty, Ty::Function(ty) if ty.thunk) =>
+                {
+                    // Ordinary calls can wrap an expression as a thunk.
+                    // The resulting callable isn't a constant.
+                    Err(NotConstant {
+                        at: span,
+                        what: "a wrapped argument",
+                    })
+                }
                 Given::One(arg) => self.arg_constant(arg).map(Some),
                 Given::Rest(rest) => rest
                     .iter()
                     .map(|arg| self.arg_constant(arg))
                     .collect::<Result<Vec<_>, _>>()
-                    .map(|items| Some(Value::list(items))),
+                    .map(|items| Some(Arc::new(ConstantValue::List(items)))),
                 Given::Block(_) => unreachable!("a property is given no block"),
             };
             match value {
@@ -424,7 +585,7 @@ impl Checker<'_> {
     }
 
     /// The value of `arg`, a property's argument, if it is a constant.
-    fn arg_constant(&mut self, arg: &Arg) -> Result<Value, NotConstant> {
+    fn arg_constant(&mut self, arg: &Arg) -> Result<Constant, NotConstant> {
         let expr = match arg {
             Arg::Positional(expr) => Some(expr.clone()),
             Arg::Named(named) => named.value(),
@@ -592,10 +753,19 @@ impl Checker<'_> {
     /// The value of a binding whose value, written as `expr`, has just
     /// been checked here and made as `node`, if it is a constant: so that
     /// a property's argument can name it, wherever it is.
-    pub(crate) fn binding_constant(&mut self, expr: &Expr, node: NodeId) -> Option<Arc<Value>> {
+    pub(crate) fn binding_constant(
+        &mut self,
+        expr: &Expr,
+        node: NodeId,
+        ty: &Ty,
+    ) -> Option<Constant> {
         // A literal, a type or a member: the constant it was made as.
         if let NodeKind::Const(value) = self.builder.kind(node) {
-            return Some(Arc::new(value.clone()));
+            return match value {
+                // An annotation can hide the exact type the value names.
+                Value::Type(_) if !matches!(ty, Ty::Exact(_)) => self.constant_leaf(expr),
+                _ => Self::constant_node(value, ty),
+            };
         }
         // Most values are not constants, and are seen not to be at once: a
         // field read is one only if it reads a directory's name.
@@ -625,9 +795,30 @@ impl Checker<'_> {
         // Its value is checked, and what it reads noted for tools, as a
         // value: not again here.
         let recorder = self.recorder.take();
-        let constant = self.constant(expr).ok().map(Arc::new);
+        let constant = self.constant(expr).ok();
         self.recorder = recorder;
-        constant
+        match self.builder.kind(node) {
+            NodeKind::IntToFloat(_) | NodeKind::Coerce(_, _) => {
+                Some(Arc::new(ConstantValue::Convert(constant?, ty.clone())))
+            }
+            _ => constant,
+        }
+    }
+
+    fn constant_node(value: &Value, ty: &Ty) -> Option<Constant> {
+        match (value, ty) {
+            (Value::Type(_), Ty::Exact(ty)) => Some(Arc::new(ConstantValue::Type(ty.clone()))),
+            (
+                Value::Int(_)
+                | Value::Float(_)
+                | Value::Bool(_)
+                | Value::None
+                | Value::String(_)
+                | Value::Bytes(_),
+                _,
+            ) => Some(Arc::new(ConstantValue::Literal(value.clone()))),
+            _ => None,
+        }
     }
 
     /// The value of `expr`, a literal or a string that is not
@@ -687,12 +878,16 @@ impl Checker<'_> {
     /// constants, an object block of fields of constants, or a name of a
     /// binding not declared `mut` whose value is a constant, wherever it is
     /// declared. A call, an operator and a lambda are not.
-    pub(crate) fn constant(&mut self, expr: &Expr) -> Result<Value, NotConstant> {
+    fn constant(&mut self, expr: &Expr) -> Result<Constant, NotConstant> {
+        self.constant_in(expr, &mut Locals::new())
+    }
+
+    fn constant_in(&mut self, expr: &Expr, locals: &mut Locals) -> Result<Constant, NotConstant> {
         let span = self.span(expr.syntax());
         let not = |what| NotConstant { at: span, what };
         match expr {
             Expr::Paren(paren) => match paren.expr() {
-                Some(inner) => self.constant(&inner),
+                Some(inner) => self.constant_in(&inner, locals),
                 None => Err(not("this")),
             },
             Expr::String(string)
@@ -703,15 +898,19 @@ impl Checker<'_> {
                 Err(not("an interpolated string"))
             }
             Expr::Literal(_) | Expr::String(_) => match Self::literal_constant(expr) {
-                Some(value) => Ok(value),
+                Some(value) => Ok(Arc::new(ConstantValue::Literal(value))),
                 None => self.constant_leaf(expr).ok_or(not("this")),
             },
             Expr::TypeValue(_) | Expr::Generic(_) => self.constant_leaf(expr).ok_or(not("this")),
             Expr::Prefix(prefix) => match (prefix.op(), prefix.operand()) {
                 (Some((PrefixOp::Neg, _)), Some(operand @ Expr::Literal(_))) => {
                     match Self::literal_constant(&operand) {
-                        Some(Value::Int(int)) => Ok(Value::Int(int.neg())),
-                        Some(Value::Float(float)) => Ok(Value::Float(float.neg())),
+                        Some(Value::Int(int)) => {
+                            Ok(Arc::new(ConstantValue::Literal(Value::Int(int.neg()))))
+                        }
+                        Some(Value::Float(float)) => {
+                            Ok(Arc::new(ConstantValue::Literal(Value::Float(float.neg()))))
+                        }
                         _ => Err(not("an operator")),
                     }
                 }
@@ -721,7 +920,7 @@ impl Checker<'_> {
                 let mut items = Vec::new();
                 for item in list.items() {
                     match item {
-                        ListItem::Expr(item) => items.push(self.constant(&item)?),
+                        ListItem::Expr(item) => items.push(self.constant_in(&item, locals)?),
                         ListItem::Spread(spread) => {
                             return Err(NotConstant {
                                 at: self.span(spread.syntax()),
@@ -730,13 +929,20 @@ impl Checker<'_> {
                         }
                     }
                 }
-                Ok(Value::list(items))
+                Ok(Arc::new(ConstantValue::List(items)))
             }
-            Expr::Block(block) => self.constant_block(block),
-            Expr::Name(_) => match self.named_binding(expr) {
-                Some(id) => self.binding_value(id, expr, span),
-                None => Err(not("a name of nothing")),
-            },
+            Expr::Block(block) => self.constant_block(block, locals),
+            Expr::Name(name) => {
+                if let Some(text) = name.text()
+                    && let Some((_, value)) = locals.iter().rev().find(|(local, _)| **local == text)
+                {
+                    return value.clone().ok_or(not("a parameter"));
+                }
+                match self.named_binding(expr) {
+                    Some(id) => self.binding_value(id, expr, span),
+                    None => Err(not("a name of nothing")),
+                }
+            }
             // A name a directory an import bound shares, as in `lib.limit`;
             // otherwise a type read through one.
             Expr::Field(_) => match self.named_binding(expr) {
@@ -747,17 +953,17 @@ impl Checker<'_> {
             Expr::Construct(construct) => {
                 // A member or a distinct type, made of a constant: its
                 // payload, marked as checking it marks it.
-                let mark = self.on_trial(expr, |node, this| match this.builder.kind(node) {
-                    NodeKind::Mark(_, mark) => Some((**mark).clone()),
-                    _ => None,
+                let named = self.on_trial(expr, |node, ty, this| {
+                    match (this.builder.kind(node), ty.unfold()) {
+                        (NodeKind::Mark(_, _), Ty::Named(named)) => Some(named.clone()),
+                        _ => None,
+                    }
                 });
-                let (Some(mark), Some(block)) = (mark, construct.block()) else {
+                let (Some(named), Some(block)) = (named, construct.block()) else {
                     return Err(not("this"));
                 };
-                let payload = self.constant_block(&block)?;
-                Ok(Value::Marked(Arc::new(
-                    gcsl2_runtime::Marked::new_checked_elsewhere(mark, payload),
-                )))
+                let payload = self.constant_block(&block, locals)?;
+                Ok(Arc::new(ConstantValue::Mark(named, payload)))
             }
             Expr::Call(_) => Err(not("a call")),
             Expr::Binary(_) | Expr::Comparison(_) | Expr::Is(_) | Expr::Range(_) => {
@@ -770,39 +976,58 @@ impl Checker<'_> {
 
     /// The value of `block`, a constant: an object of fields of constants,
     /// or one value, as in `Version{ "1.3" }`.
-    fn constant_block(&mut self, block: &BlockExpr) -> Result<Value, NotConstant> {
+    fn constant_block(
+        &mut self,
+        block: &BlockExpr,
+        locals: &mut Locals,
+    ) -> Result<Constant, NotConstant> {
         let statements: Vec<Stmt> = block.statements().collect();
         if let [Stmt::Expr(statement)] = statements.as_slice()
             && let Some(expr) = statement.expr()
         {
-            return self.constant(&expr);
+            return self.constant_in(&expr, locals);
         }
-        let mut fields: Vec<(Arc<str>, Value)> = Vec::with_capacity(statements.len());
+        let outer = locals.len();
+        let mut fields: Vec<(Arc<str>, Constant)> = Vec::with_capacity(statements.len());
         for statement in &statements {
             let span = self.span(statement.syntax());
             let field = match statement {
                 Stmt::Binding(binding)
                     if binding.let_token().is_none()
                         && binding.mut_token().is_none()
-                        && binding.ty().is_none()
                         && binding.prefix().is_none() =>
                 {
                     binding
                         .name()
                         .and_then(|name| name.text())
                         .zip(binding.value())
+                        .map(|(name, value)| (name, value, binding.ty()))
                 }
                 _ => None,
             };
-            let Some((name, value)) = field else {
+            let Some((name, value, annotation)) = field else {
                 return Err(NotConstant {
                     at: span,
                     what: "a statement other than a field",
                 });
             };
-            fields.push((name.into(), self.constant(&value)?));
+            let mut value = self.constant_in(&value, locals)?;
+            if let Some(annotation) = annotation {
+                let target = annotation
+                    .ty()
+                    .and_then(|ty| self.type_expr(&ty, false))
+                    .ok_or(NotConstant {
+                        at: span,
+                        what: "a field with an unknown type",
+                    })?;
+                value = Arc::new(ConstantValue::Convert(value, target));
+            }
+            let name: Arc<str> = name.into();
+            locals.push((name.clone(), Some(value.clone())));
+            fields.push((name, value));
         }
-        Ok(Value::object(fields))
+        locals.truncate(outer);
+        Ok(Arc::new(ConstantValue::Object(fields)))
     }
 
     /// The value of binding `id`, named at `span` by `expr`, which an
@@ -813,7 +1038,7 @@ impl Checker<'_> {
         id: BindingId,
         expr: &Expr,
         span: Span,
-    ) -> Result<Value, NotConstant> {
+    ) -> Result<Constant, NotConstant> {
         let not = |what| NotConstant { at: span, what };
         // Naming it uses it.
         self.scopes.bindings[id.0].read = true;
@@ -844,12 +1069,13 @@ impl Checker<'_> {
             return Err(not("a binding declared `mut`"));
         }
         if let Some(value) = self.constants.get(&id) {
-            return Ok((**value).clone());
+            return Ok(value.clone());
         }
         // One in a block keeps nothing: it is named only from inside its
         // block, so its value is worked out here, where what that names
         // means what it means where it is declared.
         let declared = info.name_span;
+        let written = info.written.clone();
         let value = (seen.is_empty() && declared.file == self.file)
             .then(|| {
                 let at = self.source.covering_element(declared.range);
@@ -873,14 +1099,21 @@ impl Checker<'_> {
         let found = self.constant(&value);
         self.constant_horizon = outer;
         self.depth -= COST;
-        found.map_err(|_| not("a binding whose value is not a constant"))
+        let mut value = found.map_err(|_| not("a binding whose value is not a constant"))?;
+        if let Some((target, _)) = written {
+            value = Arc::new(ConstantValue::Convert(value, target));
+        }
+        // Repeated occurrences of an immutable binding share the result,
+        // including when one constant refers to an earlier one twice.
+        self.constants.insert(id, value.clone());
+        Ok(value)
     }
 
     /// The value of `expr`, a literal, a type or a member, checked on trial
     /// where checking is, and nothing of it kept.
-    fn constant_leaf(&mut self, expr: &Expr) -> Option<Value> {
-        self.on_trial(expr, |node, this| match this.builder.kind(node) {
-            NodeKind::Const(value) => Some(value.clone()),
+    fn constant_leaf(&mut self, expr: &Expr) -> Option<Constant> {
+        self.on_trial(expr, |node, ty, this| match this.builder.kind(node) {
+            NodeKind::Const(value) => Self::constant_node(value, ty),
             _ => None,
         })
     }
@@ -912,46 +1145,12 @@ impl Checker<'_> {
     fn on_trial<T>(
         &mut self,
         expr: &Expr,
-        read: impl FnOnce(NodeId, &Self) -> Option<T>,
+        read: impl FnOnce(NodeId, &Ty, &Self) -> Option<T>,
     ) -> Option<T> {
-        self.take_imports(expr.syntax());
         let checkpoint = self.checkpoint();
         let typed = self.expr(expr);
-        let found = typed.node.and_then(|node| read(node, self));
+        let found = typed.node.and_then(|node| read(node, &typed.ty, self));
         self.restore(checkpoint);
         found
-    }
-
-    /// Takes, for good, what the names in `node` that imports bound read
-    /// from the directories they name, before code with them is checked on
-    /// trial. A directory checked apart is taken from its answer when one
-    /// of its names is first read, and a trial does not undo that taking:
-    /// taken on trial, its names would be left pointing at bindings the
-    /// trial forgets.
-    fn take_imports(&mut self, node: &gcsl2_syntax::SyntaxNode) {
-        // `descendants` starts with `node` itself.
-        for expr in node.descendants().filter_map(Expr::cast) {
-            match &expr {
-                Expr::Name(name) => {
-                    let found = name.text().and_then(|text| self.lookup(&text));
-                    if let Some((id, _)) = found
-                        && let Some(Imported::Name(unit, name)) = self.imported.get(&id).cloned()
-                    {
-                        self.unit_binding(unit, &name, true);
-                    }
-                }
-                // A name read from a directory, as in `jig.limit`.
-                Expr::Field(field) => {
-                    let unit = field
-                        .object()
-                        .and_then(|object| self.imported_unit(&object));
-                    let name = field.field().and_then(|name| name.text());
-                    if let (Some(unit), Some(name)) = (unit, name) {
-                        self.unit_binding(unit, &name, true);
-                    }
-                }
-                _ => {}
-            }
-        }
     }
 }

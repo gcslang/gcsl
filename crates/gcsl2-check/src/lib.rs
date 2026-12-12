@@ -1338,7 +1338,7 @@ impl Declared {
             .filter(|id| id.0 >= threshold || changed.contains(&id.0))
             .map(|id| (id, checker.scopes.bindings[id.0].clone()))
             .collect();
-        let constants: Vec<(BindingId, Arc<gcsl2_runtime::Value>)> = bindings
+        let constants: Vec<(BindingId, properties::Constant)> = bindings
             .iter()
             .filter_map(|(id, _)| Some((*id, checker.constants.get(id)?.clone())))
             .collect();
@@ -1524,7 +1524,7 @@ pub struct CheckedUnit {
     bindings: Vec<(BindingId, block::BindingInfo)>,
     /// The values of those of `bindings` whose values are constants: see
     /// [`properties`](crate::properties).
-    constants: Vec<(BindingId, Arc<gcsl2_runtime::Value>)>,
+    constants: Vec<(BindingId, properties::Constant)>,
     threshold: usize,
     /// Each slot of its part's root that its scope, guards or lines hold,
     /// with whether it can fail and whether it is a step.
@@ -1823,7 +1823,7 @@ pub struct CheckedDefinition {
     /// see [`facts`].
     facts: Option<Arc<facts::Facts>>,
     /// Defaults for each parameter of this property, in declaration order.
-    defaults: Option<Arc<Vec<Option<gcsl2_runtime::Value>>>>,
+    defaults: Option<properties::Defaults>,
     /// Data produced once, shared by all answers of a recursive group.
     computation: Arc<DefinitionCheck>,
 }
@@ -2919,7 +2919,7 @@ pub(crate) struct Checker<'a> {
     /// constant, as a property's argument can be, worked out where it is
     /// declared: kept apart from the bindings, which few are. See
     /// [`crate::properties`].
-    constants: HashMap<BindingId, Arc<gcsl2_runtime::Value>>,
+    constants: HashMap<BindingId, properties::Constant>,
     /// While the value of a binding in a block is worked out as a constant
     /// where it is named, where the binding is declared: a name in its
     /// value means what it means there. See [`crate::properties`].
@@ -2927,7 +2927,7 @@ pub(crate) struct Checker<'a> {
     /// For each property checked, the value of each of its parameters'
     /// defaults, a constant, worked out where it is declared; `None` for
     /// one with none. See [`crate::properties`].
-    property_defaults: HashMap<function::DefId, Arc<Vec<Option<gcsl2_runtime::Value>>>>,
+    property_defaults: HashMap<function::DefId, properties::Defaults>,
     /// The lambdas checked at each call made so far.
     generics: std::collections::HashMap<generic::LambdaId, generic::Generic>,
     /// Each lambda made and instance begun, with the number of its body,

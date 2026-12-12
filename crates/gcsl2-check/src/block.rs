@@ -1890,7 +1890,7 @@ impl Checker<'_> {
         // name: one declared `mut` is not, nor one whose value is wrong.
         let constant = match typed.node {
             Some(node) if mut_range.is_none() && self.may_name_constant() => {
-                self.binding_constant(&value_expr, node)
+                self.binding_constant(&value_expr, node, &ty)
             }
             _ => None,
         };
