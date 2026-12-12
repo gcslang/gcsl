@@ -5558,6 +5558,21 @@ fn found_by_value(ty: &Ty) -> bool {
     })
 }
 
+/// Equal rows have the same field order and literal values. Remaining
+/// types and definitions still need an equality check within each bucket.
+fn receiver_key(row: &crate::ty::ObjectTy) -> Vec<(&str, Option<&Literal>)> {
+    row.fields()
+        .iter()
+        .map(|(name, ty)| {
+            let literal = match ty {
+                Ty::Literal(value) => Some(value),
+                _ => None,
+            };
+            (&**name, literal)
+        })
+        .collect()
+}
+
 /// The members of `ty` a method is found for: those of a union, with
 /// aliases, traits and type parameters taken as what they stand for.
 fn receiver_members(ty: &Ty) -> Vec<Ty> {
@@ -5567,12 +5582,12 @@ fn receiver_members(ty: &Ty) -> Vec<Ty> {
     while let Some(ty) = pending.pop() {
         let members = ty.members();
         // Member completion asks this for each method. Index large
-        // literal unions once per walk, preserving the first instance
+        // unions once per walk, preserving the first instance
         // and its origins. A later bound can overlap a previous batch
         // and must compare against everything already found.
         let index = found.is_empty() && members.len() >= 16;
         let mut literals = HashSet::new();
-        let mut rows = HashSet::new();
+        let mut rows = HashMap::new();
         for member in members.iter() {
             match member {
                 Ty::Var(var) => {
@@ -5585,10 +5600,15 @@ fn receiver_members(ty: &Ty) -> Vec<Ty> {
                 other => {
                     let fresh = match other {
                         Ty::Literal(value) if index => literals.insert(value),
-                        Ty::Object(_) if index => match other.literal_row() {
-                            Some(row) => rows.insert(row),
-                            None => !found.contains(other),
-                        },
+                        Ty::Object(row) if index => {
+                            let bucket = rows.entry(receiver_key(row)).or_insert_with(Vec::new);
+                            if bucket.contains(&row) {
+                                false
+                            } else {
+                                bucket.push(row);
+                                true
+                            }
+                        }
                         _ => !found.contains(other),
                     };
                     if fresh {
@@ -5622,6 +5642,30 @@ fn large_receiver_unions_keep_the_first_equal_row_and_distinct_field_orders() {
         unreachable!()
     };
     assert!(Arc::ptr_eq(actual, first));
+}
+
+#[test]
+fn receiver_rows_with_matching_literals_still_compare_all_other_fields() {
+    use crate::ty::ObjectTy;
+
+    let row = |value: Ty, defs: Vec<(Arc<str>, Ty)>| {
+        Ty::Object(Arc::new(
+            ObjectTy::new(vec![
+                ("tag".into(), Ty::Literal(Literal::Bool(true))),
+                ("value".into(), value),
+            ])
+            .with_definitions(defs),
+        ))
+    };
+    let unique = [
+        row(Ty::Int, vec![]),
+        row(Ty::None, vec![]),
+        row(Ty::Int, vec![("test@ok".into(), Ty::Bool)]),
+        row(Ty::List(Arc::new(Ty::Bool)), vec![]),
+        row(Ty::List(Arc::new(Ty::Int)), vec![]),
+    ];
+    let ty = Ty::written_union(unique.iter().cycle().take(20).cloned());
+    assert_eq!(receiver_members(&ty), unique);
 }
 
 /// Whether every member of `ty` is a distinct type, an enum or an enum's

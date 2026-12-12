@@ -1487,14 +1487,27 @@ fn disjoint_records(members: &[Ty]) -> bool {
         })
 }
 
-/// Two plain records of literal fields can absorb one another only if
-/// they have exactly the same fields and values, in any order. Keep the
-/// first such row and compare it structurally against every other kind of
-/// member, including records with wider fields.
+/// Candidate holders for records with the same literal discriminants.
+/// Both lists are in source order so the earliest surviving holder gets
+/// the field origins of a dropped row.
+#[derive(Default)]
+struct RecordGroup {
+    all: Vec<usize>,
+    wider: Vec<usize>,
+}
+
+/// Two literal rows can absorb one another only if their fields and values
+/// agree in any order. Keep the first such row. With many wider records,
+/// also partition the search by the fields that are *always* literal.
 #[derive(Default)]
 struct RecordIndex {
-    first: Vec<Option<usize>>,
-    other: Vec<usize>,
+    rows: Vec<RecordRow>,
+    groups: Vec<RecordGroup>,
+}
+
+struct RecordRow {
+    first: Option<usize>,
+    group: usize,
 }
 
 impl RecordIndex {
@@ -1502,22 +1515,57 @@ impl RecordIndex {
         if members.len() < 16 || !members.iter().any(|(_, ty)| matches!(ty, Ty::Object(_))) {
             return Self::default();
         }
-        let mut rows = HashMap::new();
-        let mut first = Vec::with_capacity(members.len());
-        let mut other = Vec::new();
+        let mut exact = HashMap::new();
+        let mut rows = Vec::with_capacity(members.len());
+        let mut wider = 0;
         for (i, (_, ty)) in members.iter().enumerate() {
-            if let Some(key) = Self::key(ty) {
-                first.push(Some(*rows.entry(key).or_insert(i)));
-            } else {
-                first.push(None);
-                other.push(i);
+            let first = Self::key(ty, None).map(|key| *exact.entry(key).or_insert(i));
+            wider += usize::from(first.is_none());
+            rows.push(RecordRow { first, group: 0 });
+        }
+        drop(exact);
+        if wider >= 16
+            && let Some(ids) = Self::partition(members)
+        {
+            for (row, id) in rows.iter_mut().zip(ids) {
+                row.group = id;
             }
         }
-        Self { first, other }
+        let mut groups = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if row.group == groups.len() {
+                groups.push(RecordGroup::default());
+            }
+            if wider > 0 {
+                groups[row.group].all.push(i);
+            }
+            if row.first.is_none() {
+                groups[row.group].wider.push(i);
+            }
+        }
+        Self { rows, groups }
     }
 
-    fn key(ty: &Ty) -> Option<Vec<(&str, Option<&Literal>)>> {
-        let mut key = ty.literal_row()?;
+    /// Without a mask, accept only exact literal rows. With one, ignore
+    /// definitions and the values of masked fields. Fitting checks them.
+    fn key<'a>(
+        ty: &'a Ty,
+        mask: Option<&HashSet<&str>>,
+    ) -> Option<Vec<(&'a str, Option<&'a Literal>)>> {
+        let Ty::Object(row) = ty else { return None };
+        if !row.is_plain() || (mask.is_none() && !row.definitions.is_empty()) {
+            return None;
+        }
+        let mut key = Vec::with_capacity(row.fields.len());
+        for (name, ty) in &row.fields {
+            let value = match ty {
+                _ if mask.is_some_and(|wide| wide.contains(&**name)) => None,
+                Ty::Literal(value) => Some(value),
+                Ty::None => None,
+                _ => return None,
+            };
+            key.push((&**name, value));
+        }
         key.sort_unstable_by_key(|&(name, _)| name);
         if key.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return None;
@@ -1525,16 +1573,47 @@ impl RecordIndex {
         Some(key)
     }
 
+    /// Strict fitting between plain records requires the same field names.
+    /// For a name that holds only literals, the values must agree as well.
+    /// Disregard a column as soon as *any* row has a wider type there. Even
+    /// an alias, an error or a nested object can then use ordinary fitting.
+    fn partition(members: &[(usize, Ty)]) -> Option<Vec<usize>> {
+        let mut wide = HashSet::new();
+        for (_, ty) in members {
+            let Ty::Object(row) = ty else { return None };
+            if !row.is_plain() {
+                return None;
+            }
+            for (name, value) in &row.fields {
+                if !matches!(value, Ty::Literal(_) | Ty::None) {
+                    wide.insert(&**name);
+                }
+            }
+        }
+        let mut by_key = HashMap::new();
+        let mut group = Vec::with_capacity(members.len());
+        for (_, ty) in members {
+            let key = Self::key(ty, Some(&wide))?;
+            let next = by_key.len();
+            group.push(*by_key.entry(key).or_insert(next));
+        }
+        Some(group)
+    }
+
     /// A later identical row cannot absorb the first and will itself
     /// be dropped. When placing origins, a surviving first row must also
     /// precede every other possible holder, or it too would have dropped.
     fn find(&self, index: usize, len: usize, matches: impl Fn(usize) -> bool) -> Option<usize> {
-        if let Some(&Some(first)) = self.first.get(index) {
+        let Some(row) = self.rows.get(index) else {
+            return (0..len).find(|&i| matches(i));
+        };
+        let group = &self.groups[row.group];
+        if let Some(first) = row.first {
             std::iter::once(first)
-                .chain(self.other.iter().copied())
+                .chain(group.wider.iter().copied())
                 .find(|&i| matches(i))
         } else {
-            (0..len).find(|&i| matches(i))
+            group.all.iter().copied().find(|&i| matches(i))
         }
     }
 
@@ -1587,25 +1666,6 @@ impl RecordIndex {
 }
 
 impl Ty {
-    /// For a plain record of literals, its fields in the order type
-    /// equality compares them. An absent literal stands for `none`.
-    pub(crate) fn literal_row(&self) -> Option<Vec<(&str, Option<&Literal>)>> {
-        let Ty::Object(row) = self else { return None };
-        if !row.is_plain() || !row.definitions.is_empty() {
-            return None;
-        }
-        let mut fields = Vec::with_capacity(row.fields.len());
-        for (name, ty) in &row.fields {
-            let value = match ty {
-                Ty::Literal(value) => Some(value),
-                Ty::None => None,
-                _ => return None,
-            };
-            fields.push((&**name, value));
-        }
-        Some(fields)
-    }
-
     /// The empty object's type, `{}`.
     pub fn empty_object() -> Self {
         Ty::Object(Arc::new(ObjectTy::new(Vec::new())))
@@ -3639,8 +3699,6 @@ mod tests {
 
     #[test]
     fn indexed_and_exhaustive_record_fitting_keep_the_same_field_origins() {
-        use crate::facts::SymbolKey;
-
         // A dropped row can fit several wider rows. Rotate both those
         // holders and the exact duplicates through every position.
         let mut rows: Vec<_> = (0..32)
@@ -3659,13 +3717,58 @@ mod tests {
             object(&[("kind", int(2))]),
             object(&[("id", int(2)), ("kind", int(1))]),
         ]);
+        rows.push(Ty::String);
+        check_record_index(rows);
+    }
+
+    #[test]
+    fn wider_records_partition_only_by_always_literal_fields() {
+        let mut rows = Vec::new();
+        for kind in [int(1), int(2), Ty::None] {
+            for (left, right) in [
+                (int(1), int(2)),
+                (Ty::Int, int(2)),
+                (int(1), Ty::Int),
+                (Ty::None, Ty::Any),
+                (Ty::Never, Ty::Int),
+                (Ty::String, Ty::Error),
+                (object(&[("nested", int(1))]), Ty::Int),
+                (object(&[("nested", Ty::Int)]), Ty::Int),
+            ] {
+                let mut fields = [("kind", kind.clone()), ("left", left), ("right", right)];
+                rows.push(object(&fields));
+                fields.reverse();
+                rows.push(object(&fields));
+            }
+            rows.push(object(&[("kind", kind), ("left", Ty::Int)]));
+        }
+        let members: Vec<_> = rows.iter().cloned().enumerate().collect();
+        assert_eq!(RecordIndex::new(&members).groups.len(), 6);
+        check_record_index(rows.clone());
+
+        // Spreads, repeated names and nonobjects use the full search.
+        for extra in [
+            Ty::Object(Arc::new(ObjectTy::spreading(vec![Ty::Error], vec![]))),
+            object(&[("kind", int(1)), ("kind", int(1))]),
+            Ty::Any,
+        ] {
+            let mut mixed = rows.clone();
+            mixed.push(extra);
+            let members: Vec<_> = mixed.iter().cloned().enumerate().collect();
+            assert_eq!(RecordIndex::new(&members).groups.len(), 1);
+            check_record_index(mixed);
+        }
+    }
+
+    fn check_record_index(mut rows: Vec<Ty>) {
+        use crate::facts::SymbolKey;
+
         for (i, ty) in rows.iter_mut().enumerate() {
-            let Ty::Object(row) = ty else { unreachable!() };
+            let Ty::Object(row) = ty else { continue };
             let key = SymbolKey::BuiltIn(format!("row-{i}").into());
             let origins: Origins = vec![("kind".into(), Arc::from([key]))].into();
             Arc::make_mut(row).origins = Some(origins);
         }
-        rows.push(Ty::String);
         for _ in 0..rows.len() {
             let mut actual: Vec<_> = rows.iter().cloned().enumerate().collect();
             let mut expected = actual.clone();
