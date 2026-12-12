@@ -98,10 +98,12 @@ mod inspect;
 mod inspect_types;
 mod keys;
 mod lists;
+mod show;
 mod testing;
 mod text;
 
 pub(crate) use fold::Fold;
+use show::Showing;
 use testing::TypeTesting;
 pub(crate) use testing::computed_fits;
 
@@ -674,13 +676,6 @@ impl Items {
         }
         Ok(true)
     }
-}
-
-/// A value whose debug form is being made, and the values in it that have
-/// forms of their own, whose forms are given in this order.
-struct Showing {
-    value: Value,
-    own: Vec<Arc<Marked>>,
 }
 
 /// Pairs of values still to compare for equality.
@@ -1777,25 +1772,7 @@ impl<'p> Machine<'p> {
             Task::GatherNext(gathering) => self.gather_next(gathering),
             Task::GatherPair(gathering) => self.gather_pair(gathering),
             Task::GatherKey(gathering) => self.gather_key(gathering)?,
-            Task::ShowRender(showing) => {
-                let mut forms: Vec<Arc<str>> = (0..showing.own.len())
-                    .map(|_| match self.pop().plain() {
-                        Value::String(text) => text,
-                        _ => unreachable!("the checker guarantees `debugString` gives a string"),
-                    })
-                    .collect();
-                forms.reverse();
-                let mut text = String::new();
-                crate::value::write_shown(&mut text, &showing.value, &|marked| {
-                    showing
-                        .own
-                        .iter()
-                        .position(|own| Arc::ptr_eq(own, marked))
-                        .map(|at| forms[at].clone())
-                })
-                .expect("writing to a string cannot fail");
-                self.values.push(Value::String(text.into()));
-            }
+            Task::ShowRender(showing) => self.render(&showing),
             Task::LoopExit(looping) => {
                 let index = int(self.pop())
                     .to_i64()
@@ -2066,63 +2043,6 @@ impl<'p> Machine<'p> {
         self.tasks.push(Task::Force(lazy));
     }
 
-    /// Compares the values of the pair `equal` last took, which are on the
-    /// top of the value stack, then goes on with the rest.
-    /// Starts showing the value of show node `id`, computed in full on the
-    /// top of the value stack, with the function that gives a form under
-    /// it: each value in it whose type has a form of its own, which its
-    /// marks tell, is given its form by a call, and none inside it is
-    /// looked at; [`Task::ShowRender`] then writes the whole.
-    fn show(&mut self, id: NodeId) {
-        let node = self.code().node(id);
-        let NodeKind::ShowBy { by, .. } = &node.kind else {
-            unreachable!("only a show node shows");
-        };
-        let (tests, span) = (by.tests.clone(), node.span);
-        let value = self.pop();
-        let Value::Function(project) = self.pop().plain() else {
-            unreachable!("the checker gives a show node a function that gives forms");
-        };
-        let mut own: Vec<Arc<Marked>> = Vec::new();
-        let mut pending = vec![value.clone()];
-        while let Some(part) = pending.pop() {
-            match &part {
-                Value::Marked(marked) => {
-                    if tests.iter().any(|test| passes(self.program, test, &part)) {
-                        if !own.iter().any(|seen| Arc::ptr_eq(seen, marked)) {
-                            own.push(marked.clone());
-                        }
-                    } else {
-                        pending.push(marked.value.clone());
-                    }
-                }
-                Value::List(list) => pending.extend(list.parts().filter_map(Lazy::value)),
-                Value::Object(object) => {
-                    pending.extend(object.fields().iter().filter_map(Lazy::value));
-                }
-                _ => {}
-            }
-        }
-        let forms: Vec<Lazy> = own
-            .iter()
-            .map(|marked| {
-                Lazy::call(
-                    project.clone(),
-                    vec![Some(Lazy::done(Value::Marked(marked.clone())))],
-                    span,
-                    self.context.clone(),
-                    true,
-                )
-            })
-            .collect();
-        self.tasks
-            .push(Task::ShowRender(Box::new(Showing { value, own })));
-        // The first is forced first, and so is deepest on the value stack.
-        for form in forms.into_iter().rev() {
-            self.force_later(form);
-        }
-    }
-
     /// How a comparison at `span` compares values of types that say what
     /// they are compared by, which carry the marks `tests` test for: by the
     /// function on the top of the value stack, which it takes off.
@@ -2137,6 +2057,8 @@ impl<'p> Machine<'p> {
         })
     }
 
+    /// Compares the values of the pair `equal` last took, which are on the
+    /// top of the value stack, then goes on with the rest.
     fn equal_step(&mut self, mut equal: Equal) {
         let right = self.pop();
         let left = self.pop();

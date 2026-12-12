@@ -260,6 +260,17 @@ impl Value {
         })
     }
 
+    /// Identifies a shared container while walking a value that keeps
+    /// it alive. Scalars have no children to visit more than once.
+    pub(crate) fn container_address(&self) -> Option<usize> {
+        match self {
+            Self::List(list) => Some(Arc::as_ptr(&list.0).addr()),
+            Self::Object(object) => Some(Arc::as_ptr(&object.0).addr()),
+            Self::Marked(marked) => Some(Arc::as_ptr(marked).addr()),
+            _ => None,
+        }
+    }
+
     /// A complete value includes an object's keys and a list's rest.
     /// Keep shared containers alive through `self` so their addresses
     /// identify them for this walk. Small values need no visited set.
@@ -273,13 +284,7 @@ impl Value {
         let mut remaining = 16;
         let mut seen = None;
         while let Some(value) = first.take().or_else(|| pending.pop()) {
-            let container = match value {
-                Self::List(list) => Some(Arc::as_ptr(&list.0).cast::<()>()),
-                Self::Object(object) => Some(Arc::as_ptr(&object.0).cast()),
-                Self::Marked(marked) => Some(Arc::as_ptr(marked).cast()),
-                _ => None,
-            };
-            if let Some(key) = container {
+            if let Some(key) = value.container_address() {
                 if remaining > 0 {
                     remaining -= 1;
                 } else if !seen
