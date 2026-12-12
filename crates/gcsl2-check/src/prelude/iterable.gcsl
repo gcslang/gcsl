@@ -202,23 +202,26 @@ impl<T> List<T> {
             # a few than looking in objects; the rest are kept in objects.
             let full = state.first.len() == 16
             let mut step: [T, List<T>]? = listNext(state.rest)
-            let mut key: Any = none
-            let mut seen = true
-            while seen and step != none {
-                let [item, after] = step
-                key := by(item)
-                seen := key in state.first or (full and keptIn(state.seen, state.others, key))
-                if seen { step := listNext(after) }
+            while step != none {
+                let [item, rest] = step
+                let key = by(item)
+                if key not in state.first {
+                    if not full {
+                        return [item, { rest = rest; first = state.first + [key]; seen = state.seen; others = state.others }]
+                    }
+                    if isKey(key) {
+                        # Make the key once, including any Equatable projection.
+                        let seen = keysWith(state.seen, objectReplacing([[key, true]]))
+                        if seen != none {
+                            return [item, { rest = rest; first = state.first; seen = seen; others = state.others }]
+                        }
+                    } else if key not in state.others {
+                        return [item, { rest = rest; first = state.first; seen = state.seen; others = state.others + [key] }]
+                    }
+                }
+                step := listNext(rest)
             }
-            if step is None { return none }
-            let [item, rest] = step
-            if not full {
-                [item, { rest = rest; first = state.first + [key]; seen = state.seen; others = state.others }]
-            } else if isKey(key) {
-                [item, { rest = rest; first = state.first; seen = keysWith(state.seen, objectReplacing([[key, true]])); others = state.others }]
-            } else {
-                [item, { rest = rest; first = state.first; seen = state.seen; others = state.others + [key] }]
-            }
+            none
         })
     }
 
@@ -377,14 +380,6 @@ let fn repeated<T>(items: List<T>, count: Int): List<T> {
     copies.flatten()
 }
 
-# Whether `unique` has kept `key`, past its first keys: in `seen`, the
-# objects that keep those that can be an object's key, made one by
-# `objectReplacing`, so that it follows `Equatable`; or, if it cannot be,
-# in `others`, compared with `==`.
-let fn keptIn(seen: Any, others: List<Any>, key: Any): Bool {
-    if isKey(key) { keysHave(seen, objectReplacing([[key, true]])) } else { key in others }
-}
-
 # `parts` joined with `separator` between each two, halving so that the
 # text is copied only as often as the parts can be halved.
 let fn joined(parts: List<String>, separator: String): String {
@@ -406,7 +401,8 @@ let extern "builtin" fn objectReplacing(pairs: List<Any>): Object
 let extern "builtin" fn isKey(value: Any): Bool
 # The keys `unique` has kept, a list of objects, each at least twice the
 # size of the one before: whether one has the key of `single`, an object
-# of one field, and the list with that key kept too. See `builtin.rs`.
+# of one field, and the list with that key kept too, or none if it was
+# already present. See `builtin.rs`.
 # Each is `Any`, so that no object is converted to be given or taken.
 let extern "builtin" fn keysHave(levels: Any, single: Any): Bool
 let extern "builtin" fn keysWith(levels: Any, single: Any): Any

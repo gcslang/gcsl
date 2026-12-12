@@ -279,7 +279,7 @@ primitives! {
     /// the list is one `keysWith` made, whose objects are computed.
     KeysHave: "keysHave"(Any, Any) -> Bool, &[], keys_have;
     /// A list of objects, the keys `unique` has kept, with the key of an
-    /// object of one field kept too. See the `keys_with` implementation.
+    /// object of one field kept too, or none for a duplicate.
     KeysWith: "keysWith"(Any, Any) -> Any, &[], keys_with;
     /// The identity of an argument left uncomputed.
     InspectIdentity: "identity"(Any) -> StringType, &[], by_machine;
@@ -352,72 +352,81 @@ primitives! {
     };
 }
 
-/// The objects of `value`, a list that [`keys_with`] made, or an empty one,
-/// each with the lazy value that holds it in the list.
-fn objects_of(value: &Value) -> Vec<(crate::value::Object, Lazy)> {
+/// The levels that [`keys_with`] kept, or the initial empty list.
+fn levels_of(value: &Value) -> &[Lazy] {
     let Value::List(list) = value.plain_ref() else {
         unreachable!("a list")
     };
-    list.finished()
-        .unwrap_or(list.known())
-        .iter()
-        .map(|item| match item.value().map(Value::plain) {
-            Some(Value::Object(object)) => (object, item.clone()),
-            _ => unreachable!("a list `keysWith` made, of objects it computed"),
-        })
-        .collect()
+    list.finished().unwrap_or_else(|| list.known())
+}
+
+fn level_object(level: &Lazy) -> &crate::value::Object {
+    fields_of(level.computed().expect("keysWith makes computed levels"))
+}
+
+fn already_kept(levels: &[Lazy], single: &crate::value::Object) -> bool {
+    single.shape().fields().first().is_some_and(|field| {
+        levels
+            .iter()
+            .any(|slot| level_object(slot).shape().position(&field.key).is_some())
+    })
 }
 
 /// Whether one of the objects of `args[0]` has the key of `args[1]`, an
 /// object of one field. The key was made, and its encoding found, when
 /// that object was, so it follows `Equatable` as an object's keys do.
 fn keys_have(args: &[Value]) -> Answer {
-    let single = fields_of(&args[1]);
-    let Some(field) = single.shape().fields().first() else {
-        return Ok(Value::Bool(false));
-    };
-    let found = objects_of(&args[0])
-        .iter()
-        .any(|(level, _)| level.shape().position(&field.key).is_some());
-    Ok(Value::Bool(found))
+    Ok(Value::Bool(already_kept(
+        levels_of(&args[0]),
+        fields_of(&args[1]),
+    )))
 }
 
 /// `args[0]`, objects each at least twice the size of the one before, with
-/// `args[1]`, an object of one field whose key none of them has, added as a
-/// binary counter adds one: merged with each object of its size that comes
-/// first. So each key is copied into a new object about log2 n times for
+/// `args[1]`, an object of one field, added unless its key was already
+/// kept. Add as a binary counter adds one, merging with each leading
+/// object of the same size. Each key is copied about log2 n times for
 /// n keys, and is in one of about log2 n objects, each of which finds a
 /// key through its index. The objects not merged keep the lazy values that
 /// held them, since making a lazy value of an object looks at each field.
 fn keys_with(args: &[Value]) -> Answer {
-    let levels = objects_of(&args[0]);
-    let mut level = fields_of(&args[1]).clone();
+    let levels = levels_of(&args[0]);
+    let single = fields_of(&args[1]);
+    if already_kept(levels, single) {
+        return Ok(Value::None);
+    }
+    // Find the full carry before copying. The oldest keys come first
+    // in the new level, as if we had built each intermediate level.
+    let mut width = single.fields().len();
     let mut merged = 0;
-    for (next, _) in &levels {
-        if next.fields().len() != level.fields().len() {
+    for next in levels {
+        if level_object(next).fields().len() != width {
             break;
         }
-        let shape: Vec<crate::value::FieldName> = next
-            .shape()
-            .fields()
-            .iter()
-            .chain(level.shape().fields())
-            .cloned()
-            .collect();
-        let fields: Vec<Lazy> = next
-            .fields()
-            .iter()
-            .chain(level.fields())
-            .cloned()
-            .collect();
-        level = crate::value::Object::new(
-            Arc::new(crate::value::Shape::new(shape)),
-            fields.into_boxed_slice(),
-        );
+        width *= 2;
         merged += 1;
     }
+    let level = if merged == 0 {
+        single.clone()
+    } else {
+        let mut shape = Vec::with_capacity(width);
+        let mut fields = Vec::with_capacity(width);
+        for part in levels[..merged]
+            .iter()
+            .rev()
+            .map(level_object)
+            .chain([single])
+        {
+            shape.extend_from_slice(part.shape().fields());
+            fields.extend_from_slice(part.fields());
+        }
+        crate::value::Object::new(
+            Arc::new(crate::value::Shape::new(shape)),
+            fields.into_boxed_slice(),
+        )
+    };
     let kept = std::iter::once(Lazy::done(Value::Object(level)))
-        .chain(levels[merged..].iter().map(|(_, lazy)| lazy.clone()))
+        .chain(levels[merged..].iter().cloned())
         .collect::<Vec<_>>();
     Ok(Value::List(List::new(kept)))
 }

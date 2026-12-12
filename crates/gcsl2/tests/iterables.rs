@@ -167,6 +167,30 @@ impl Equatable for Name { fn equalBy(): Any { this.lower() } }
     ]);
 }
 
+#[test]
+fn unique_keeps_first_occurrences_across_level_merges_and_other_keys() {
+    let text = r#"let xs = for i in 0..144 { i }
+let f = (x: Int) => x
+let out = [...xs, 17.0, 70, f, 112, f, 144, 1, 142, 145, 144, f, 1..2, 1..2].unique()
+[out.len(), out[145], out[146]]"#;
+    // The callable is kept once, the ranges twice and the integer
+    // matching 17.0 was already in a merged level.
+    assert_eq!(value(text), "[149, 144, 145]");
+}
+
+#[test]
+fn unique_skips_a_run_of_duplicates_without_reading_past_the_next_result() {
+    let text = r#"let xs = for i in 0..150 { i }
+fn key(x: Int): Int {
+    if x == 120 { throw "stop" }
+    if x < 80 { x } else if x < 119 { x - 54 } else { 80 }
+}
+let ys = xs.unique(key)
+let caught = try xs.unique(key).take(82).last() catch err { else => -1 }
+[ys.take(80).last(), ys.take(81).last(), caught]"#;
+    assert_eq!(value(text), "[79, 119, -1]");
+}
+
 /// `unique` finds a key among those kept as an object finds one, rather
 /// than comparing it with each, so 100,000 different items take about
 /// 100,000 steps of about log2 100,000 lookups each: compared with each
