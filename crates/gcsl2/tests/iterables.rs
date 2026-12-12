@@ -168,6 +168,30 @@ impl Equatable for Name { fn equalBy(): Any { this.lower() } }
 }
 
 #[test]
+fn searching_computed_items_respects_numeric_exactness_and_nested_projections() {
+    let text = r#"type Name = distinct String
+impl Equatable for Name { fn equalBy(): Any { this.lower() } }
+let prefix = for i in 0..75 { i }
+let n = Name{ "z" }
+let xs: List<Any> = [...prefix, n, [n], 9007199254740993]
+[xs == xs, Name{ "Z" } in xs, [Name{ "Z" }] in xs, "z" not in xs,
+ 42.0 in xs, 9007199254740992.0 not in xs, xs[77] != 9007199254740992.0]"#;
+    assert_eq!(value(text), "[true, true, true, true, true, true, true]");
+}
+
+#[test]
+fn a_search_stops_at_its_match_or_the_first_pending_failure() {
+    let prefix = r#"fn fail(): Int { throw "late failure" }
+let prefix = for i in 0..68 { i }
+let xs = [...prefix, fail(), 100]
+"#;
+    let early = format!("{prefix}[31 in xs, 32 in xs, 63 in xs, 64 in xs, 67 not in xs]");
+    assert_eq!(value(&early), "[true, true, true, true, false]");
+    let late = failure(&format!("{prefix}100 in xs"));
+    assert!(late.contains("error: late failure"), "{late}");
+}
+
+#[test]
 fn unique_keeps_first_occurrences_across_level_merges_and_other_keys() {
     let text = r#"let xs = for i in 0..144 { i }
 let f = (x: Int) => x

@@ -1639,11 +1639,16 @@ impl<'p> Machine<'p> {
                     _ => unreachable!("only comparisons compare for equality"),
                 };
                 let span = node.span;
-                let right = Lazy::done(self.pop());
-                let left = Lazy::done(self.pop());
+                let right = self.pop();
+                let left = self.pop();
                 let by = tests.map(|tests| self.projection(tests, span));
-                self.tasks
-                    .push(Task::Equal(Equal::new(vec![(left, right)], negate, by)));
+                if let Some(same) = scalar_equal(&left, &right) {
+                    self.values.push(Value::Bool(same != negate));
+                } else {
+                    let pair = (Lazy::done(left), Lazy::done(right));
+                    self.tasks
+                        .push(Task::Equal(Equal::new(vec![pair], negate, by)));
+                }
             }
             Task::Equal(mut equal) => match equal.pairs.pop() {
                 Some((left, right)) => {
@@ -1717,26 +1722,7 @@ impl<'p> Machine<'p> {
                 }
                 self.tasks.push(Task::SpreadNext(merge));
             }
-            Task::ContainsNext(mut contains) => {
-                let item = match contains.items.next() {
-                    Next::Item(item) => item,
-                    Next::End => {
-                        self.values.push(Value::Bool(contains.negate));
-                        return Ok(());
-                    }
-                    Next::Need(rest) => {
-                        self.tasks.push(Task::ContainsNext(contains));
-                        self.tasks.push(Task::Discard);
-                        self.force(&rest);
-                        return Ok(());
-                    }
-                };
-                let pair = (contains.needle.clone(), item);
-                let by = contains.by.clone();
-                self.tasks.push(Task::ContainsCheck(contains));
-                self.tasks
-                    .push(Task::Equal(Equal::new(vec![pair], false, by)));
-            }
+            Task::ContainsNext(contains) => self.contains_next(contains),
             Task::LoopStart(id) => self.loop_start(id)?,
             Task::LoopNext(looping) => self.loop_next(looping),
             Task::LoopPulled(looping) => self.loop_pulled(looping),
@@ -2035,6 +2021,47 @@ impl<'p> Machine<'p> {
             tests,
             span,
         })
+    }
+
+    /// Search a bounded run of already computed scalars before yielding
+    /// to the machine again. Any pending item or structural comparison
+    /// takes the usual path, with this cursor poised at the next item.
+    fn contains_next(&mut self, mut contains: Contains) {
+        let needle = contains
+            .needle
+            .computed()
+            .expect("a search starts with its value");
+        for _ in 0..32 {
+            let item = match contains.items.next() {
+                Next::Item(item) => item,
+                Next::End => {
+                    self.values.push(Value::Bool(contains.negate));
+                    return;
+                }
+                Next::Need(rest) => {
+                    self.tasks.push(Task::ContainsNext(contains));
+                    self.tasks.push(Task::Discard);
+                    self.force(&rest);
+                    return;
+                }
+            };
+            if let Some(value) = item.computed()
+                && let Some(same) = scalar_equal(needle, value)
+            {
+                if same {
+                    self.values.push(Value::Bool(!contains.negate));
+                    return;
+                }
+                continue;
+            }
+            let pair = (contains.needle.clone(), item);
+            let by = contains.by.clone();
+            self.tasks.push(Task::ContainsCheck(contains));
+            self.tasks
+                .push(Task::Equal(Equal::new(vec![pair], false, by)));
+            return;
+        }
+        self.tasks.push(Task::ContainsNext(contains));
     }
 
     /// Compares the values of the pair `equal` last took, which are on the
@@ -5462,6 +5489,25 @@ fn passes(program: &Program, test: &TypeTest, value: &Value) -> bool {
 /// are equal: see [`equal`].
 pub(crate) fn values_equal(left: &Value, right: &Value) -> bool {
     equal(left, right)
+}
+
+/// A scalar can match only another scalar. In particular, it never
+/// matches a marked value with the same payload. This shortcut is for
+/// top-level pairs only: inside an `equalBy` projection the machine
+/// must also check for invalid ranges and recursion.
+fn scalar_equal(left: &Value, right: &Value) -> Option<bool> {
+    let scalar = |v: &Value| {
+        matches!(
+            v,
+            Value::Int(_)
+                | Value::Float(_)
+                | Value::Bool(_)
+                | Value::None
+                | Value::String(_)
+                | Value::Bytes(_)
+        )
+    };
+    (scalar(left) || scalar(right)).then(|| equal(left, right))
 }
 
 /// Whether two values other than lists are equal. An integer equals a
