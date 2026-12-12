@@ -359,10 +359,18 @@ used where a `Float` is expected. The type can also be held in a binding,
 and the test then uses whichever type the binding holds; see
 [Types as Values](~gcsl2/language/types-as-values).
 
-A test against an object type looks at the object's fields: the object
-must have each one, and its value must be in the field's type. A test
-against a tuple type looks at the list's length and items. Either computes
-the fields and items it looks at, and no more than the answer needs.
+A test against an object type checks each listed field, including fields
+with keys such as `[1]`. The object must have the field and its value must
+be in the field's type.
+
+```gcsl
+{ [1] = 7 } is { [1]: Int }     # true
+{ [1] = "7" } is { [1]: Int }   # false
+{} is { [1]: Int }              # false
+```
+
+A test against a tuple type looks at the list's length and items. Both
+tests compute only the fields and items needed to decide the answer.
 
 The types of a list's items can't be tested: the list would have to be
 computed in full. A test that only they could decide, such as telling a

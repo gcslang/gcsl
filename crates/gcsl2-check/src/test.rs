@@ -21,13 +21,14 @@
 //!
 //! [`NodeKind::TestType`]: gcsl2_runtime::ir::NodeKind::TestType
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::ir::{ContainsKind, NodeId, NodeKind, TypeTest};
 use gcsl2_runtime::{Int, Sequence, Value};
 
-use crate::ty::{DeclId, FnTy};
+use crate::ty::{DeclId, FnTy, SharedType};
 use crate::{Checker, SlotAt, Ty};
 
 /// How a test of a value's type is made.
@@ -53,17 +54,17 @@ impl Checker<'_> {
     pub(crate) fn type_test(&mut self, slot: SlotAt, ty: &Ty, span: Span) -> Test {
         // A type that refers to itself through what a test looks at, or that
         // holds types, is tested while the program runs, by the type itself.
-        if (endless(ty, &mut Vec::new()) || holds_types(ty))
-            && let Some(rt) = self.rt_type(ty, &std::collections::HashMap::new())
-        {
+        let pattern = Pattern::of(ty);
+        if pattern.runtime {
+            // An unavailable runtime type has already been diagnosed.
+            // Never try to build an unbounded tree of static tests.
+            let Some(ty) = self.type_value(ty, span).node else {
+                return Test::Kind(Vec::new());
+            };
             let value = self.load(slot, span);
-            let ty = self.add(
-                NodeKind::Const(gcsl2_runtime::Value::Type(Arc::new(rt))),
-                span,
-            );
             return Test::Node(self.add(NodeKind::TestType { value, ty }, span));
         }
-        if looks_inside(ty) {
+        if pattern.inside {
             return Test::Node(self.test_node(&Path::Slot(slot), ty, span));
         }
         match ty.tests() {
@@ -187,7 +188,7 @@ impl Checker<'_> {
     /// type `scrutinee` can be, because only the types of a list's items or
     /// a callable's parameters differ. Returns whether it did.
     pub(crate) fn report_indistinct(&mut self, scrutinee: &Ty, pattern: &Ty, span: Span) -> bool {
-        if let Some(var) = type_param(pattern, &mut Vec::new()) {
+        if let Some(var) = Pattern::of(pattern).parameter {
             self.report(
                 Diagnostic::error(
                     format!(
@@ -322,97 +323,91 @@ impl Checker<'_> {
     }
 }
 
-/// The name of a type parameter `ty` holds where a test would look at it,
-/// if it holds one.
-fn type_param(ty: &Ty, seen: &mut Vec<DeclId>) -> Option<std::sync::Arc<str>> {
-    match ty {
-        Ty::Named(named) if named.def.is_alias() => {
-            if seen.contains(named.def.id()) {
-                return None;
-            }
-            seen.push(named.def.id().clone());
-            type_param(named.payload(), seen)
-        }
-        Ty::Var(var) => Some(var.name.clone()),
-        Ty::Union(members) | Ty::Tuple(members) => {
-            members.iter().find_map(|member| type_param(member, seen))
-        }
-        Ty::Object(object) => object
-            .spreads()
-            .iter()
-            .chain(object.fields().iter().map(|(_, field)| field))
-            .find_map(|member| type_param(member, seen)),
-        _ => None,
+/// What it takes to test a value against a written type. Inspect the same
+/// listed fields and tuple items as the test itself. A marked value can
+/// be recognised by its mark alone, except when the recursive test needs
+/// to follow its payload.
+#[derive(Default)]
+struct Pattern {
+    inside: bool,
+    runtime: bool,
+    parameter: Option<Arc<str>>,
+}
+
+impl Pattern {
+    fn of(ty: &Ty) -> Self {
+        let mut walk = Inspect::default();
+        walk.visit(ty, false);
+        walk.pattern
     }
 }
 
-/// Whether a test against `ty` would go on without end, because the type
-/// refers to itself through what a test looks at: an object's fields or a
-/// tuple's items. `path` holds the types that refer to themselves that it
-/// was reached through.
-fn endless(ty: &Ty, path: &mut Vec<DeclId>) -> bool {
-    match ty {
-        Ty::Named(named) => {
-            let id = named.def.id();
-            if named.def.is_recursive() {
-                if path.contains(id) {
-                    return true;
+#[derive(Default)]
+struct Inspect {
+    pattern: Pattern,
+    path: Vec<DeclId>,
+    visits: usize,
+    visited: HashSet<(bool, SharedType)>,
+}
+
+impl Inspect {
+    fn visit(&mut self, ty: &Ty, marked: bool) {
+        if self.pattern.parameter.is_some() || (marked && self.pattern.runtime) {
+            return;
+        }
+        // A second use of an alias can have different arguments.
+        // Remember only identical applications in the borrowed graph.
+        self.visits += 1;
+        if self.visits > 16
+            && let Some(key) = SharedType::for_conversion(ty)
+            && !self.visited.insert((marked, key))
+        {
+            return;
+        }
+        match ty {
+            Ty::Named(named) => {
+                let recursive = named.def.is_recursive();
+                if recursive {
+                    if self.path.contains(named.def.id()) {
+                        self.pattern.runtime = true;
+                        return;
+                    }
+                    self.path.push(named.def.id().clone());
                 }
-                path.push(id.clone());
+                self.visit(named.payload(), marked || !named.def.is_alias());
+                if recursive {
+                    self.path.pop();
+                }
             }
-            let found = endless(named.payload(), path);
-            if named.def.is_recursive() {
-                path.pop();
+            Ty::Type(_) | Ty::Exact(_) if !marked => {
+                self.pattern.runtime = true;
+                // Checking a type held as a value needs its entire
+                // bound, including any nested type arguments.
+                ty.any_var(|var| {
+                    self.pattern.parameter = Some(var.name.clone());
+                    true
+                });
             }
-            found
+            Ty::Var(var) if !marked => self.pattern.parameter = Some(var.name.clone()),
+            Ty::Union(members) | Ty::Tuple(members) => {
+                self.pattern.inside |= !marked && matches!(ty, Ty::Tuple(_));
+                for member in members.iter() {
+                    self.visit(member, marked);
+                }
+            }
+            Ty::Object(object) => {
+                self.pattern.inside |=
+                    !marked && (!object.fields().is_empty() || !object.keyed_fields().is_empty());
+                for field in object
+                    .spreads()
+                    .iter()
+                    .chain(object.fields().iter().map(|(_, field)| field))
+                    .chain(object.keyed_fields().iter().map(|(_, field)| field))
+                {
+                    self.visit(field, marked);
+                }
+            }
+            _ => {}
         }
-        Ty::Union(members) | Ty::Tuple(members) => {
-            members.iter().any(|member| endless(member, path))
-        }
-        Ty::Object(object) => object
-            .fields()
-            .iter()
-            .any(|(_, field)| endless(field, path)),
-        _ => false,
     }
-}
-
-/// Whether a test against `ty` looks at a type held in a value: whether it
-/// holds `Type<X>` or `typeof X` where a test looks.
-fn holds_types(ty: &Ty) -> bool {
-    let mut seen = Vec::new();
-    holds_types_in(ty, &mut seen)
-}
-
-fn holds_types_in(ty: &Ty, seen: &mut Vec<DeclId>) -> bool {
-    match ty {
-        Ty::Type(_) | Ty::Exact(_) => true,
-        Ty::Named(named) if named.def.is_alias() => {
-            if seen.contains(named.def.id()) {
-                return false;
-            }
-            seen.push(named.def.id().clone());
-            holds_types_in(named.payload(), seen)
-        }
-        Ty::Union(members) | Ty::Tuple(members) => {
-            members.iter().any(|member| holds_types_in(member, seen))
-        }
-        Ty::Object(object) => object
-            .fields()
-            .iter()
-            .map(|(_, field)| field)
-            .chain(object.keyed_fields().iter().map(|(_, field)| field))
-            .any(|field| holds_types_in(field, seen)),
-        _ => false,
-    }
-}
-
-/// Whether a test against `ty` must look inside the value: at an object's
-/// fields or a tuple's items.
-fn looks_inside(ty: &Ty) -> bool {
-    ty.members().iter().any(|member| match member {
-        Ty::Tuple(_) => true,
-        Ty::Object(object) => !object.fields().is_empty(),
-        _ => false,
-    })
 }

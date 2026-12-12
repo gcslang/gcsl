@@ -516,7 +516,9 @@ does.
 A generic function can only be called, or given its types: `id` alone
 isn't a value, but `id<Int>` is. A type parameter isn't a value either,
 and a value can't be tested against one with `is`, because the types a
-call gives aren't kept while the program runs.
+call gives aren't kept while the program runs. This also rules out a
+test such as `x is Type<T>` that needs the type given for `T` to decide
+the answer.
 
 ## Calls are lazy
 

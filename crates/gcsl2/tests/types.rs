@@ -1113,6 +1113,61 @@ fn types_that_refer_to_themselves_are_compared_as_values() {
 }
 
 #[test]
+fn type_tests_inspect_the_listed_keys_even_without_named_fields() {
+    values(&[
+        ("{} is { [1]: Int }", "false"),
+        ("{ [1] = \"wrong\" } is { [1]: Int }", "false"),
+        ("{ [1] = 7 } is { [1]: Int }", "true"),
+        ("{ [true] = 3 } is { [true]: Int }", "true"),
+        (
+            "fn pick(x: Any) { match x { { [1]: String } => 1; else => 2 } }\n[pick({ [1] = 7 }), pick({ [1] = \"ok\" })]",
+            "[2, 1]",
+        ),
+        (
+            "{ [1] = false; [2] = abort \"unused\" } is { [1]: Int; [2]: Int }",
+            "false",
+        ),
+        (
+            "type Node = { [1]: Node? }\n[{} is Node, { [1] = { [1] = none } } is Node]",
+            "[false, true]",
+        ),
+        (
+            "type Node = { x: Int; [1]: Node? }\n[{} is Node, { x = 1; [1] = none } is Node]",
+            "[false, true]",
+        ),
+    ]);
+}
+
+#[test]
+fn type_tests_distinguish_arguments_of_a_repeated_alias() {
+    values(&[
+        (
+            "type Id<T> = T\nfn accepts(x: Any) { x is Id<Int> | Id<Type<Int>> }\n[accepts(1), accepts(Int), accepts(String), accepts(\"oops\")]",
+            "[true, true, false, false]",
+        ),
+        (
+            "type Id<T> = T\n{ v = String } is { v: Id<Int> | Id<Type<Int>> }",
+            "false",
+        ),
+    ]);
+    for text in [
+        "fn f<T>(x: Any) { x is Type<T> }\n1",
+        "fn f<T>(x: Any) { x is { v: Type<List<T>> } }\n1",
+        "fn f<T>(x: Any) { x is { [1]: T } }\n1",
+        "type Id<T> = T\nfn f<T>(x: Any) { x is Id<Int> | Id<T> }\n1",
+        "type Id<T> = T\nfn f<T>(x: Any) { match x { Id<Int> | Id<T> => 1; else => 2 } }\n1",
+    ] {
+        let message = failure(text);
+        assert!(message.contains("is a type parameter"), "{text}: {message}");
+    }
+    // A recursive test cannot fall back to building a static test for
+    // every field when its runtime type is unavailable.
+    let text =
+        "type Node<T> = { next: Node<T>?; items: List<T> }\nfn f<T>(x: Any) { x is Node<T> }\n1";
+    assert!(failure(text).contains("cannot be a value"));
+}
+
+#[test]
 fn never_contributes_no_alternative_to_a_runtime_test() {
     values(&[
         ("1 is Int | Never", "true"),
