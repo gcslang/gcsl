@@ -737,10 +737,33 @@ fn string_arguments_come_from_the_parameter_type_even_in_open_unions() {
 }
 
 #[test]
+fn accepting_a_string_choice_replaces_the_existing_argument() {
+    for (arg, expected) in [
+        ("‸\"old\"", "\"test\""),
+        ("x = ‸\"old\"", "x = \"test\""),
+        ("te‸mp", "\"test\""),
+        ("x = te‸mp", "x = \"test\""),
+    ] {
+        let source = "fn mode(x: \"test\" | String) { x }\nvalue = mode";
+        let asked = one(&format!("{source}({arg})"));
+        let found = asked.completions();
+        let choice = named(&found, "\"test\"");
+        let Origin::StringArgument { replace } = choice.origin else {
+            panic!("missing edit for {arg}")
+        };
+        let mut edited = asked.sources.file(asked.file).text().to_string();
+        edited.replace_range(std::ops::Range::<usize>::from(replace.range), &choice.name);
+        assert_eq!(edited, format!("{source}({expected})"), "{arg}");
+    }
+}
+
+#[test]
 fn string_suggestions_only_apply_to_a_direct_argument() {
     let source = "fn mode(x: \"test\" | String) { x }\n";
     for call in [
         "mode(\"{1}‸\")",
+        "mode(‸\"{1}\")",
+        "mode(‸\"value\" + \"rest\")",
         "mode(r\"‸\")",
         "mode(\"x\" + \"‸\")",
         "mode({ let ignored = \"‸\"; \"test\" })",

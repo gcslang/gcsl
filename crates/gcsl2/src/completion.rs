@@ -1036,19 +1036,7 @@ impl Analysis {
         ) {
             return None;
         }
-        let string = token.parent()?;
-        if string.kind() != SyntaxKind::StringExpr
-            || !matches!(
-                string.parent()?.kind(),
-                SyntaxKind::ArgList | SyntaxKind::NamedArg
-            )
-            || string.first_token()?.text() != "\""
-            || string.children().next().is_some()
-            || string.text().contains_char('\n')
-            || string.text().contains_char('\r')
-        {
-            return None;
-        }
+        let string = plain_string_argument(&token)?;
         let found = self.call_at(file, offset)?;
         let range = string.text_range();
         let typed = Span::new(file, TextRange::new(range.start(), offset));
@@ -1201,9 +1189,11 @@ impl Analysis {
             // In an unfinished call, the argument ends at the equals
             // sign, before the whitespace where the cursor may be.
             let found = self.call_at(file, before.text_range().end())?;
-            let mut candidates =
-                self.tables
-                    .string_arguments(found.call.span, found.parameter?, at.typed);
+            let mut candidates = self.tables.string_arguments(
+                found.call.span,
+                found.parameter?,
+                at.argument_edit()?,
+            );
             if candidates.is_empty() {
                 return None;
             }
@@ -1268,8 +1258,10 @@ impl Analysis {
             })
             .collect();
         if !named {
-            if let Some(parameter) = found.parameter {
-                candidates.extend(self.tables.string_arguments(call.span, parameter, at.typed));
+            if let Some(parameter) = found.parameter
+                && let Some(replace) = at.argument_edit()
+            {
+                candidates.extend(self.tables.string_arguments(call.span, parameter, replace));
             }
             self.add_expression_candidates(&mut candidates, file, offset);
         }
@@ -1852,6 +1844,23 @@ fn token_at(root: &SyntaxNode, offset: TextSize) -> Option<SyntaxToken> {
         .into_token()
 }
 
+fn plain_string_argument(token: &SyntaxToken) -> Option<SyntaxNode> {
+    let string = token.parent()?;
+    if string.kind() != SyntaxKind::StringExpr
+        || !matches!(
+            string.parent()?.kind(),
+            SyntaxKind::ArgList | SyntaxKind::NamedArg
+        )
+        || string.first_token()?.text() != "\""
+        || string.children().next().is_some()
+        || string.text().contains_char('\n')
+        || string.text().contains_char('\r')
+    {
+        return None;
+    }
+    Some(string)
+}
+
 /// What the syntax says about an offset.
 struct At {
     /// The part of a name typed before the offset.
@@ -1867,6 +1876,40 @@ struct At {
 }
 
 impl At {
+    /// A literal selected before an existing argument or partway through
+    /// a bare word must replace the whole value. Leave expressions alone.
+    fn argument_edit(&self) -> Option<Span> {
+        let mut next = self.before.as_ref()?.next_token();
+        while let Some(trivia) = next.as_ref().filter(|token| token.kind().is_trivia()) {
+            next = trivia.next_token();
+        }
+        let Some(token) = next else {
+            return Some(self.typed);
+        };
+        if matches!(token.kind(), SyntaxKind::RParen | SyntaxKind::Comma) {
+            return Some(self.typed);
+        }
+        if token.text_range().start() != self.typed.range.start() {
+            return None;
+        }
+        let range = if token.kind() == SyntaxKind::StringOpen {
+            let string = plain_string_argument(&token)?;
+            (string.last_token()?.kind() == SyntaxKind::StringClose).then(|| string.text_range())?
+        } else {
+            let name = token.parent()?;
+            if name.kind() != SyntaxKind::NameRef
+                || !matches!(
+                    name.parent()?.kind(),
+                    SyntaxKind::ArgList | SyntaxKind::NamedArg
+                )
+            {
+                return None;
+            }
+            token.text_range()
+        };
+        Some(Span::new(self.typed.file, range))
+    }
+
     fn new(root: &SyntaxNode, file: FileId, offset: TextSize) -> Self {
         let token = token_at(root, offset);
         let mut inert = false;
