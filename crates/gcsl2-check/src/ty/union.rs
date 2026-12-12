@@ -103,32 +103,41 @@ impl Ty {
 
 /// If a named field has a different literal in every row, none of the
 /// records can absorb another. No sorting or origin merging is needed.
-/// Inspect columns in place so even wide rows cost at most one pass over
-/// their fields. A different field order falls back to structural fitting.
+/// Inspect columns in place. Check a candidate's earlier fields only
+/// after it separates all rows, keeping the work linear in their width.
 fn disjoint_records(members: &[Ty]) -> bool {
     let Some(Ty::Object(first)) = members.first() else {
         return false;
     };
     let mut values = HashSet::new();
-    first
-        .fields()
-        .iter()
-        .enumerate()
-        .any(|(index, (name, ty))| {
-            if !matches!(ty, Ty::Literal(_)) {
+    for (index, (name, ty)) in first.fields().iter().enumerate() {
+        if !matches!(ty, Ty::Literal(_)) {
+            continue;
+        }
+        values.clear();
+        if members.iter().all(|member| {
+            let Ty::Object(object) = member else {
                 return false;
-            }
-            values.clear();
-            members.iter().all(|member| {
-                let Ty::Object(object) = member else {
-                    return false;
-                };
-                let Some((field, Ty::Literal(value))) = object.fields().get(index) else {
-                    return false;
-                };
-                object.is_plain() && field == name && values.insert(value)
-            })
-        })
+            };
+            let Some((field, Ty::Literal(value))) = object.fields().get(index) else {
+                return false;
+            };
+            object.is_plain() && field == name && values.insert(value)
+        }) {
+            // Structural fitting looks up the *first* field of this name.
+            // If any row would read another column, use ordinary fitting.
+            return index == 0
+                || members.iter().all(|member| {
+                    let Ty::Object(row) = member else {
+                        return false;
+                    };
+                    !row.fields()[..index]
+                        .iter()
+                        .any(|(earlier, _)| earlier == name)
+                });
+        }
+    }
+    false
 }
 
 /// Candidate holders for records with the same literal discriminants.
@@ -469,6 +478,48 @@ mod tests {
             Ty::union(rows.iter().chain(&rows).cloned()).members().len(),
             rows.len()
         );
+    }
+
+    #[test]
+    fn a_shadowed_literal_column_does_not_make_records_disjoint() {
+        use crate::facts::SymbolKey;
+
+        // Structural lookup reads the first id. Every row fits the
+        // holder whose second id agrees with the first one too.
+        for count in [15, 16, 17, 33] {
+            let mut rows = Vec::new();
+            for i in 0..count {
+                let key = SymbolKey::BuiltIn(format!("row-{i}").into());
+                let mut row = ObjectTy::new(vec![("id".into(), int(0)), ("id".into(), int(i))]);
+                row.set_origins(Some(vec![("id".into(), Arc::from([key]))].into()));
+                rows.push(Ty::Object(Arc::new(row)));
+            }
+            let holder = rows[0].clone();
+            rows.rotate_left(1);
+            let union = Ty::union(rows);
+            assert_eq!(union, holder);
+            assert_eq!(union.field_origins("id").len(), count as usize);
+        }
+    }
+
+    #[test]
+    fn a_shadowed_column_in_later_rows_also_requires_structural_fitting() {
+        // The apparent discriminant is visible in the first row. Only the
+        // final two rows repeat its name, including in wide indexed objects.
+        for width in [2, 31, 32, 33, 64] {
+            let rows: Vec<_> = (1..=17)
+                .map(|i| {
+                    let mut fields: Vec<_> = (0..width - 2)
+                        .map(|n| (format!("v{n}").into(), int(0)))
+                        .collect();
+                    let name = if i >= 16 { "id" } else { "tag" };
+                    fields.push((name.into(), int(16)));
+                    fields.push(("id".into(), int(i)));
+                    Ty::Object(Arc::new(ObjectTy::new(fields)))
+                })
+                .collect();
+            assert_eq!(Ty::union(rows.clone()).members().as_ref(), &rows[..16]);
+        }
     }
 
     #[test]
