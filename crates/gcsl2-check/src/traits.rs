@@ -3873,6 +3873,17 @@ impl Checker<'_> {
         span: Span,
         function: &Arc<FnTy>,
     ) -> Option<Arc<FnTy>> {
+        self.specialize_receiver(candidate, receiver, span, function, false)
+    }
+
+    fn specialize_receiver(
+        &self,
+        candidate: Candidate,
+        receiver: &Ty,
+        span: Span,
+        function: &Arc<FnTy>,
+        called: bool,
+    ) -> Option<Arc<FnTy>> {
         let info = &self.impls[candidate.index];
         if info.vars.is_empty() && info.trait_def.is_none() {
             // Only This can come from the receiver. Most methods of
@@ -3887,6 +3898,19 @@ impl Checker<'_> {
             return Some(function);
         }
         let mut map = type_args(info, receiver, span);
+        // The receiver fixes T in `impl<T, U> Add<List<U>, ...> for
+        // List<T>`. In a direct call the argument fixes U, so leave it
+        // for ordinary call inference. A stored method has no arguments
+        // to infer from and still takes the bound.
+        let mut argument_vars = Vec::new();
+        if called {
+            for var in &info.vars {
+                if supplied_by_argument(info, var, function) {
+                    map.remove(var.id());
+                    argument_vars.push(var.clone());
+                }
+            }
+        }
         let this = this_type(receiver);
         map.insert(info.this.id().clone(), this.clone());
         if let Some(trait_def) = &info.trait_def
@@ -3924,11 +3948,31 @@ impl Checker<'_> {
                 *ty = ty.widen_literals();
             }
         }
-        let function = substitute_fn(function, &map);
-        match function {
-            Ty::Function(function) => Some(function),
-            _ => None,
+        let Ty::Function(mut function) = substitute_fn(function, &map) else {
+            return None;
+        };
+        if !argument_vars.is_empty() {
+            for var in &mut argument_vars {
+                // U's bound can itself name a parameter fixed by the
+                // receiver. Keep the declaration unchanged for other calls.
+                let bound = var.bound();
+                if bound.holds_var() {
+                    let local = TypeVar::new(var.id().clone(), var.name.clone());
+                    local.set_bound(bound.substitute(&map));
+                    if var.is_spread() {
+                        local.set_spread();
+                    }
+                    if var.is_keyed() {
+                        local.set_keyed();
+                    }
+                    *var = Arc::new(local);
+                }
+            }
+            let signature = Arc::make_mut(&mut function);
+            argument_vars.append(&mut signature.type_params);
+            signature.type_params = argument_vars;
         }
+        Some(function)
     }
 
     /// The value of method `name` of `object`, which `candidates`, most
@@ -4009,7 +4053,15 @@ impl Checker<'_> {
         let ty = match ty {
             Some(ty) => self.reached_throws(ty, candidates, &object.ty, span)?,
             None if candidates.len() == 1 => {
-                self.candidate_type(candidates[0], &object.ty, span)?
+                let candidate = candidates[0];
+                let function = self.method_type(candidate.source, span)?;
+                self.specialize_receiver(
+                    candidate,
+                    &object.ty,
+                    span,
+                    &function,
+                    self.method_callee == Some(span),
+                )?
             }
             None => self.dispatched_type(candidates, &object.ty, name, span)?,
         };
@@ -5612,6 +5664,28 @@ fn applies_to_use(info: &ImplInfo, args: &[Ty], variance: &[Variance]) -> bool {
     }
     .kept(owner.id(), args, variance)
     .is_some()
+}
+
+/// The method takes this parameter as an argument, directly or through
+/// a default method whose signature names the trait's own parameters.
+fn supplied_by_argument(info: &ImplInfo, var: &Arc<TypeVar>, function: &FnTy) -> bool {
+    let mentions = |ty: &Ty| crate::infer::mentions(ty, std::slice::from_ref(var));
+    if mentions(&info.ty) {
+        return false;
+    }
+    let takes = |param: &Arc<TypeVar>| {
+        function
+            .params
+            .iter()
+            .any(|p| crate::infer::mentions(&p.ty, std::slice::from_ref(param)))
+    };
+    takes(var)
+        || info.trait_def.as_ref().is_some_and(|def| {
+            def.params
+                .iter()
+                .zip(&info.trait_args)
+                .any(|(param, arg)| mentions(arg) && takes(param))
+        })
 }
 
 /// The types `info`'s type parameters take when it is given a value of

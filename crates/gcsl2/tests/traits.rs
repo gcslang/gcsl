@@ -502,6 +502,59 @@ fn words(): Words { Words{ words = [\"w\"] } }
 ";
 
 #[test]
+fn an_impl_parameter_supplied_by_the_call_is_inferred_from_its_arguments() {
+    let echo = "type Echo<Item> = trait {
+    fn echo(item: Item): Item
+    fn also(item: Item): Item { this.echo(item) }
+}
+type Box = distinct Int
+impl<U> Echo<U> for Box { fn echo(item: U): U { item } }
+let box = Box{ 1 }
+";
+    values(&[
+        (
+            r#"typeof [1, 2].add(["x", true])"#,
+            r#"List<1 | 2 | "x" | true>"#,
+        ),
+        (
+            r#"let append = [1].add
+append(["x"])"#,
+            r#"[1, "x"]"#,
+        ),
+        (
+            &format!(r#"{echo}[typeof box.echo("hello"), typeof box.also(3), box.echo("ok")]"#),
+            r#"["hello", 3, "ok"]"#,
+        ),
+        (
+            &format!(
+                "{echo}let maybe: Box? = box\n[typeof Box.echo(box, 5), typeof maybe?.echo(6)]"
+            ),
+            "[5, 6 | None]",
+        ),
+        ("fn list() { [1] }\ntypeof list().add([2])", "List<1 | 2>"),
+        (
+            &format!(
+                r#"{echo}let s: Echo<String> = box
+typeof s.echo("hello")"#
+            ),
+            "String",
+        ),
+    ]);
+}
+
+#[test]
+fn an_impl_argument_bound_uses_the_receivers_type_arguments() {
+    let echo = "type Echo<Item> = trait { fn echo(item: Item): Item }
+type Box<T> = distinct { value: T }
+impl<T, U: T> Echo<U> for Box<T> { fn echo(item: U): U { item } }
+let box = Box<Int>{ value = 1 }
+";
+    assert_eq!(value(&format!("{echo}typeof box.echo(3)")), "3");
+    let message = failure(&format!(r#"{echo}box.echo("bad")"#));
+    assert!(message.contains("must fit inside `Int`"), "{message}");
+}
+
+#[test]
 fn a_trait_with_type_parameters() {
     values(&[
         // A member's type, and a default method's, with the argument an
