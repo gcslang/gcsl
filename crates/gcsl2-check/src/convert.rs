@@ -10,11 +10,18 @@
 //! runtime applies to whatever value arrives. The value's own type only
 //! decides whether converting is needed at all.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gcsl2_runtime::ir::Coercion;
 
 use crate::{Checker, Ty};
+
+/// Repeated uses of an alias in one conversion can share the whole
+/// conversion below it. Keep plans local to this walk: recursive plans
+/// carry indices into this checker's own program. The root type keeps
+/// each declaration alive through its uses for the duration of the walk.
+type AliasPlans = HashMap<*const crate::TypeDef, Option<Arc<Coercion>>>;
 
 /// Whether a value of type `source`, given type `target`, loses its mark:
 /// whether it can be of a distinct type or an enum's member that `target`
@@ -392,26 +399,42 @@ impl Checker<'_> {
     /// its own type: `None` if no value ever needs converting, because `ty`
     /// holds no floats and no objects.
     pub(crate) fn full_coercion(&mut self, ty: &Ty) -> Option<Coercion> {
-        match ty {
+        let plan = self.full_plan(ty, &mut AliasPlans::new());
+        plan.map(Arc::unwrap_or_clone)
+    }
+
+    fn full_plan(&mut self, ty: &Ty, aliases: &mut AliasPlans) -> Option<Arc<Coercion>> {
+        let plan = match ty {
             // A type that refers to itself has a conversion that refers to
             // itself, through the program's table.
             Ty::Named(named) if named.def.is_alias() && named.def.is_recursive() => {
                 Some(Coercion::Recursive(self.recursive_coercion(ty)))
             }
             Ty::Named(named) if named.def.is_alias() => {
-                let payload = named.payload().clone();
-                self.full_coercion(&payload)
+                // Each use has its own expansion, even when several
+                // fields name the same declaration. Only share when the
+                // declaration alone determines that expansion.
+                if named.def.is_trait() || !named.def.params.is_empty() {
+                    return self.full_plan(named.payload(), aliases);
+                }
+                let declaration = Arc::as_ptr(&named.def);
+                if let Some(plan) = aliases.get(&declaration) {
+                    return plan.clone();
+                }
+                let plan = self.full_plan(named.payload(), aliases);
+                aliases.insert(declaration, plan.clone());
+                return plan;
             }
             Ty::Float => Some(Coercion::Float),
             Ty::Function(_) => Some(Coercion::Method),
             Ty::Object(object) if !object.spreads().is_empty() => {
                 let mut converted = Vec::new();
                 for (name, field) in object.fields() {
-                    if let Some(coercion) = self.full_coercion(field) {
+                    if let Some(coercion) = self.full_plan(field, aliases) {
                         // Only integers are converted: the fields' objects
                         // keep theirs, as the object does.
-                        if matches!(coercion, Coercion::Float) {
-                            converted.push((name.clone(), Arc::new(coercion)));
+                        if matches!(*coercion, Coercion::Float) {
+                            converted.push((name.clone(), coercion));
                         }
                     }
                 }
@@ -420,17 +443,17 @@ impl Checker<'_> {
             Ty::Object(object) => {
                 let mut fields = Vec::new();
                 for (_, field) in object.fields() {
-                    fields.push(self.full_coercion(field).map(Arc::new));
+                    fields.push(self.full_plan(field, aliases));
                 }
                 for (_, field) in object.keyed_fields() {
-                    fields.push(self.full_coercion(field).map(Arc::new));
+                    fields.push(self.full_plan(field, aliases));
                 }
                 let mut rests = Vec::new();
                 for (key, value) in object.rests() {
                     rests.push(gcsl2_runtime::ir::KeptRest {
                         keys: key.tests(),
                         within: None,
-                        coercion: self.full_coercion(value).map(Arc::new),
+                        coercion: self.full_plan(value, aliases),
                     });
                 }
                 Some(Coercion::Object {
@@ -439,13 +462,11 @@ impl Checker<'_> {
                     rests,
                 })
             }
-            Ty::List(element) => self
-                .full_coercion(element)
-                .map(|item| Coercion::List(Arc::new(item))),
+            Ty::List(element) => self.full_plan(element, aliases).map(Coercion::List),
             Ty::Tuple(items) => {
                 let mut converted: Vec<Option<Arc<Coercion>>> = Vec::new();
                 for item in items.iter() {
-                    converted.push(self.full_coercion(item).map(Arc::new));
+                    converted.push(self.full_plan(item, aliases));
                 }
                 converted
                     .iter()
@@ -459,7 +480,7 @@ impl Checker<'_> {
                     if takes_ints && member.unfold() == &Ty::Float {
                         continue;
                     }
-                    coercions.extend(self.full_coercion(member));
+                    coercions.extend(self.full_plan(member, aliases).map(Arc::unwrap_or_clone));
                 }
                 match coercions.len() {
                     0 => None,
@@ -471,6 +492,52 @@ impl Checker<'_> {
             // stay as they are: only values of the type itself are given
             // it.
             _ => None,
+        };
+        plan.map(Arc::new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DeclId, DefKind, Modules, NamedTy, ObjectTy, Role, TypeDef};
+    use gcsl2_diagnostics::{FileId, Span, TextRange};
+
+    #[test]
+    fn conversions_share_aliases_but_not_distinct_declarations_at_the_same_place() {
+        let file = FileId::from_index(0);
+        let prelude = gcsl2_syntax::parse(file, crate::PRELUDE);
+        let mut checker = Checker::start(Modules::new(), (file, &prelude), false);
+        let declaration = |ty| {
+            let span = Span::new(file, TextRange::empty(0.into()));
+            let id = DeclId::At(span, Role::Type);
+            let def = Arc::new(TypeDef::new(id, "A".into(), vec![], DefKind::Alias));
+            def.set_target(ty);
+            def
+        };
+        let alias = |def: &Arc<TypeDef>| Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])));
+        let mut pair = declaration(Ty::Float);
+        for _ in 0..12 {
+            pair = declaration(Ty::Object(Arc::new(ObjectTy::new(vec![
+                ("left".into(), alias(&pair)),
+                ("right".into(), alias(&pair)),
+            ]))));
         }
+        let ty = Ty::Tuple(Arc::from([alias(&pair), alias(&declaration(Ty::Int))]));
+        let Some(Coercion::Tuple(items)) = checker.full_coercion(&ty) else {
+            panic!("a tuple conversion");
+        };
+        assert!(items[1].is_none());
+        let mut plan = items[0].as_deref().expect("the root");
+        for _ in 0..12 {
+            let Coercion::Object { fields, .. } = plan else {
+                panic!("a pair conversion");
+            };
+            let left = fields[0].as_ref().expect("left");
+            let right = fields[1].as_ref().expect("right");
+            assert!(Arc::ptr_eq(left, right));
+            plan = left;
+        }
+        assert!(matches!(plan, Coercion::Float));
     }
 }

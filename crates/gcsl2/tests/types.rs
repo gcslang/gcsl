@@ -97,6 +97,12 @@ fn types_take_types() {
             "type Pair<A, B> = { first: A; second: B }\nlet p: Pair<Int, String> = { first = 1; second = \"a\"; third = 3 }\np",
             "{ first = 1; second = \"a\" }",
         ),
+        // Two fields of one result can name the same declaration and
+        // still need different conversions.
+        (
+            "type Box<T> = { amount: T }\nfn wrap(n: Int): { whole: Box<Int>; fraction: Box<Float> } { { whole = { amount = n }; fraction = { amount = n } } }\nwrap(3)",
+            "{ whole = { amount = 3 }; fraction = { amount = 3.0 } }",
+        ),
         // A bound can use another parameter.
         (
             "type Both<T, U: T> = { a: T; b: U }\nlet x: Both<Int, 1> = { a = 5; b = 1 }\nx.a + x.b",

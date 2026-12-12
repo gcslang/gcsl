@@ -1793,7 +1793,30 @@ impl Coercion {
     /// The conversion, referring to the conversions and type declarations
     /// `coercions` and `types` give: see [`Fragment::retabled`].
     fn retabled(&self, types: &[u32], coercions: &[u32]) -> Coercion {
-        let each = |coercion: &Arc<Coercion>| Arc::new(coercion.retabled(types, coercions));
+        self.retable_plan(types, coercions, &mut HashMap::new())
+    }
+
+    /// Preserve sharing in a plan: a pair of fields of the same alias
+    /// can point at the same conversion, at every level. The original
+    /// plan owns every pointer used as a key for the whole walk.
+    fn retable_plan(
+        &self,
+        types: &[u32],
+        coercions: &[u32],
+        shared: &mut HashMap<*const Coercion, Arc<Coercion>>,
+    ) -> Coercion {
+        let mut each = |coercion: &Arc<Coercion>| {
+            if Arc::strong_count(coercion) == 1 {
+                return Arc::new(coercion.retable_plan(types, coercions, shared));
+            }
+            let key = Arc::as_ptr(coercion);
+            if let Some(plan) = shared.get(&key) {
+                return Arc::clone(plan);
+            }
+            let plan = Arc::new(coercion.retable_plan(types, coercions, shared));
+            shared.insert(key, Arc::clone(&plan));
+            plan
+        };
         match self {
             Coercion::Object {
                 shape,
@@ -1803,7 +1826,7 @@ impl Coercion {
                 shape: shape.clone(),
                 fields: fields
                     .iter()
-                    .map(|field| field.as_ref().map(each))
+                    .map(|field| field.as_ref().map(&mut each))
                     .collect(),
                 rests: rests
                     .iter()
@@ -1816,18 +1839,21 @@ impl Coercion {
                             .within
                             .as_deref()
                             .map(|tests| retabled_tests(tests, types)),
-                        coercion: rest.coercion.as_ref().map(each),
+                        coercion: rest.coercion.as_ref().map(&mut each),
                     })
                     .collect(),
             },
             Coercion::List(item) => Coercion::List(each(item)),
-            Coercion::Tuple(items) => {
-                Coercion::Tuple(items.iter().map(|item| item.as_ref().map(each)).collect())
-            }
+            Coercion::Tuple(items) => Coercion::Tuple(
+                items
+                    .iter()
+                    .map(|item| item.as_ref().map(&mut each))
+                    .collect(),
+            ),
             Coercion::Union(members) => Coercion::Union(
                 members
                     .iter()
-                    .map(|member| member.retabled(types, coercions))
+                    .map(|member| member.retable_plan(types, coercions, shared))
                     .collect(),
             ),
             Coercion::Recursive(index) => Coercion::Recursive(coercions[*index as usize]),
@@ -3480,6 +3506,23 @@ impl ProgramBuilder {
 mod tests {
     use super::*;
     use gcsl2_diagnostics::{SourceMap, TextRange};
+
+    #[test]
+    fn retabling_preserves_shared_conversions_and_uses_the_current_table() {
+        let child = Arc::new(Coercion::Recursive(0));
+        let plan = Coercion::Tuple(vec![Some(Arc::clone(&child)), Some(child)]);
+        for number in [7, 11] {
+            let Coercion::Tuple(items) = plan.retabled(&[], &[number]) else {
+                panic!("a tuple conversion");
+            };
+            let first = items[0].as_ref().expect("the first item");
+            assert!(Arc::ptr_eq(
+                first,
+                items[1].as_ref().expect("the second item")
+            ));
+            assert!(matches!(**first, Coercion::Recursive(i) if i == number));
+        }
+    }
 
     /// Every direct operand moves exactly once. The evaluator also
     /// consumes the same sequence backwards to put work on its stack.
