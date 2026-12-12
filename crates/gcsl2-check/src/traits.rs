@@ -488,6 +488,12 @@ impl<'a> MethodReceiver<'a> {
 /// its bound names.
 fn naming(receiver: &MethodReceiver<'_>, name: &str) -> Naming {
     let members = receiver.members();
+    if members
+        .iter()
+        .all(|member| matches!(member, Ty::Literal(_)))
+    {
+        return Naming::None;
+    }
     // A union of ordinary records usually has this field everywhere or
     // nowhere. Avoid constructing both halves unless a field is mixed.
     if let Some(Ty::Object(first)) = members.first()
@@ -2325,7 +2331,9 @@ impl Checker<'_> {
         let mut chosen: Vec<Candidate> = Vec::new();
         let mut lacking: Vec<Ty> = Vec::new();
         let mut any = false;
-        for member in receiver.members() {
+        let mut covering = Vec::new();
+        let members = receiver.members();
+        for (at, member) in members.iter().enumerate() {
             // Only the `impl`s whose types the member can fit, as far as
             // their declarations tell.
             let places: Cow<'_, [usize]> = match reached(member) {
@@ -2336,12 +2344,14 @@ impl Checker<'_> {
                 )),
                 None => Cow::Owned((0..all.len()).collect()),
             };
-            let covering: Vec<Candidate> = places
-                .iter()
-                .filter(|place| passes(place))
-                .map(|place| all[*place])
-                .filter(|candidate| member.fits(&self.impls[candidate.index].bounded))
-                .collect();
+            covering.clear();
+            covering.extend(
+                places
+                    .iter()
+                    .filter(|place| passes(place))
+                    .map(|place| all[*place])
+                    .filter(|candidate| member.fits(&self.impls[candidate.index].bounded)),
+            );
             let inside: Vec<Candidate> = match member {
                 Ty::Named(named) if matches!(named.def.kind, DefKind::Enum { .. }) => merged(
                     std::iter::once(&index.fitting_any).chain(index.fitting.get(named.def.id())),
@@ -2356,20 +2366,23 @@ impl Checker<'_> {
                 .collect(),
                 _ => Vec::new(),
             };
-            match self.most_specific(&covering) {
-                Err((a, b)) => return Lookup::Ambiguous(member.clone(), a, b),
-                Ok(best) if !best.is_empty() => {
-                    any = true;
-                    chosen.extend(best);
-                }
-                Ok(_) => {
-                    if inside.is_empty() || !self.enum_has_method(member, name) {
-                        lacking.push(member.clone());
-                    } else {
-                        any = true;
-                    }
-                }
+            if covering.len() > 1 {
+                covering = match self.most_specific(&covering) {
+                    Err((a, b)) => return Lookup::Ambiguous(member.clone(), a, b),
+                    Ok(best) => best,
+                };
             }
+            // Most names queried for completion don't match any member.
+            // Only collect the missing prefix once a match needs it.
+            let covered =
+                !covering.is_empty() || (!inside.is_empty() && self.enum_has_method(member, name));
+            if covered && !any {
+                lacking.extend_from_slice(&members[..at]);
+                any = true;
+            } else if !covered && any {
+                lacking.push(member.clone());
+            }
+            chosen.extend_from_slice(&covering);
             chosen.extend(inside);
         }
         if !any {
@@ -2465,8 +2478,7 @@ impl Checker<'_> {
             return Ok(best);
         }
         match &best[..] {
-            [] => Ok(Vec::new()),
-            [one] => Ok(vec![*one]),
+            [] | [_] => Ok(best),
             [first, rest @ ..] => {
                 let first_ty = &self.impls[first.index].bounded;
                 if let Some(other) = rest
@@ -3676,9 +3688,10 @@ impl Checker<'_> {
                 .into_iter()
                 .flat_map(|info| info.members.iter().map(|member| member.name.as_ref())),
         );
+        let receiver = MethodReceiver::new(ty);
         let visible = names.filter(|candidate| {
             matches!(
-                self.member_kind(ty, candidate, span),
+                self.member_kind_on(&receiver, candidate, span),
                 MemberKind::Methods(Lookup::Found(_)) | MemberKind::Trait(..)
             )
         });

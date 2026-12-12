@@ -105,6 +105,25 @@ x",
 }
 
 #[test]
+fn partial_methods_report_missing_types_in_order_around_the_first_match() {
+    for members in [
+        "Int | String | Bool | Float",
+        "String | Int | Bool | Float",
+        "String | Bool | Float | Int",
+    ] {
+        let diagnostic = failure(&format!(
+            "impl Int {{ fn twice(): Int {{ this * 2 }} }}
+             fn f(x: {members}): Int {{ x.twice() }}
+             f(1)"
+        ));
+        assert!(
+            diagnostic.contains("this can be `String | Bool | Float`"),
+            "{diagnostic}"
+        );
+    }
+}
+
+#[test]
 fn an_impl_applies_to_every_value_whose_type_fits_inside_its_type() {
     values(&[
         // Any type expression: every object, or any object with fields.
