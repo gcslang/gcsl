@@ -1,0 +1,41 @@
+import "io"
+
+let extern fn below(limit: Int) -> Int throws Error::Io
+let extern fn fraction() -> Float throws Error::Io
+let extern fn permutation(count: Int) -> List<Int> throws Error::Io
+let extern fn digits(length: Int) -> String throws Error::Io | Error::InvalidArgument
+
+# Sampling an index keeps the range's stride, including a negative one.
+fn int(range: Range) -> Int throws Error::InvalidArgument {
+    let size = range.len()
+    if size == 0 {
+        throw Error::InvalidArgument{ parameter = "range"; reason = "the range is empty" }
+    }
+    let index = try below(size) catch e { else => abort e }
+    range.get(index) ?? (abort "a random index must be in range")
+}
+
+fn float() -> Float {
+    try fraction() catch e { else => abort e }
+}
+
+fn choice<T>(items: List<T>) -> T? {
+    let size = items.len()
+    if size == 0 { return none }
+    let index = try below(size) catch e { else => abort e }
+    items.get(index)
+}
+
+fn shuffle<T>(items: List<T>) -> List<T> {
+    let order = try permutation(items.len()) catch e { else => abort e }
+    # Each index is drawn from these very items. Keep access lazy and
+    # do not advertise an out-of-range error to callers.
+    order.map(index => try items[index] catch e { else => abort e })
+}
+
+fn token(length: Int = 32) -> String throws Error::InvalidArgument {
+    try digits(length) catch e {
+        Error::Io => abort e
+        else => throw e
+    }
+}

@@ -108,7 +108,7 @@ impl Int {
     }
 
     /// How many bits the value needs, sign aside.
-    pub(crate) fn bits(&self) -> u64 {
+    pub fn bits(&self) -> u64 {
         match &self.0 {
             Repr::Small(value) => u64::from(64 - value.unsigned_abs().leading_zeros()),
             Repr::Big(big) => big.bits(),

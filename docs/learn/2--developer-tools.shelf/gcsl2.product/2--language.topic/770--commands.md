@@ -52,7 +52,7 @@ start with an empty environment. `stdin` accepts a string or an
 | `"capture"` | No | Yes |
 | `"show"` | Yes | No |
 
-Pass a writer as `stdout` or `stderr` to redirect just that stream.
+Pass a writer as `stdout` or `stderr` to redirect that stream.
 The command writes chunks to that writer and leaves the corresponding
 result field empty. The other stream still follows `output`.
 

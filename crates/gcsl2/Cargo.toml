@@ -24,6 +24,7 @@ gcsl2-diagnostics = { path = "../gcsl2-diagnostics" }
 gcsl2-engine = { path = "../gcsl2-engine" }
 gcsl2-runtime = { path = "../gcsl2-runtime" }
 gcsl2-syntax = { path = "../gcsl2-syntax" }
+getrandom = "0.4"
 sha2 = { version = "0.11.3", default-features = false }
 tempfile = "3.27"
 

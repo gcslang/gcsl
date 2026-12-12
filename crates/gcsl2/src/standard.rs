@@ -11,6 +11,7 @@ use crate::{
 mod environment;
 mod files;
 mod process;
+mod random;
 mod streams;
 use streams::{Stream, Streams};
 
@@ -32,6 +33,7 @@ pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
         "fs" => Some(("fs", include_str!("standard/fs.gcsl"))),
         "process" => Some(("process", include_str!("standard/process.gcsl"))),
         "posix" => Some(("posix", include_str!("standard/posix.gcsl"))),
+        "random" => Some(("random", include_str!("standard/random.gcsl"))),
         "time" => Some(("time", include_str!("standard/time.gcsl"))),
         "data" => Some(("data", include_str!("standard/data.gcsl"))),
         "json" => Some(("json", include_str!("standard/json.gcsl"))),
@@ -66,6 +68,7 @@ pub(crate) fn system(arguments: Vec<String>) -> Bindings {
     environment::bind(&mut bindings, arguments);
     files::bind(&mut bindings, &streams);
     process::bind(&mut bindings);
+    random::bind(&mut bindings);
     bindings.mark_standard();
     bindings
 }

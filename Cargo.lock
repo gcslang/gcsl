@@ -303,6 +303,7 @@ dependencies = [
  "gcsl2-engine",
  "gcsl2-runtime",
  "gcsl2-syntax",
+ "getrandom",
  "insta",
  "rustix",
  "sha2",
