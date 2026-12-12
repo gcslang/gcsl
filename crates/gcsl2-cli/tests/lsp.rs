@@ -1492,6 +1492,157 @@ fn completion_uses_the_current_scope_and_keeps_the_rest_of_the_file() {
 }
 
 #[test]
+fn completion_replaces_one_name_and_keeps_existing_separators() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    std::fs::create_dir(dir.join("lib")).unwrap();
+    std::fs::write(
+        dir.join("lib/api.gcsl"),
+        concat!(
+            "defkind check<R>(_name: String, body: () -> R) -> R { body() }\n",
+            "check boots() { 1 }\n",
+            "check dev.build() { 2 }\n"
+        ),
+    )
+    .unwrap();
+    let definitions = concat!(
+        "fn get(): Int { 1 }\n",
+        "fn area(scale: Int): Int { scale }\n",
+        "fn named(`a 😀 id`: Int): Int { `a 😀 id` }\n",
+        "type Build = { scale: Int }\n",
+        "defkind test<R>(_name: String, body: () -> R) -> R { body() }\n",
+        "test dev.peios.build() { 1 }\n",
+        "type Status = enum\n",
+        "type Status::Done = { n: Int }\n",
+    );
+    std::fs::write(&path, definitions).unwrap();
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&path, definitions);
+    let line = definitions.lines().count();
+    let mut id = 1;
+    // Each edit must replace precisely the middle fragment (‸ marks
+    // the cursor). Comments, operators and nested expressions survive.
+    for (before, token, after, label, replacement) in [
+        ("x = area(", "ge‸t", "())", "get", "get"),
+        ("x = area(", "sc‸ale", " = get())", "scale =", "scale"),
+        (
+            "x = area(",
+            "sc‸",
+            "\t# size\n = get())",
+            "scale =",
+            "scale",
+        ),
+        ("x = area(", "sc‸ale", ")", "scale =", "scale = "),
+        ("x = area(", "`sc‸", " = get())", "scale =", "scale"),
+        (
+            "x = named(",
+            "`a 😀‸ id`",
+            " = get())",
+            "`a 😀 id` =",
+            "`a 😀 id`",
+        ),
+        (
+            "x = named(",
+            "`a 😀‸`",
+            " = get())",
+            "`a 😀 id` =",
+            "`a 😀 id`",
+        ),
+        ("x: Build = { ", "sc‸ale", " = get() }", "scale =", "scale"),
+        (
+            "fn run(x: Int | String): Int { match x { ",
+            "St‸ub",
+            " # size\n => 1; Int => 2 } }",
+            "String =>",
+            "String",
+        ),
+        (
+            "x = test@",
+            "dev.pe‸ios.build",
+            "()",
+            "dev.peios.build",
+            "dev.peios.build",
+        ),
+        ("extern \"", "ho‸st", "\" fn demo(): Int", "host", "host"),
+        ("x = ", "te‸st", "@dev.peios.build()", "test", "test"),
+        (
+            "x = ",
+            "te‸st@other",
+            "()",
+            "test@dev.peios.build",
+            "test@dev.peios.build",
+        ),
+        (
+            "fn run(x: Status): Int { match x { ",
+            "Sta‸tus::Won",
+            " => 1 } }",
+            "Status::Done =>",
+            "Status::Done",
+        ),
+        (
+            "fn run(x: Status): Int { match x { ",
+            "Sta‸tus::",
+            " => 1 } }",
+            "Status::Done =>",
+            "Status::Done",
+        ),
+        (
+            "import check@",
+            "de‸v",
+            " from lib",
+            "`dev.build`",
+            "`dev.build`",
+        ),
+        ("import check@", "‸boots", " from lib", "boots", "boots"),
+        (
+            "import ",
+            "ch‸eck@boots",
+            " from lib",
+            "check@`dev.build`",
+            "check@`dev.build`",
+        ),
+    ] {
+        id += 1;
+        let (left, right) = token.split_once('‸').unwrap();
+        let text = format!("{definitions}{before}{left}{right}{after}");
+        server.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument":{"uri":uri(&path), "version":id},
+                "contentChanges":[{"text":text}]
+            }),
+        );
+        let start = before.encode_utf16().count();
+        let cursor = start + left.encode_utf16().count();
+        let end = cursor + right.encode_utf16().count();
+        let result = server.request(
+            id,
+            "textDocument/completion",
+            json!({
+                "textDocument":{"uri":uri(&path)}, "position":{"line":line,"character":cursor}
+            }),
+        );
+        let item = result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["label"] == label)
+            .unwrap_or_else(|| panic!("missing {label} for {before}{token}{after}: {result}"));
+        assert_eq!(
+            item["textEdit"],
+            json!({
+                "newText":replacement,
+                "range":{"start":{"line":line,"character":start}, "end":{"line":line,"character":end}}
+            }),
+            "{before}{token}{after}"
+        );
+    }
+    server.stop(id + 1);
+}
+
+#[test]
 fn completion_inserts_string_choices_and_follows_open_union_edits() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

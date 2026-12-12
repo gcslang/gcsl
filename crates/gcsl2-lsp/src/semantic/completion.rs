@@ -1,6 +1,8 @@
 //! Rank checker and syntax suggestions in a single completion list.
 
+use gcsl2::diagnostics::TextRange;
 use gcsl2::{Candidate, Origin, Place, Role, TextSize};
+use gcsl2_syntax::{SyntaxKind as K, SyntaxToken};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionList, CompletionTextEdit, Documentation,
     InsertTextFormat, Range, TextEdit,
@@ -25,7 +27,8 @@ pub(super) fn complete(
     let query = prefix.trim_matches('`');
     let folded = query.to_lowercase();
     let before = source[..start].rsplit(['\n', '\r']).next().unwrap_or("");
-    let after = source[end..].trim_start_matches([' ', '\t']);
+    let context = edit_context(parse, typed, &suggestions.place);
+    let after = source[usize::from(context.next)..].trim_start_matches([' ', '\t']);
     let import_prefix = if suggestions.place == Place::ImportPath {
         before
             .split_whitespace()
@@ -35,7 +38,8 @@ pub(super) fn complete(
     } else {
         ""
     };
-    let range = view.lines.range(typed, view.encoding);
+    let range = view.lines.range(context.name, view.encoding);
+    let key = context.key.map(|key| view.lines.range(key, view.encoding));
     let mut offers = Vec::new();
     for candidate in &suggestions.candidates {
         if matches!(
@@ -121,7 +125,8 @@ pub(super) fn complete(
                     &suggestions.place,
                     after,
                     prefix.starts_with('`'),
-                    range,
+                    key.filter(|_| name.contains('@')).unwrap_or(range),
+                    context.import,
                 ),
                 Offer::Keyword(keyword) => keyword.item(range, snippets),
             };
@@ -138,6 +143,118 @@ pub(super) fn complete(
 enum Offer<'a> {
     Candidate(&'a Candidate, &'a str),
     Keyword(&'a Keyword),
+}
+
+struct EditContext {
+    name: TextRange,
+    // At te|st@boots the kind alone replaces "test", but a full key
+    // such as "test@other" replaces "test@boots".
+    key: Option<TextRange>,
+    next: TextSize,
+    import: bool,
+}
+
+fn closed_name(token: &SyntaxToken) -> bool {
+    token.kind() == K::Ident
+        || token.kind() == K::QuotedIdent && token.text().len() > 1 && token.text().ends_with('`')
+}
+
+/// A definition key ends with a dotted path in an expression. In an
+/// import only a single name follows @, possibly followed by an alias.
+fn kinded_end(at: &SyntaxToken) -> Option<TextSize> {
+    let parent = at.parent()?;
+    let last = match parent.kind() {
+        K::ImportItem => at
+            .next_token()
+            .filter(closed_name)
+            .unwrap_or_else(|| at.clone()),
+        K::KindedName | K::KindedField => parent.last_token()?,
+        _ => return None,
+    };
+    (closed_name(&last) || last.kind() == K::At).then(|| last.text_range().end())
+}
+
+/// An offered case includes its whole enum path, e.g. State::Ready.
+/// A single-line completion must never eat a line break in a broken arm.
+fn case_end(token: &SyntaxToken, typed: TextRange) -> Option<SyntaxToken> {
+    let path = token
+        .parent_ancestors()
+        .take(2)
+        .find(|n| n.kind() == K::Path)?;
+    if typed.is_empty()
+        || path.text_range().start() != typed.start()
+        || path.text().contains_char('\n')
+        || path.text().contains_char('\r')
+    {
+        return None;
+    }
+    path.last_token()
+        .filter(|t| closed_name(t) || t.kind() == K::ColonColon)
+}
+
+/// Filter by the prefix before the cursor, but replace the whole name.
+/// The token after it (ignoring comments and whitespace) tells us whether
+/// a named argument or a match arm already has its separator.
+fn edit_context(parse: &gcsl2::Parse, typed: TextRange, place: &Place) -> EditContext {
+    let mut edit = EditContext {
+        name: typed,
+        key: None,
+        next: typed.end(),
+        import: matches!(place, Place::ImportName { .. }),
+    };
+    let root = parse.syntax();
+    let token_at = |offset| {
+        if offset >= root.text_range().end() {
+            return None;
+        }
+        root.covering_element(TextRange::at(offset, 1.into()))
+            .into_token()
+    };
+    if *place == Place::Kinded {
+        // The typed prefix starts immediately after @, even for a
+        // dotted name. Do not shorten it if the last quote is missing.
+        if let Some(at) = typed.start().checked_sub(1.into()).and_then(token_at) {
+            edit.import = at.parent().is_some_and(|p| p.kind() == K::ImportItem);
+            if let Some(end) = kinded_end(&at) {
+                edit.name = TextRange::new(typed.start(), typed.end().max(end));
+                edit.next = edit.name.end();
+            }
+        }
+        return edit;
+    }
+    let Some(token) = token_at(typed.end()) else {
+        return edit;
+    };
+    let arm = matches!(place, Place::MatchArm { .. } | Place::CatchArm { .. });
+    let mut next = if arm && let Some(last) = case_end(&token, typed) {
+        edit.name = typed.cover(last.text_range());
+        last.next_token()
+    } else if token.text_range().start() < typed.end() {
+        let next = token.next_token();
+        let provider = *place == Place::ExternProvider
+            && token.kind() == K::StringContent
+            && next.as_ref().is_some_and(|t| t.kind() == K::StringClose);
+        if !closed_name(&token) && !provider {
+            // An unclosed quote can have consumed the rest of the line.
+            return edit;
+        }
+        edit.name = typed.cover(token.text_range());
+        next
+    } else {
+        Some(token)
+    };
+    if let Some(at) = next.as_ref().filter(|t| t.kind() == K::At)
+        && let Some(end) = kinded_end(at)
+    {
+        edit.key = Some(TextRange::new(typed.start(), end));
+    }
+    if arm || matches!(place, Place::Argument { .. } | Place::Field { .. }) {
+        while let Some(trivia) = next.as_ref().filter(|t| t.kind().is_trivia()) {
+            next = trivia.next_token();
+        }
+    }
+    edit.next = next.map_or(edit.name.end(), |t| t.text_range().start());
+    edit
 }
 
 fn quality(name: &str, query: &str, folded: &str) -> Option<u8> {
@@ -172,6 +289,7 @@ fn candidate_item(
     after: &str,
     quoted: bool,
     range: Range,
+    import: bool,
 ) -> CompletionItem {
     let keyword = candidate.origin == Origin::Keyword;
     let receiver = name == "this" && candidate.role == Some(Role::Parameter) && !quoted;
@@ -189,9 +307,9 @@ fn candidate_item(
             .map(gcsl2_syntax::name::display)
             .collect::<Vec<_>>()
             .join("::");
-        format!("{kind}@{}", definition_spelling(definition))
+        format!("{kind}@{}", definition_spelling(definition, import))
     } else if *place == Place::Kinded {
-        definition_spelling(name)
+        definition_spelling(name, import)
     } else {
         gcsl2_syntax::name::display(name).into_owned()
     };
@@ -238,8 +356,8 @@ fn candidate_item(
     }
 }
 
-fn definition_spelling(name: &str) -> String {
-    if name.split('.').all(gcsl2_syntax::name::is_plain) {
+fn definition_spelling(name: &str, import: bool) -> String {
+    if !import && name.split('.').all(gcsl2_syntax::name::is_plain) {
         name.to_owned()
     } else {
         gcsl2_syntax::name::display(name).into_owned()

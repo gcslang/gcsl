@@ -129,9 +129,13 @@ roles, such as type, parameter, function, and method.
 
 ## Complete code
 
-Type part of a name to see matching names and keywords. After a dot,
-completion suggests fields and methods of the value on the left. It can
-also offer named arguments and fields still needed in a typed object.
+Type part of a name to see matching names and keywords. When the cursor
+is inside a name, accepting a suggestion replaces the whole name. An
+existing `=` on a named argument or `=>` on a match arm stays in place.
+
+After a dot, completion suggests fields and methods of the value on the
+left. It can also offer named arguments and fields still needed in a
+typed object.
 After a type name and dot, it offers static members and methods that take
 the value as their first argument. When a field hides a method of the same
 name, the field's completion detail shows how to reach the method if the
@@ -144,7 +148,9 @@ signature help work as they do in a function call.
 Type `test@` to list definitions of the kind `test` in scope. After
 `suite.test@`, completion lists the definitions of that kind held by
 `suite`. A kind keyed on an enum has a separate list for each member,
-such as `Toolchain::C@`.
+such as `Toolchain::C@`. In an import, completion puts a dotted
+definition's name in backticks so the import reads it as a single name,
+as in `` import test@`dev.build` from lib ``.
 
 When a parameter's type lists strings, completion offers them as you
 write that argument, including inside the quotes. For example,
