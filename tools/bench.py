@@ -122,7 +122,7 @@ def strings(n):
 
 def catalogue(directory, recipes):
     """Sample legacy recipe metadata as data only, without running any recipe."""
-    groups, expected, packages = [], [], {}
+    groups, expected, packages, versions = [], [], {}, []
     (directory / "mod.gcsl").write_text("")
     for path in sorted(recipes.glob("*/package.gcsl")):
         build = path.with_name("build.gcsl")
@@ -140,6 +140,7 @@ def catalogue(directory, recipes):
             # Several recipes can declare the same output. Retain all of
             # them in the object workloads, in the original source order.
             packages[f"{name}@{len(packages)}"] = rows[-1]
+            versions.append(version)
         if rows:
             group = f"p{len(groups):04}"
             (directory / group).mkdir()
@@ -170,6 +171,8 @@ def catalogue(directory, recipes):
     # Check a miss as well, with a key whose absence is decided at run time.
     probe = code + 'let absent: String = "missing"\n' + f"[{calls}, packages.has(absent)]"
     yield "membership", probe, json.dumps([True] * len(probes) + [False])
+    reads = ",\n".join(f"packages[{json.dumps(key)}].version" for key in keys)
+    yield "versions", code + f"[{reads}]", json.dumps(versions)
 
 
 def arguments(n):
