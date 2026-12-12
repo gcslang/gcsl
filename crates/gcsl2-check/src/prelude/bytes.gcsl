@@ -46,7 +46,7 @@ impl Bytes {
 
     # Gives the bytes in base64: padded, or in the url-safe alphabet and
     # unpadded if asked.
-    fn base64(urlSafe = false): String { bytesBase64(this, urlSafe) }
+    fn base64(urlSafe: Bool = false): String { bytesBase64(this, urlSafe) }
 
     # Gives the bytes' digest, in lower-case hex.
     fn hash(algorithm: "sha256" | "sha512" | "blake3" | "sha1" | "md5" = "sha256"): String {

@@ -1361,6 +1361,25 @@ fn a_circular_parameter_bound_leaves_other_definitions_available() {
 }
 
 #[test]
+fn bytes_completions_do_not_report_errors_in_the_prelude() {
+    one("fn size(x: Bytes) { x.len() }\nfn encode(x: Bytes) { x.base64(urlSafe = true) }");
+}
+
+#[test]
+fn a_missing_impl_is_inserted_after_the_member_in_its_own_file() {
+    let declaration = "type E = enum trait { fn f(): Int }\ntype E::A = {}";
+    let source = format!("{declaration}\nx = 1\n");
+    let a = module_with(&[(MOD, &source)], &Sequential);
+    let [diagnostic] = a.analysis.diagnostics.as_slice() else {
+        panic!("{:?}", a.analysis.diagnostics)
+    };
+    let edit = &diagnostic.suggestions[0].edits[0];
+    assert!(edit.replacement.contains("impl E for E::A"));
+    assert_eq!(edit.span.file, a.file(MOD));
+    assert_eq!(edit.span.range, TextRange::empty(TextSize::of(declaration)));
+}
+
+#[test]
 fn diagnostics_are_those_checking_gives() {
     let files = [
         (

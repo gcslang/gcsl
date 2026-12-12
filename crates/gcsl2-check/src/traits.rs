@@ -2032,8 +2032,10 @@ impl Checker<'_> {
     /// The end of the statement that `span` is in, at the top level of its
     /// file.
     fn statement_end(&self, span: Span) -> gcsl2_diagnostics::TextSize {
+        // The check may have waited for the other files' implementations.
+        // The current file can even be the prelude at that point.
         let token = self
-            .source
+            .root(span.file)
             .token_at_offset(span.range.start())
             .right_biased();
         token

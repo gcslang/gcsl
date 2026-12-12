@@ -1716,12 +1716,17 @@ impl Checker<'_> {
         self.unit_stack = units;
         self.scopes.scopes.extend(scopes);
         self.switch_file(file);
+        // Completion probes require fully written types, even on methods
+        // that can infer a parameter from its default. A failed probe says
+        // nothing about the validity of the user's code or the method.
+        if self.diagnostics.len() != before {
+            drop(self.diagnostics.drain_from(before));
+            return None;
+        }
         let signature = Arc::new(signature?);
         // Compute outside the cell. A worker never waits on another
         // checker and an unsuccessful read leaves no shared result.
-        if self.diagnostics.len() == before
-            && let Some(cache) = self.completion_method(id)
-        {
+        if let Some(cache) = self.completion_method(id) {
             return Some(cache.get_or_init(|| signature).clone());
         }
         Some(signature)
