@@ -178,7 +178,7 @@ impl TypeTesting {
             RtType::Bool => answer(self, matches!(value.plain_ref(), Value::Bool(_))),
             RtType::String => answer(self, matches!(value.plain_ref(), Value::String(_))),
             RtType::None => answer(self, matches!(value.plain_ref(), Value::None)),
-            RtType::Range => answer(self, matches!(value.plain_ref(), Value::Range(_))),
+            RtType::Range => answer(self, value.range_parts().is_some()),
             RtType::Bytes => answer(self, matches!(value.plain_ref(), Value::Bytes(_))),
             RtType::Literal(literal) => answer(
                 self,

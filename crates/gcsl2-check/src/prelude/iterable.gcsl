@@ -277,30 +277,36 @@ impl<T> List<Iterable<T>> {
     }
 }
 
-# A range's own, worked out from its bounds.
+let extern "builtin" fn rangeStep(range: Range, by: Int): Range?
+let extern "builtin" fn rangeStride(range: Range): Int
+let extern "builtin" fn rangeLength(range: Range): Int
+let extern "builtin" fn rangeGet(range: Range, index: Int): Int?
+
+# A range's own, worked out from its bounds and step.
 impl Range {
-    # Gives the number of integers in the range.
-    fn len(): Int {
-        let count = this.end() - this.start() + (if this.includesEnd() { 1 } else { 0 })
-        if count < 0 { 0 } else { count }
+    # Sets the distance between items. A negative step counts down.
+    fn step(by: Int): Range throws Error::InvalidArgument {
+        rangeStep(this, by) ?? (throw Error::InvalidArgument{ parameter = "by"; reason = "must not be zero" })
     }
+
+    # Gives the number of integers in the range.
+    fn len(): Int { rangeLength(this) }
 
     # Gives the last integer, or the last that passes `test`.
     fn last(test: ((Int): Bool)? = none): Int? {
-        let mut at = if this.includesEnd() { this.end() } else { this.end() - 1 }
-        while at >= this.start() {
+        let last = rangeGet(this, -1)
+        if last is None { return none }
+        let mut at: Int = last
+        while true {
             if test is None or test(at) { return at }
-            at -= 1
+            if at == this.start() { return none }
+            at -= rangeStride(this)
         }
         none
     }
 
     # Gives the integer at `index`, or `none`. A negative index counts from the end.
-    fn get(index: Int): Int? {
-        let count = this.len()
-        let at = if index < 0 { count + index } else { index }
-        if at < 0 or at >= count { none } else { this.start() + at }
-    }
+    fn get(index: Int): Int? { rangeGet(this, index) }
 }
 
 # The item of the least key for `sign` 1, or of the greatest for -1: the

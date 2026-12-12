@@ -474,6 +474,8 @@ let extern "builtin" fn stringSplit(text: String, separator: String?, limit: Int
 
 let extern "builtin" fn rangeEndpoint(range: Range, end: Bool): Int?
 let extern "builtin" fn rangeIncludesEnd(range: Range): Bool
+let extern "builtin" fn rangeContains(range: Range, item: Int): Bool
+let extern "builtin" fn rangeNext(range: Range): [Int, Range]?
 
 impl Range {
     # Gives the start of the range as written.
@@ -882,10 +884,7 @@ impl Contains<String> for String {
 
 impl Contains<Int> for Range {
     # Asks whether an integer is in the range, from its bounds.
-    fn contains(item: Int): Bool {
-        let above = item >= this.start()
-        above and (if this.includesEnd() { item <= this.end() } else { item < this.end() })
-    }
+    fn contains(item: Int): Bool { rangeContains(this, item) }
 }
 
 impl<T> Index<Int, T> for List<T> {
@@ -913,14 +912,7 @@ impl<T> Iterator<T> for List<T> {
 impl Iterator<Int> for Range {
     # Gives the first integer and the rest of the range, or `none` if it is
     # empty.
-    fn next(): [Int, Iterator<Int>]? {
-        let first = this.start()
-        if this.includesEnd() {
-            if first > this.end() { none } else { [first, (first + 1)..=this.end()] }
-        } else {
-            if first >= this.end() { none } else { [first, (first + 1)..this.end()] }
-        }
-    }
+    fn next(): [Int, Iterator<Int>]? { rangeNext(this) }
 }
 
 impl Iterator<String> for String {

@@ -6,7 +6,7 @@ use gcsl2_diagnostics::{Diagnostic, Span};
 
 use crate::int::{Int, MAX_INT_BITS};
 use crate::lazy::Lazy;
-use crate::value::{FieldName, Mark, MarkId, Marked, Object, Range, Shape, Value};
+use crate::value::{FieldName, Mark, MarkId, Marked, Object, Shape, Value};
 
 /// What went wrong in an arithmetic operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,7 +124,7 @@ pub enum ErrorKind {
     /// ended before it started.
     SliceOutOfRange {
         /// The range, as written.
-        range: Box<Range>,
+        range: Box<crate::SteppedRange>,
         /// What was sliced.
         sequence: Sequence,
         /// Its length.
@@ -242,7 +242,7 @@ impl ErrorKind {
             } => (
                 "SliceOutOfRange",
                 vec![
-                    ("range", Value::Range((**range).clone())),
+                    ("range", (**range).clone().into_value()),
                     ("length", int(*len)),
                     ("sequence", text(sequence.name())),
                 ],
@@ -548,9 +548,11 @@ impl EvalError {
                     "this slice is out of range",
                     &format!("this is `{range}`, but {}", sequence.describe(*len)),
                 )
-                .with_note(
-                    "a slice must start and end within what it slices, and not end before it starts",
-                );
+                .with_note(if range.by().is_negative() {
+                    "a slice with a negative step must start and end within what it slices, and not end after it starts"
+                } else {
+                    "a slice must start and end within what it slices, and not end before it starts"
+                });
             }
             ErrorKind::BrokeDeclaration {
                 operation,

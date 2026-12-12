@@ -1406,6 +1406,11 @@ impl CodeIdentities {
                 number(&mut frame.out, bytes.len());
                 frame.out.extend_from_slice(bytes);
             }
+            Value::SteppedRange(range) => {
+                frame.out.push(b'G');
+                text(&mut frame.out, &range.by().to_string());
+                self.value(frame, &Value::Range(range.bounds.clone()));
+            }
             Value::Range(range) => {
                 frame.out.push(b'g');
                 for end in [&range.start, &range.end] {
@@ -1827,7 +1832,7 @@ impl CodeIdentities {
                 len,
             } => {
                 out.push(7);
-                self.value(frame, &Value::Range((**range).clone()));
+                self.value(frame, &(**range).clone().into_value());
                 frame.out.push(sequence_tag(*sequence));
                 number(&mut frame.out, *len);
             }

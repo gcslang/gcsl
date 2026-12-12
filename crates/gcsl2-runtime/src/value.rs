@@ -36,6 +36,8 @@ pub enum Value {
     List(List),
     /// A range of integers.
     Range(Range),
+    /// A range with a non-unit stride. See [`Value::range_parts`].
+    SteppedRange(Arc<crate::SteppedRange>),
     /// An object.
     Object(Object),
     /// A callable: a function or a lambda, with the values it captured.
@@ -1426,6 +1428,7 @@ impl Value {
             | Value::Bytes(_)
             | Value::List(_)
             | Value::Range(_)
+            | Value::SteppedRange(_)
             | Value::Object(_)
             | Value::Function(_)
             | Value::Marked(_)
@@ -1537,6 +1540,7 @@ pub(crate) fn write_shown(
             }
             Value::None => f.write_str("none")?,
             Value::Range(range) => write!(f, "{range}")?,
+            Value::SteppedRange(range) => write!(f, "{range}")?,
             Value::Function(function) => write!(f, "<fn {}>", function.name())?,
             Value::Type(ty) => write!(f, "{ty}")?,
             // As its host shows it.

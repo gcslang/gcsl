@@ -191,7 +191,9 @@ pub(crate) fn can_be_key(value: &Value) -> bool {
     let mut work = vec![value.clone()];
     while let Some(value) = work.pop() {
         match value {
-            Value::Range(_) | Value::Function(_) | Value::Type(_) => return false,
+            Value::Range(_) | Value::SteppedRange(_) | Value::Function(_) | Value::Type(_) => {
+                return false;
+            }
             Value::List(list) => {
                 let items = list.finished().unwrap_or(list.known());
                 work.extend(items.iter().map(|item| item.value().unwrap_or(Value::None)));
@@ -286,7 +288,7 @@ fn encode(value: &Value) -> Vec<u8> {
                     ));
                 }
                 // The checker guarantees these are never keys.
-                Value::Range(_) | Value::Function(_) | Value::Type(_) => {
+                Value::Range(_) | Value::SteppedRange(_) | Value::Function(_) | Value::Type(_) => {
                     made.push(tagged(b'?', &[]));
                 }
             },

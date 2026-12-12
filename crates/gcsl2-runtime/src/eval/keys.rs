@@ -295,9 +295,11 @@ impl Machine<'_> {
                 Value::Object(object) => {
                     pending.extend(object.fields().iter().filter_map(Lazy::value));
                 }
-                Value::Range(_) | Value::Function(_) | Value::Type(_) if !chain.is_empty() => {
+                Value::Range(_) | Value::SteppedRange(_) | Value::Function(_) | Value::Type(_)
+                    if !chain.is_empty() =>
+                {
                     let what = match part {
-                        Value::Range(_) => "a range",
+                        Value::Range(_) | Value::SteppedRange(_) => "a range",
                         Value::Function(_) => "a callable",
                         _ => "a type",
                     };

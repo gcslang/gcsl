@@ -37,15 +37,16 @@ impl Fold {
         node: &LoopNode,
         items: &Items,
     ) -> Option<Self> {
-        let Items::Range {
-            next,
-            end,
-            inclusive,
-        } = items
-        else {
+        let Items::Range(range) = items else {
             return None;
         };
-        let last = end.to_i64()?.checked_sub(i64::from(!inclusive))?;
+        if range.by().to_i64() != Some(1) {
+            return None;
+        }
+        let (next, end) = range.ends().ok()?;
+        let last = end
+            .to_i64()?
+            .checked_sub(i64::from(!range.bounds.inclusive))?;
         let items = next.to_i64()?..=last;
         let [exit] = node.exits.as_slice() else {
             return None;

@@ -321,6 +321,35 @@ primitives! {
     InspectPayload: "payload"(type_arg()) -> optional(type_arg()), &[], by_machine;
     /// Whether a trait implementation applies to a type.
     InspectImplements: "implements"(type_arg(), type_arg()) -> Bool, &[], by_machine;
+    /// A range with the given step, or none for zero.
+    RangeStep: "rangeStep"(Range, IntType) -> optional(Range), &[], |args| {
+        Ok(range(&args[0]).clone().stepped(integer(&args[1]).clone()).unwrap_or(Value::None))
+    };
+    /// The signed step of a range.
+    RangeStride: "rangeStride"(Range) -> IntType, &[], |args| {
+        Ok(Value::Int(args[0].range_parts().expect("a range").1.clone()))
+    };
+    /// The number of items, without iterating.
+    RangeLength: "rangeLength"(Range) -> IntType, &[], |args| {
+        Ok(Value::Int(Int::from_big(args[0].clone().into_range().count()?)?))
+    };
+    /// The item at a position counted from either end.
+    RangeGet: "rangeGet"(Range, IntType) -> optional(IntType), &[], |args| {
+        Ok(args[0].clone().into_range().get(integer(&args[1]))?.map_or(Value::None, Value::Int))
+    };
+    /// Membership by bounds and divisibility.
+    RangeContains: "rangeContains"(Range, IntType) -> Bool, &[], |args| {
+        Ok(Value::Bool(args[0].clone().into_range().contains(integer(&args[1]))?))
+    };
+    /// One step of a range used as an iterator.
+    RangeNext: "rangeNext"(Range) -> optional(RtType::Tuple([IntType, Range].into())), &[], |args| {
+        let mut range = args[0].clone().into_range();
+        range.ends()?;
+        Ok(match range.pop() {
+            None => Value::None,
+            Some(first) => Value::List(List::new([Lazy::done(Value::Int(first)), Lazy::done(range.into_value())])),
+        })
+    };
 }
 
 /// The objects of `value`, a list that [`keys_with`] made, or an empty one,
@@ -523,10 +552,7 @@ fn string(value: &Value) -> &str {
 }
 
 fn range(value: &Value) -> &crate::Range {
-    let Value::Range(range) = value.plain_ref() else {
-        unreachable!("a range")
-    };
-    range
+    value.range_parts().expect("a range").0
 }
 
 fn integer(value: &Value) -> &Int {

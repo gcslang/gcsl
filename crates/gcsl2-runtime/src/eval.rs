@@ -99,6 +99,8 @@ mod inspect_types;
 mod keys;
 mod lists;
 mod show;
+mod slices;
+pub(crate) use slices::SteppedSlice;
 mod testing;
 mod text;
 
@@ -552,11 +554,7 @@ enum Items {
         cursor: Cursor,
         positions: bool,
     },
-    Range {
-        next: Int,
-        end: Int,
-        inclusive: bool,
-    },
+    Range(crate::SteppedRange),
     String {
         text: Arc<str>,
         /// Where the next character starts, in bytes.
@@ -606,28 +604,10 @@ impl Items {
                 }
                 slots.push(item);
             }
-            Items::Range {
-                next,
-                end,
-                inclusive,
-            } => {
-                let more = if *inclusive {
-                    *next <= *end
-                } else {
-                    *next < *end
-                };
-                if !more {
+            Items::Range(range) => {
+                let Some(value) = range.pop() else {
                     return Ok(false);
-                }
-                let value = next.clone();
-                match next.add(&Int::from(1)) {
-                    Ok(following) => *next = following,
-                    // There is no larger integer, so this is the last.
-                    Err(_) => {
-                        *end = value.clone();
-                        *inclusive = false;
-                    }
-                }
+                };
                 slots.push(Lazy::done(Value::Int(value)));
             }
             Items::String { text, offset } => {
@@ -1757,7 +1737,7 @@ impl<'p> Machine<'p> {
                 self.tasks
                     .push(Task::Equal(Equal::new(vec![pair], false, by)));
             }
-            Task::LoopStart(id) => self.loop_start(id),
+            Task::LoopStart(id) => self.loop_start(id)?,
             Task::LoopNext(looping) => self.loop_next(looping),
             Task::LoopPulled(looping) => self.loop_pulled(looping),
             Task::Show(id) => self.show(id),
@@ -2067,8 +2047,7 @@ impl<'p> Machine<'p> {
         // compared there are a mistake, and not merely unequal: a value
         // would not equal itself.
         if !equal.projecting.is_empty()
-            && (matches!(left.plain_ref(), Value::Range(_))
-                || matches!(right.plain_ref(), Value::Range(_)))
+            && (left.range_parts().is_some() || right.range_parts().is_some())
             && let Some(by) = &equal.by
         {
             let kind = ErrorKind::InvalidArgument {
@@ -2291,7 +2270,7 @@ impl<'p> Machine<'p> {
     }
 
     /// Starts the loop node `id`.
-    fn loop_start(&mut self, id: NodeId) {
+    fn loop_start(&mut self, id: NodeId) -> Result<(), EvalError> {
         let NodeKind::Loop(node) = &self.code().node(id).kind else {
             unreachable!("only a loop starts");
         };
@@ -2310,11 +2289,13 @@ impl<'p> Machine<'p> {
                     cursor: Cursor::new(&list),
                     positions,
                 },
-                (Iterate::Range, Value::Range(range)) => Items::Range {
-                    next: range.start.expect("the checker guarantees a start"),
-                    end: range.end.expect("the checker guarantees an end"),
-                    inclusive: range.inclusive,
-                },
+                (Iterate::Range, value) => {
+                    let range = value.into_range();
+                    range
+                        .ends()
+                        .map_err(|kind| EvalError::new(kind, self.code().node(id).span))?;
+                    Items::Range(range)
+                }
                 (Iterate::String, Value::String(text)) => Items::String { text, offset: 0 },
                 (Iterate::Object { bind }, Value::Object(object)) => Items::Object {
                     object,
@@ -2336,7 +2317,8 @@ impl<'p> Machine<'p> {
             let initial = carried.pop().expect("one accumulator");
             let fails = self.code().body(node.body).slot_fails(plan.slot);
             carried.push(Lazy::fold(plan, initial, self.context.clone(), fails));
-            return self.loop_result(node, carried, Vec::new(), None);
+            self.loop_result(node, carried, Vec::new(), None);
+            return Ok(());
         }
         let outer = self
             .code()
@@ -2354,6 +2336,7 @@ impl<'p> Machine<'p> {
             collected: Vec::new(),
             returned: None,
         })));
+        Ok(())
     }
 
     /// Runs a loop's next iteration, or finishes it. An item that is pulled
@@ -3547,32 +3530,39 @@ impl<'p> Machine<'p> {
                 }
             }
             &NodeKind::Slice(sequence, source, range_node) => {
-                let Value::Range(range) = self.pop().plain() else {
-                    unreachable!("the checker guarantees a range");
-                };
+                let range = self.pop().into_range();
                 let base = self.pop().plain();
+                if range.by() != &Int::ONE {
+                    return self.stepped_slice(
+                        sequence,
+                        source,
+                        base,
+                        range,
+                        code.node(range_node).span,
+                    );
+                }
                 // A list whose length is not known has been reached as far
                 // as the slice takes: see `apply_waits`.
                 if let Value::List(list) = &base
                     && list.len().is_none()
                 {
-                    let start = range.start.as_ref().map_or(Some(0), |start| {
+                    let start = range.bounds.start.as_ref().map_or(Some(0), |start| {
                         start.to_i64().and_then(|start| usize::try_from(start).ok())
                     });
                     let start = start.expect("a bound from the end reaches the end");
-                    return Ok(Value::List(match &range.end {
+                    return Ok(Value::List(match &range.bounds.end {
                         None => lists::items_from(list, start),
                         Some(end) => {
                             let end = end
                                 .to_i64()
                                 .and_then(|end| usize::try_from(end).ok())
                                 .expect("a bound from the end reaches the end");
-                            list.reached_slice(start, end + usize::from(range.inclusive))
+                            list.reached_slice(start, end + usize::from(range.bounds.inclusive))
                         }
                     }));
                 }
                 let bounds = |len| {
-                    slice_bounds(&range, len).ok_or_else(|| {
+                    slice_bounds(&range.bounds, len).ok_or_else(|| {
                         EvalError::new(
                             ErrorKind::SliceOutOfRange {
                                 range: Box::new(range),
@@ -5255,12 +5245,13 @@ fn pulled_items(iterate: Iterate, value: Value, pull: Function) -> Items {
             cursor: Cursor::new(&list),
             positions,
         },
-        Value::Range(range) if !positions && range.start.is_some() && range.end.is_some() => {
-            Items::Range {
-                next: range.start.expect("checked above"),
-                end: range.end.expect("checked above"),
-                inclusive: range.inclusive,
-            }
+        Value::Range(_) | Value::SteppedRange(_)
+            if !positions
+                && value
+                    .range_parts()
+                    .is_some_and(|(r, _)| r.start.is_some() && r.end.is_some()) =>
+        {
+            Items::Range(value.into_range())
         }
         Value::String(text) if !positions => Items::String { text, offset: 0 },
         value => Items::Pull {
@@ -5454,7 +5445,7 @@ fn passes(program: &Program, test: &TypeTest, value: &Value) -> bool {
         | (TypeTest::String, Value::String(_))
         | (TypeTest::None, Value::None)
         | (TypeTest::List, Value::List(_))
-        | (TypeTest::Range, Value::Range(_))
+        | (TypeTest::Range, Value::Range(_) | Value::SteppedRange(_))
         | (TypeTest::Bytes, Value::Bytes(_))
         | (TypeTest::Object, Value::Object(_)) => true,
         // Only a value of the literal's own kind: `1` is not `1.0`.

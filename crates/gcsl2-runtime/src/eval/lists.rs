@@ -586,13 +586,13 @@ impl Machine<'_> {
         let top = self.values.len();
         let (list, target) = match &node.kind {
             NodeKind::Slice(Sequence::List, ..) => {
-                let (Value::List(list), Value::Range(range)) = (
+                let (Value::List(list), Some((range, by))) = (
                     self.values[top - 2].plain_ref(),
-                    self.values[top - 1].plain_ref(),
+                    self.values[top - 1].range_parts(),
                 ) else {
                     unreachable!("the checker guarantees a list and a range")
                 };
-                (list, slice_target(range))
+                (list, slice_target(range, by))
             }
             &NodeKind::HasLength { len, .. } => (top_list(&self.values), len),
             // A pattern of only a rest fits any list.
@@ -858,7 +858,7 @@ fn top_list(values: &[Value]) -> &List {
 /// position it takes, or the one before its start if it has no end, or
 /// the end of the list if a bound counts from there or the range is
 /// empty the wrong way round, so that its length is reported.
-fn slice_target(range: &Range) -> usize {
+pub(super) fn slice_target(range: &Range, by: &Int) -> usize {
     let bound = |value: &Option<Int>| match value {
         None => Some(None),
         Some(value) => value
@@ -870,8 +870,15 @@ fn slice_target(range: &Range) -> usize {
     let (Some(start), Some(end)) = (bound(&range.start), bound(&range.end)) else {
         return usize::MAX;
     };
+    if by.is_negative() {
+        return match start {
+            Some(first) if end.is_none_or(|last| last <= first) => first,
+            _ => usize::MAX,
+        };
+    }
     let start = start.unwrap_or(0);
     match end {
+        None if by != &Int::ONE => usize::MAX,
         None => start.saturating_sub(1),
         Some(end) => {
             let end = if range.inclusive {

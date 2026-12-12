@@ -49,6 +49,8 @@ impl From<i64> for Int {
     reason = "the operations can fail, so they cannot be the operator traits"
 )]
 impl Int {
+    pub(crate) const ONE: Self = Self(Repr::Small(1));
+
     /// The integer a finite float with no fractional part is.
     pub fn from_integral_f64(value: f64) -> Int {
         debug_assert!(
@@ -113,11 +115,11 @@ impl Int {
         }
     }
 
-    fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool {
         matches!(self.0, Repr::Small(0))
     }
 
-    fn is_negative(&self) -> bool {
+    pub(crate) fn is_negative(&self) -> bool {
         match &self.0 {
             Repr::Small(value) => *value < 0,
             Repr::Big(big) => big.is_negative(),

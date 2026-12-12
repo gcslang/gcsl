@@ -32,13 +32,20 @@ pub(super) fn at(args: &[Value]) -> Answer {
 
 pub(super) fn slice(args: &[Value]) -> Answer {
     let bytes = bytes(&args[0]);
-    Ok(
-        match crate::eval::slice_bounds(super::range(&args[1]), bytes.len()) {
-            Some((0, end)) if end == bytes.len() => made(bytes.clone()),
-            Some((start, end)) => made(&bytes[start..end]),
-            None => Value::None,
-        },
-    )
+    let (bounds, by) = args[1].range_parts().expect("a range");
+    if by != &crate::Int::ONE {
+        let Some(slice) = crate::eval::SteppedSlice::new(bounds, by, bytes.len()) else {
+            return Ok(Value::None);
+        };
+        return Ok(made(
+            slice.positions().map(|i| bytes[i]).collect::<Vec<_>>(),
+        ));
+    }
+    Ok(match crate::eval::slice_bounds(bounds, bytes.len()) {
+        Some((0, end)) if end == bytes.len() => made(bytes.clone()),
+        Some((start, end)) => made(&bytes[start..end]),
+        None => Value::None,
+    })
 }
 
 pub(super) fn join(args: &[Value]) -> Answer {

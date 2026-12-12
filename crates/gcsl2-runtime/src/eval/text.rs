@@ -124,6 +124,10 @@ impl Cursor {
         if from == 0 && to == self.len {
             return text;
         }
+        Arc::from(self.window(&text, from, to))
+    }
+
+    pub(super) fn window<'a>(&mut self, text: &'a str, from: usize, to: usize) -> &'a str {
         self.byte = if from >= self.scalar {
             let tail = &text[self.byte..];
             self.byte + boundary(tail, self.len - self.scalar, from - self.scalar)
@@ -133,7 +137,7 @@ impl Cursor {
         self.scalar = from;
         let rest = &text[self.byte..];
         let end = boundary(rest, self.len - from, to - from);
-        Arc::from(&rest[..end])
+        &rest[..end]
     }
 }
 

@@ -91,6 +91,65 @@ fn a_range_method_aborts_if_a_host_omits_its_bound() {
 }
 
 #[test]
+fn a_step_is_visible_to_hosts_and_part_of_the_range_identity() {
+    let bounds = gcsl2::Range {
+        start: Some(10.into()),
+        end: Some(0.into()),
+        inclusive: true,
+    };
+    assert!(bounds.clone().stepped(0.into()).is_none());
+    let given = bounds.clone().stepped((-2).into()).unwrap();
+    assert_eq!(given.range_parts(), Some((&bounds, &Int::from(-2))));
+    let mut bindings = Bindings::nothing();
+    bindings.operation("test:read", move |_: &OperationCall<'_>| {
+        Answer::Value(given.clone())
+    });
+    let program = program(Program::load_text(
+        load(bindings),
+        "input.gcsls",
+        "extern fn read(): Range\nlet r = 10..=0\n[r, r.step(1), r.step(-2), r.step(-3), read(), [...read()]]",
+    ));
+    let result = finished(&mut program.test_request(Want::Complete(program.root()))).unwrap();
+    let Some(View::List(items)) = result.view() else {
+        panic!("a list")
+    };
+    let identity = |i: usize| items[i].contents_identity().unwrap();
+    assert_eq!(identity(0), identity(1));
+    assert_ne!(identity(0), identity(2));
+    assert_ne!(identity(2), identity(3));
+    assert_eq!(identity(2), identity(4));
+    let Some(View::SteppedRange(range)) = items[2].view() else {
+        panic!("a stepped range")
+    };
+    assert_eq!(range.bounds, bounds);
+    assert_eq!(range.by(), &Int::from(-2));
+    let Some(View::List(values)) = items[5].view() else {
+        panic!("the items")
+    };
+    assert_eq!(values.len(), 6);
+}
+
+#[test]
+fn iterating_an_open_range_from_a_host_aborts_instead_of_panicking() {
+    let mut bindings = Bindings::nothing();
+    bindings.operation("test:read", |_: &OperationCall<'_>| {
+        Answer::Value(Value::Range(gcsl2::Range {
+            start: Some(3.into()),
+            end: None,
+            inclusive: false,
+        }))
+    });
+    let program = program(Program::load_text(
+        load(bindings),
+        "input.gcsls",
+        "extern fn read(): Range\nlet mut n = 0\nfor i in read() { n += i }\nn",
+    ));
+    let failure = finished(&mut program.test_request(Want::Complete(program.root()))).unwrap_err();
+    assert!(failure.is_abort());
+    assert_eq!(failure.diagnostic.message, "the range has no end");
+}
+
+#[test]
 fn a_static_value_is_computed_once_across_requests() {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();

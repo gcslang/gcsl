@@ -666,8 +666,14 @@ impl ValueIdentities {
                 recipe.hash.write(b"y");
                 recipe.text(bytes);
             }
-            Value::Range(range) => {
-                recipe.hash.write(b"r");
+            Value::Range(_) | Value::SteppedRange(_) => {
+                let (range, by) = value.range_parts().expect("a range");
+                if by == &Int::ONE {
+                    recipe.hash.write(b"r");
+                } else {
+                    recipe.hash.write(b"R");
+                    recipe.integer(by);
+                }
                 for end in [&range.start, &range.end] {
                     recipe.hash.write(&[u8::from(end.is_some())]);
                     if let Some(end) = end {

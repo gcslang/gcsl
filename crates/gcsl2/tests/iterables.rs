@@ -559,6 +559,75 @@ fn ranges_work_out_their_length_and_last_and_get_from_their_bounds() {
 }
 
 #[test]
+fn stepping_a_range_preserves_its_written_bounds_and_reaches_only_its_items() {
+    cases(&[
+        ("[...(0..10).step(3)]", "[0, 3, 6, 9]"),
+        ("[...(10..=0).step(-2)]", "[10, 8, 6, 4, 2, 0]"),
+        ("[...(10..0).step(-2)]", "[10, 8, 6, 4, 2]"),
+        ("[...(10..12).step(-1)]", "[]"),
+        ("[...(0..=0).step(-7)]", "[0]"),
+        ("(0..10).step(1)", "0..10"),
+        (
+            "let r = (7..=0).step(-2)\n[r.start(), r.end(), r.includesEnd(), r.len(), r.last(), r.last(n => n > 2), r.get(1), r.get(-2), r.get(-5), r.get(4)]",
+            "[7, 0, true, 4, 1, 3, 5, 3, none, none]",
+        ),
+        (
+            "let r = (7..=0).step(-2)\n[7 in r, 0 in r, 1 in r, -1 in r, 9 not in r, r.contains(4)]",
+            "[true, false, true, false, true, false]",
+        ),
+        (
+            "let r = (2..2).step(-1)\n[r.len(), r.get(0), r.last(), r.next()]",
+            "[0, none, none, none]",
+        ),
+        (
+            "fn read(xs: Iterator<Int>) { let [first, rest] = xs.next() ?? (abort \"empty\"); [first, ...rest] }\nread((10..2).step(-3))",
+            "[10, 7, 4]",
+        ),
+        (
+            "let mut total = 0\nfor i in (9..0).step(-2) { total += i }\ntotal",
+            "25",
+        ),
+        (
+            "try (1..10).step(0) catch err { else => err }",
+            r#"Error::InvalidArgument{ parameter = "by"; reason = "must not be zero" }"#,
+        ),
+    ]);
+}
+
+#[test]
+fn stepped_range_queries_do_not_walk_the_range_or_truncate_large_strides() {
+    cases(&[
+        (
+            "let r = (0..1000000000000).step(3)\n[r.len(), r.last(), r.get(-2), 999999999999 in r]",
+            "[333333333334, 999999999999, 999999999996, true]",
+        ),
+        (
+            "let n = 2 ** 100\nlet r = (n..=-n).step(-n)\n[r.len(), r.get(1), r.last() == -n, -n in r, 1 in r, [...r].len()]",
+            "[3, 0, true, true, false, 3]",
+        ),
+    ]);
+}
+
+#[test]
+fn stepped_slices_use_sequence_positions_and_leave_other_items_lazy() {
+    cases(&[
+        ("[0, 1 // 0, 2, 1 // 0, 4][(0..5).step(2)]", "[0, 2, 4]"),
+        ("[0, 1, 2, 3, 4][(-1..=0).step(-2)]", "[4, 2, 0]"),
+        (r#""aéπ猫🐦"[(4..0).step(-2)]"#, r#""🐦π""#),
+        (r#""aéπ猫🐦"[(0..=4).step(2)]"#, r#""aπ🐦""#),
+        (
+            r#""abcde".toBytes()[(4..=0).step(-2)].toText()"#,
+            r#""eca""#,
+        ),
+        ("[0, 1, 2][(0..3).step(2 ** 100)]", "[0]"),
+        (
+            "[0, 1, 2, 3, 4].filter(n => n < 4 or (abort \"tail\"))[(3..=1).step(-2)]",
+            "[3, 1]",
+        ),
+    ]);
+}
+
+#[test]
 fn threads_sharing_a_graph_test_each_item_of_a_take_while_once() {
     const THREADS: usize = 12;
     const ITEMS: usize = 2000;

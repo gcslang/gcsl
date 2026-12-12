@@ -544,7 +544,7 @@ impl Program {
             Value::String(_) => RtType::String,
             Value::Bytes(_) => RtType::Bytes,
             Value::None => RtType::None,
-            Value::Range(_) => RtType::Range,
+            Value::Range(_) | Value::SteppedRange(_) => RtType::Range,
             Value::Marked(marked) => self.marked_type(marked.mark().id()),
             Value::Extern(value) => self.marked_type(value.mark().id()),
             _ => RtType::Any,

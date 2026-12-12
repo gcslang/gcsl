@@ -14,7 +14,7 @@ use gcsl2_runtime::{
 use crate::program::{DeferredCall, ProgramData};
 use crate::{
     CallId, Diagnostic, ExternValue, Float, Identity, Int, Key, Mark, Mismatch, OperationInfo,
-    Order, Program, Range, RtType, Span, Value,
+    Order, Program, Range, RtType, Span, SteppedRange, Value,
 };
 
 /// How far to compute a value in a request.
@@ -905,6 +905,7 @@ impl Handle {
             Value::Bytes(value) => View::Bytes(value),
             Value::None => View::None,
             Value::Range(value) => View::Range(value),
+            Value::SteppedRange(value) => View::SteppedRange(value),
             // A list's own value includes how many items it has: one whose
             // end has not been reached is not computed yet, as a host sees
             // it. Looking at it reaches its end.
@@ -996,6 +997,8 @@ pub enum View {
     None,
     /// A range.
     Range(Range),
+    /// A range with a stride other than one.
+    SteppedRange(Arc<SteppedRange>),
     /// The items of a list.
     List(Vec<Handle>),
     /// The fields of an object, in order.
