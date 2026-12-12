@@ -1137,6 +1137,7 @@ impl Declared {
                     computation: computation.clone(),
                     externs: checker.extern_uses_of(Some(id)),
                     reads: checker.defs[id.0].reads.clone(),
+                    kind: checker.defs[id.0].kind.clone(),
                     once: reports.once.into_boxed_slice(),
                     defer: ids.len() == 1
                         && self.defs[id.0]
@@ -1797,6 +1798,9 @@ pub struct CheckedDefinition {
     /// The bindings from outside it that its body read, as
     /// `verify_reads` checks them where it is declared.
     reads: Vec<function::OuterRead>,
+    /// The resolved defkind and optional enum member of a definition a
+    /// host can list, retained when the definition is checked apart.
+    kind: Option<Arc<function::KindBody>>,
     /// Which of them a program reports once, by diagnostic index.
     once: Box<[(usize, reports::Once)]>,
     /// Whether callers can leave replay of this answer to the program.
@@ -1913,6 +1917,7 @@ impl Checker<'_> {
     /// `entry`, and lowers it: see [`Declared::check_program`].
     fn check_program(mut self, entry: UnitId, file: FileId) -> Checked {
         self.check_unit(entry);
+        let has_listed = self.check_listed_units();
         let typed = self.file_values.get(&file).cloned().unwrap_or(Typed::ERROR);
         self.check_standard_replacements();
         self.resolve_fields();
@@ -1940,6 +1945,11 @@ impl Checker<'_> {
         let has_errors = self.diagnostics.error_count() != 0;
         let program = match typed.node {
             Some(node) if !has_errors => {
+                let listed = if has_listed && !self.standard_host_only() {
+                    self.listed_definitions(entry)
+                } else {
+                    Box::default()
+                };
                 // Each definition taken from its answer is a fragment of
                 // the program, read through its global, which reads the
                 // definitions it took from theirs through the program's
@@ -1995,6 +2005,7 @@ impl Checker<'_> {
                 let inspected = self.modules.inspects().then(|| self.inspected_types());
                 operations = self.operation_places();
                 let mut program = self.builder.finish_linked(node, linked);
+                program.set_listed_definitions(listed);
                 if let Some((members, traits)) = inspected {
                     program.set_inspected_types(members, traits);
                 }

@@ -156,8 +156,10 @@ pub(crate) struct Def {
 /// what it gives.
 #[derive(Debug)]
 pub(crate) struct KindBody {
-    /// The kind's name.
+    /// The kind's name as written, including a keyed kind's member.
     pub(crate) name: Arc<str>,
+    /// The name on the `defkind` it resolves to.
+    pub(crate) declared: Arc<str>,
     /// The type of its body parameter, a callable of no arguments.
     pub(crate) ty: Arc<FnTy>,
     /// What a definition's body must give: the result of `ty`, with the
@@ -584,12 +586,14 @@ impl Checker<'_> {
     /// [`declare_definitions`](Self::declare_definitions) does, each in
     /// the file `files` pairs with it, if they are a unit's. A definition
     /// declared with `let` is not a field, and, at a unit's top level, is
-    /// private to its file.
+    /// private to its file. Returns whether the block declares any
+    /// definitions written with a kind.
     pub(crate) fn declare_definitions_in(
         &mut self,
         statements: &[Stmt],
         files: Option<&[gcsl2_diagnostics::FileId]>,
-    ) {
+    ) -> bool {
+        let mut kinded = false;
         let object = statements.iter().any(|statement| match statement {
             Stmt::Binding(binding) => {
                 binding.let_token().is_none()
@@ -628,6 +632,7 @@ impl Checker<'_> {
                     (def.definition(), DefForm::Kind)
                 }
                 Stmt::KindedDef(def) => {
+                    kinded = true;
                     if let Some(files) = files {
                         self.switch_file(files[index]);
                     }
@@ -841,6 +846,7 @@ impl Checker<'_> {
                 self.declare_name(name, binding, private);
             }
         }
+        kinded
     }
 
     /// What `def`, a definition written with its kind, is, from its head:

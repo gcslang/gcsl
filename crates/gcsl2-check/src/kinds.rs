@@ -22,7 +22,8 @@ use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
 use gcsl2_runtime::Value;
-use gcsl2_runtime::ir::NodeKind;
+use gcsl2_runtime::ir::{ListedDefinition, NodeKind};
+use gcsl2_runtime::types::RtType;
 use gcsl2_syntax::SyntaxToken;
 use gcsl2_syntax::ast::{FnDef, KindHead, KindedField, KindedName, kinded_key};
 use gcsl2_syntax::name;
@@ -30,13 +31,80 @@ use gcsl2_syntax::name;
 use crate::block::BindingId;
 use crate::expr::quoted;
 use crate::failure::GivenArg;
-use crate::function::{BodySyntax, DefForm, DefId, FunctionSpec, KindBody};
-use crate::module::Imported;
+use crate::function::{BodySyntax, DefForm, DefId, DefState, FunctionSpec, KindBody};
+use crate::module::{Imported, UnitId};
 use crate::suggest::similar;
 use crate::ty::{DeclId, FnTy};
 use crate::{Checker, Ty, Typed};
 
 impl Checker<'_> {
+    /// A file can import a defkind without otherwise needing the unit's
+    /// statements. The host can still ask for the definitions written
+    /// there. Give those units the same check as the entry unit, leaving
+    /// which main lines run to the ordinary file mention rules.
+    pub(crate) fn check_listed_units(&mut self) -> bool {
+        let mut found = false;
+        for (id, _) in self.modules.clone().units() {
+            if self.units[id.index()].kinded {
+                self.check_unit(id);
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Give a host an entry point into each top-level definition written
+    /// with a kind. Only declarations checked in this program can appear:
+    /// the table's added entries are local, and untouched declarations
+    /// include library code that no file uses.
+    pub(crate) fn listed_definitions(&mut self, entry: UnitId) -> Box<[ListedDefinition]> {
+        let mut ids: Vec<_> = self
+            .defs
+            .changed()
+            .filter_map(|(index, def)| {
+                (def.kind.is_some() && matches!(def.state, DefState::Checked { .. }))
+                    .then_some(index)
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .map(|index| {
+                let def = &self.defs[index];
+                let directory_file = def
+                    .unit()
+                    .filter(|&unit| self.modules.unit(unit).directory)
+                    .map(|_| def.file());
+                let in_entry = def.unit() == Some(entry);
+                let kind = def.kind.as_ref().expect("a kinded definition").clone();
+                let ty = Ty::Function(def.checked_type().expect("a checked definition"));
+                let kind_name = kind.declared.clone();
+                let kind_key = self
+                    .modules
+                    .unit_of(kind.param.file)
+                    .and_then(|unit| self.modules.module_name(unit))
+                    .map_or_else(
+                        || kind_name.clone(),
+                        |module| format!("{module}:{kind_name}").into(),
+                    );
+                // A checked answer can have its own type numbers. Resolve
+                // both types here, against the final program's table.
+                let params = HashMap::new();
+                ListedDefinition {
+                    global: self.def_global(DefId(index)),
+                    directory_file,
+                    in_entry,
+                    kind_key,
+                    kind_name,
+                    member: kind
+                        .member
+                        .as_ref()
+                        .and_then(|member| self.rt_type(member, &params)),
+                    ty: self.rt_type(&ty, &params).unwrap_or(RtType::AnyCallable),
+                }
+            })
+            .collect()
+    }
+
     /// What the kind of definition `id`, written as `syntax`, gives its
     /// definitions, if it is a definition written with its kind: found by
     /// the kind's name where the definition is declared, and checked, for
@@ -93,6 +161,7 @@ impl Checker<'_> {
             .map_or(span, |param| Span::new(file, param.syntax().text_range()));
         let found = Arc::new(KindBody {
             name: name.clone(),
+            declared: self.def_name(kind),
             ty: body,
             gives,
             param,

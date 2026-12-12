@@ -513,6 +513,8 @@ pub(crate) struct UnitState {
     pub(crate) bound: Arc<std::sync::OnceLock<HashSet<Arc<str>>>>,
     /// The statement order and names read, shared with the loader.
     pub(crate) declarations: Arc<Declarations>,
+    /// Whether the unit itself declares a definition a host can list.
+    pub(crate) kinded: bool,
     /// The guards at its top level, which run before its object is given,
     /// once it is checked.
     pub(crate) guards: Vec<SlotAt>,
@@ -1953,6 +1955,7 @@ impl Checker<'_> {
                 declared: Arc::new(declared),
                 bound: Arc::default(),
                 declarations: found.clone(),
+                kinded: false,
                 guards: Vec::new(),
                 exports: Vec::new(),
             });
@@ -1992,7 +1995,7 @@ impl Checker<'_> {
             let (files, statements): (Vec<FileId>, Vec<Stmt>) =
                 all_statements[id.index()].iter().cloned().unzip();
             let types = self.declare_type_names(&statements, Some(&files));
-            self.declare_definitions_in(&statements, Some(&files));
+            self.units[id.index()].kinded = self.declare_definitions_in(&statements, Some(&files));
             pending.push((id, types));
             self.builder.reopen_only(open);
             self.leave_chain(entered);

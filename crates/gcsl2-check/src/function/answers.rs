@@ -146,6 +146,7 @@ impl Checker<'_> {
         self.log_def(id);
         let def = &mut self.defs[id.0];
         def.state = state;
+        def.kind = answer.kind.clone();
         def.reads = answer.reads.clone();
         if let Some(defaults) = &answer.defaults {
             self.property_defaults.insert(id, defaults.clone());

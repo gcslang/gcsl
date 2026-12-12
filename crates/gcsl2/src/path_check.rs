@@ -97,6 +97,40 @@ pub(crate) fn compare_run(
         "path check: a run's program is built one way and not the other"
     );
     if let (Some(first), Some(second)) = (&checked.program, &other.program) {
+        if !first.listed_definitions().is_empty() || !second.listed_definitions().is_empty() {
+            // Globals and type numbers belong to one linking. Compare the
+            // declarations and the actual closures they lead to instead.
+            let entries = |program: &gcsl2_runtime::ir::Program| {
+                let graph = std::sync::Arc::new(gcsl2_runtime::Graph::new(program.clone()));
+                program
+                    .listed_definitions()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, def)| {
+                        let Some(gcsl2_runtime::Value::Function(function)) =
+                            graph.definition_entry(index).value()
+                        else {
+                            panic!("path check: a definition must be callable")
+                        };
+                        (
+                            def.in_entry,
+                            def.directory_file,
+                            def.kind_key.clone(),
+                            def.kind_name.clone(),
+                            def.member.as_ref().map(ToString::to_string),
+                            def.ty.to_string(),
+                            function.name().to_owned(),
+                            program.body(function.body()).definition(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                entries(first),
+                entries(second),
+                "path check: host definitions differ"
+            );
+        }
         let outcome = |program: &gcsl2_runtime::ir::Program| {
             gcsl2_runtime::evaluate(program.clone())
                 .map(|value| value.to_string())
