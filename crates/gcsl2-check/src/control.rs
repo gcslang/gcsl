@@ -29,8 +29,9 @@ use gcsl2_runtime::ir::{
     ArmTest, BodyId, Exit, ExitKind, Iterate, LoopNode, NodeId, NodeKind, Slot, SlotRef,
 };
 use gcsl2_runtime::{Int, Value};
-use gcsl2_syntax::SyntaxNode;
-use gcsl2_syntax::ast::{BlockExpr, Expr, ForExpr, MatchArm, MatchExpr, Pattern, Stmt, WhileExpr};
+use gcsl2_syntax::ast::{BlockExpr, Expr, ForExpr, MatchArm, MatchExpr, Pattern, WhileExpr};
+use gcsl2_syntax::green::GreenRef;
+use gcsl2_syntax::{SyntaxKind, SyntaxNode};
 
 use crate::block::{Assigned, BindingId, Version, join_assigned};
 use crate::expr::quoted;
@@ -904,19 +905,21 @@ impl Checker<'_> {
     /// names one carries its state too.
     pub(crate) fn assigned_in(&self, nodes: &[&SyntaxNode]) -> Vec<BindingId> {
         let mut carried: Vec<BindingId> = Vec::new();
-        for node in nodes.iter().flat_map(|node| node.descendants()) {
-            if let Some(Stmt::Assignment(assignment)) = Stmt::cast(node.clone()) {
-                if let Some(name) = assignment.target().and_then(|target| target.text())
-                    && let Some((id, _)) = self.scopes.lookup(&name)
+        for node in nodes
+            .iter()
+            .flat_map(|node| GreenRef::of(node).descendants())
+        {
+            if let Some(name) = node.assignment_target() {
+                if let Some((id, _)) = self.scopes.lookup(name)
                     && self.scopes.bindings[id.0].mut_range.is_some()
                 {
                     carried.push(id);
                 }
                 continue;
             }
-            if let Some(Expr::Name(name)) = Expr::cast(node)
-                && let Some(text) = name.text()
-                && let Some((id, _)) = self.scopes.lookup(&text)
+            if node.kind() == SyntaxKind::NameRef
+                && let Some(text) = node.name()
+                && let Some((id, _)) = self.scopes.lookup(text)
                 && let Some(state) = self.scopes.bindings[id.0].call_only
             {
                 carried.push(state);

@@ -57,6 +57,18 @@ impl<'a> GreenRef<'a> {
         })
     }
 
+    /// The first direct name reference on an assignment, as
+    /// [`crate::ast::Assignment::target`] reads it.
+    pub fn assignment_target(self) -> Option<&'a str> {
+        if self.kind() != SyntaxKind::Assignment {
+            return None;
+        }
+        self.children_with_field_names()
+            .find(|(child, _)| child.kind() == SyntaxKind::NameRef)?
+            .0
+            .name()
+    }
+
     /// The name held by a `Name` or `NameRef` node, without backticks.
     pub fn name(self) -> Option<&'a str> {
         let (kind, text) = self.first_token()?;
@@ -133,6 +145,32 @@ mod tests {
                     .map(|(child, field)| (child.kind(), field))
                     .collect();
                 assert_eq!(syntax, green, "{parent}");
+            }
+        }
+    }
+
+    #[test]
+    fn assignment_targets_match_typed_syntax_including_recovery() {
+        use crate::ast::Stmt;
+        for text in [
+            "x := y; x += x; `a.b` *= other.value",
+            "fn f() { while true { x += g(x) } }",
+            "x := ; y += \n`a b` := (\nfield.",
+        ] {
+            let parsed = parse(FileId::from_index(0), text);
+            let root = parsed.syntax();
+            for node in root.descendants() {
+                let target = match Stmt::cast(node.clone()) {
+                    Some(Stmt::Assignment(assignment)) => {
+                        assignment.target().and_then(|name| name.text())
+                    }
+                    _ => None,
+                };
+                assert_eq!(
+                    GreenRef::of(&node).assignment_target(),
+                    target.as_deref(),
+                    "{node}"
+                );
             }
         }
     }

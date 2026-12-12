@@ -115,6 +115,7 @@ use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, FileId, Span, TextRange};
 use gcsl2_syntax::ast::{Expr, Import, ImportPath, Stmt};
+use gcsl2_syntax::green::GreenRef;
 use gcsl2_syntax::{Parse, SyntaxKind, SyntaxNode};
 
 use crate::block::{BindingId, BindingInfo, Scope};
@@ -678,7 +679,8 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
             .iter()
             .filter(|stmt| reads_at_top_level(stmt))
             .flat_map(|stmt| name_references(stmt.syntax()))
-            .filter(|name| seen.insert(name.clone()))
+            .filter(|&name| seen.insert(name))
+            .map(Arc::from)
             .collect();
         return (
             (0..place(statements.len()))
@@ -693,7 +695,10 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
     let mut callers: HashMap<Arc<str>, Vec<Arc<str>>> = HashMap::new();
     let mut record = |name: Arc<str>, syntax: &SyntaxNode| {
         for read in name_references(syntax) {
-            callers.entry(read).or_default().push(name.clone());
+            callers
+                .entry(Arc::from(read))
+                .or_default()
+                .push(name.clone());
         }
     };
     for (_, statements) in files {
@@ -749,7 +754,7 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
     }
     // The names the statements that are not definitions read, each once.
     let mut read: Vec<Arc<str>> = Vec::new();
-    let mut read_set: HashSet<Arc<str>> = HashSet::new();
+    let mut read_set = HashSet::new();
     // What each statement needs first, from other files.
     let needs: Vec<Vec<Vec<(usize, usize)>>> = files
         .iter()
@@ -761,10 +766,10 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
                     let top_level = reads_at_top_level(statement);
                     let mut needs = HashSet::new();
                     for name in name_references(statement.syntax()) {
-                        if top_level && read_set.insert(name.clone()) {
-                            read.push(name.clone());
+                        if top_level && read_set.insert(name) {
+                            read.push(Arc::from(name));
                         }
-                        if let Some(places) = requires.get(&name) {
+                        if let Some(places) = requires.get(name) {
                             needs
                                 .extend(places.iter().copied().filter(|&(other, _)| other != file));
                         }
@@ -1007,19 +1012,15 @@ fn reads_at_top_level(statement: &Stmt) -> bool {
 }
 
 /// Each name used in an expression or type, in source order.
-fn name_references(node: &SyntaxNode) -> impl Iterator<Item = Arc<str>> + '_ {
-    node.descendants()
+fn name_references(node: &SyntaxNode) -> impl Iterator<Item = &str> {
+    GreenRef::of(node)
+        .descendants()
         .filter(|node| node.kind() == SyntaxKind::NameRef)
-        .filter_map(|node| {
-            let token = node.first_token()?;
-            gcsl2_syntax::name::text(token.kind(), token.text())
-                .ok()
-                .map(Into::into)
-        })
+        .filter_map(GreenRef::name)
 }
 
 fn names_read(node: &SyntaxNode) -> HashSet<Arc<str>> {
-    name_references(node).collect()
+    name_references(node).map(Arc::from).collect()
 }
 
 /// Each file's last statement in checking order, and whether it declares
@@ -1657,10 +1658,8 @@ impl Checker<'_> {
             }
             // Assigning anywhere in the statement can change a binding,
             // as can a guard that narrows any of the names it reads.
-            for node in statement.syntax().descendants() {
-                if let Some(Stmt::Assignment(assignment)) = Stmt::cast(node)
-                    && let Some(target) = assignment.target().and_then(|name| name.text())
-                {
+            for node in GreenRef::of(statement.syntax()).descendants() {
+                if let Some(target) = node.assignment_target() {
                     syntax.changed.insert(target.into());
                 }
             }
