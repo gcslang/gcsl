@@ -1139,6 +1139,28 @@ fn type_tests_inspect_the_listed_keys_even_without_named_fields() {
 }
 
 #[test]
+fn scalar_alias_unions_keep_integer_choices_and_strip_marks_as_usual() {
+    values(&[
+        (
+            "type Base<T> = T | String\ntype Mixed = Base<Int> | Base<Float>\nfn takes(x: Mixed) { [x is Int, x is Float] }\n[takes(1), takes(1.5)]",
+            "[[true, false], [false, true]]",
+        ),
+        (
+            "type Base<T> = T | String\ntype Mixed = Base<Float> | Base<Float>\nfn takes(x: Mixed) { [x is Int, x is Float] }\ntakes(1)",
+            "[false, true]",
+        ),
+        (
+            "type Base<T> = T | String\ntype Mixed = Base<Int> | Base<Float>\ntype Count = distinct Int\nfn takes(x: Mixed) { [x is Count, x is Int] }\ntakes(Count{ 1 })",
+            "[false, true]",
+        ),
+        (
+            "type Base<T> = T | String\ntype Mixed = Base<List<Float>> | Base<List<Float>>\nfn takes(x: Mixed) { if x is String { false } else { x[0] is Float } }\ntakes([1])",
+            "true",
+        ),
+    ]);
+}
+
+#[test]
 fn repeated_alias_tests_keep_the_first_success_and_check_later_arguments() {
     values(&[
         (

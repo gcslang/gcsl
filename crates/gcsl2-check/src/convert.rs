@@ -11,7 +11,7 @@
 //! without forcing fields and omit unnecessary conversions.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use gcsl2_runtime::ir::Coercion;
@@ -269,25 +269,49 @@ pub(crate) fn loses_mark(source: &Ty, target: &Ty) -> bool {
 /// mention, even on a field of a record or an item of a list. Giving
 /// that value a plain type drops the mark. A trait, in contrast, keeps
 /// its implementations as they are, even if its meaning is a built-in.
-fn plain_payload(target: &Ty) -> bool {
-    match target {
-        Ty::Named(named)
-            if matches!(named.def.kind, crate::DefKind::Alias) && !named.def.is_recursive() =>
-        {
-            plain_payload(named.payload())
+#[derive(Default)]
+struct PlainPayload {
+    integers: bool,
+    floats: bool,
+    sequences: bool,
+}
+
+impl PlainPayload {
+    fn of(target: &Ty) -> Option<Self> {
+        let mut plain = Self::default();
+        plain.visit(target, &mut HashSet::new()).then_some(plain)
+    }
+
+    fn visit(&mut self, ty: &Ty, seen: &mut HashSet<SharedType>) -> bool {
+        match ty {
+            Ty::Named(named)
+                if matches!(named.def.kind, crate::DefKind::Alias) && !named.def.is_recursive() =>
+            {
+                if let Some(key) = SharedType::for_conversion(ty)
+                    && !seen.insert(key)
+                {
+                    return true;
+                }
+                return self.visit(named.payload(), seen);
+            }
+            Ty::Union(members) => return members.iter().all(|ty| self.visit(ty, seen)),
+            Ty::Int => self.integers = true,
+            Ty::Float => self.floats = true,
+            Ty::Tuple(_) | Ty::List(_) => self.sequences = true,
+            Ty::Bool | Ty::String | Ty::Bytes | Ty::Range | Ty::None | Ty::Literal(_) => {}
+            _ => return false,
         }
-        Ty::Union(members) => members.iter().all(plain_payload),
-        Ty::Int
-        | Ty::Float
-        | Ty::Bool
-        | Ty::String
-        | Ty::Bytes
-        | Ty::Range
-        | Ty::None
-        | Ty::Literal(_)
-        | Ty::Tuple(_)
-        | Ty::List(_) => true,
-        _ => false,
+        true
+    }
+
+    /// A union of aliases can describe exponentially many alternatives.
+    /// Skip building the list when no alternative needs a conversion.
+    /// A float needs one only if the union cannot take integers as is.
+    fn scalar_identity(target: &Ty) -> bool {
+        matches!(target.unfold(), Ty::Union(members)
+            if members.iter().any(|ty| matches!(ty, Ty::Named(named) if named.def.is_alias())))
+            && Self::of(target)
+                .is_some_and(|plain| !plain.sequences && (!plain.floats || plain.integers))
     }
 }
 
@@ -363,7 +387,7 @@ impl Checker<'_> {
             && (loses_mark(source, target)
                 || (inner.is_none()
                     && (plans.through_bound || matches!(source.unfold(), Ty::Var(_)))
-                    && plain_payload(target)))
+                    && PlainPayload::of(target).is_some()))
         {
             Coercion::Plain(inner.map(Arc::new))
         } else {
@@ -456,6 +480,9 @@ impl Checker<'_> {
         // A distinct type's value, or a type parameter's, converts as its
         // payload or its bound does, and a value given another type loses
         // its mark with the fields it loses.
+        if PlainPayload::scalar_identity(target) {
+            return None;
+        }
         if strip
             && matches!(source.unfold(), Ty::Var(_))
             && target
@@ -907,6 +934,9 @@ impl Checker<'_> {
                 if let Some(plan) = group.as_ref().and_then(|key| aliases.groups.get(key)) {
                     return plan.clone();
                 }
+                if PlainPayload::scalar_identity(ty) {
+                    return None;
+                }
                 let takes_ints = Ty::Int.fits(ty);
                 let members = projection_members(members);
                 let members = list_choices(&members, None);
@@ -1017,6 +1047,32 @@ mod tests {
         let list = applied(Ty::List(item.clone()));
         let ty = applied(Ty::Type(item));
         assert!(AppliedAlias::of(&list) != AppliedAlias::of(&ty));
+    }
+
+    #[test]
+    fn plain_scalar_unions_skip_only_conversion_free_alternatives() {
+        let repeated = |first| {
+            let def = declaration(Ty::written_union([first, Ty::String]));
+            Ty::written_union([alias(&def), alias(&def)])
+        };
+        let mixed = repeated(Ty::written_union([Ty::Int, Ty::Float]));
+        let floats = repeated(Ty::Float);
+        let mut checker = checker();
+        assert!(PlainPayload::scalar_identity(&mixed));
+        assert!(checker.full_coercion(&mixed).is_none());
+        assert!(!PlainPayload::scalar_identity(&floats));
+        // A single Float also strips the mark from non-integers. A
+        // union of Float conversions leaves other values alone.
+        let Some(Coercion::Union(choices)) = checker.full_coercion(&floats) else {
+            panic!("a union of float conversions")
+        };
+        assert_eq!(choices.len(), 2);
+        assert!(!PlainPayload::scalar_identity(&repeated(Ty::List(
+            Arc::new(Ty::Float)
+        ))));
+        assert!(!PlainPayload::scalar_identity(
+            &repeated(Ty::empty_object())
+        ));
     }
 
     #[test]
