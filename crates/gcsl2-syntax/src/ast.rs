@@ -3,6 +3,7 @@
 //! Each type wraps a node of one kind and reads its parts. A part can be
 //! missing when the source has an error, so accessors return `Option`.
 
+use crate::green::GreenRef;
 use crate::name::text as name_text;
 use crate::{SyntaxKind, SyntaxNode, SyntaxToken};
 
@@ -227,7 +228,7 @@ impl ExprStmt {
 
     /// Whether the statement holds a syntax error, already reported.
     pub fn has_error(&self) -> bool {
-        self.0
+        GreenRef::borrowed(&self.0.green())
             .descendants()
             .any(|node| node.kind() == SyntaxKind::Error)
     }
@@ -254,7 +255,9 @@ impl Name {
 
     /// The name, without backticks, or `None` if it is malformed.
     pub fn text(&self) -> Option<String> {
-        token_name(&self.token())
+        GreenRef::borrowed(&self.0.green())
+            .name()
+            .map(str::to_owned)
     }
 }
 
@@ -278,7 +281,9 @@ impl NameRef {
 
     /// The name, without backticks, or `None` if it is malformed.
     pub fn text(&self) -> Option<String> {
-        token_name(&self.token())
+        GreenRef::borrowed(&self.0.green())
+            .name()
+            .map(str::to_owned)
     }
 }
 

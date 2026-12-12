@@ -16,6 +16,12 @@ use crate::{Lang, SyntaxKind, SyntaxNode};
 pub struct GreenRef<'a>(&'a GreenNodeData);
 
 impl<'a> GreenRef<'a> {
+    /// A view over borrowed green data, including the temporary copy
+    /// returned for a mutable syntax tree.
+    pub(crate) fn borrowed(green: &'a GreenNodeData) -> Self {
+        Self(green)
+    }
+
     /// The green node under `node`.
     pub fn of(node: &'a SyntaxNode) -> Self {
         match node.green() {
@@ -146,6 +152,34 @@ mod tests {
                     .collect();
                 assert_eq!(syntax, green, "{parent}");
             }
+        }
+    }
+
+    #[test]
+    fn name_text_and_errors_agree_with_cursors_on_mutable_trees_too() {
+        use crate::ast::{Expr, Name, Stmt};
+        let parsed = parse(
+            FileId::from_index(0),
+            "let `type` = 1\nprint(`type`)\n( + )",
+        );
+        let tree = parsed.syntax();
+        for root in [tree.clone(), tree.clone_for_update()] {
+            let mut found = Vec::new();
+            for node in root.descendants() {
+                if let Some(name) = Name::cast(node.clone()) {
+                    found.push(name.text().unwrap());
+                }
+                if let Some(Expr::Name(name)) = Expr::cast(node.clone()) {
+                    found.push(name.text().unwrap());
+                }
+                if let Some(Stmt::Expr(expr)) = Stmt::cast(node.clone()) {
+                    assert_eq!(
+                        expr.has_error(),
+                        node.descendants().any(|n| n.kind() == SyntaxKind::Error)
+                    );
+                }
+            }
+            assert_eq!(found, ["type", "print", "type"]);
         }
     }
 
