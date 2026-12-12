@@ -111,6 +111,16 @@ let copy: typeof config = { jobs = 4; extra = true }
 [typeof config, copy]    # [{ jobs: 4 }, { jobs = 4 }]
 ```
 
+GCSL 2 checks the operand of `typeof` without running it. For example,
+the declaration below uses the result type of `fail`. It gives `x` the
+type `Int` without making the call or throwing an error.
+
+```gcsl
+fn fail() -> Int { throw "oops" }
+let x: typeof fail() = 1
+x    # 1
+```
+
 A binding whose value is a type known before the program runs can be
 written where a type is expected too: after `let T = Int`, `let x: T = 3`
 declares an `Int`.
