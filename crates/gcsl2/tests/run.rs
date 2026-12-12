@@ -2057,6 +2057,46 @@ fn filters_and_conditions_narrow_types() {
 }
 
 #[test]
+fn arithmetic_reductions_preserve_bounds_promotion_and_failure_order() {
+    programs(&[
+        (
+            "let mut n = 9\nfor i in 4..4 { n += 10 // (i - 4) }\nn",
+            "9",
+        ),
+        ("let mut n = 0\nfor i in 4..=4 { n += i }\nn", "4"),
+        (
+            "let mut n = 0\nfor i in 9223372036854775806..=9223372036854775807 { n += i }\nn",
+            "18446744073709551613",
+        ),
+        (
+            "let mut n = 0\nfor i in 9223372036854775807..=9223372036854775808 { n += i }\nn",
+            "18446744073709551615",
+        ),
+        (
+            "let mut n = 1\nfor i in 1..=25 { n *= i }\nn",
+            "15511210043330985984000000",
+        ),
+        ("let mut n = 0\nfor i in -5..=5 { n += i % 3 }\nn", "12"),
+        (
+            "try { let mut n = 0; for i in 0..10 { n += 1 // (i - 4) }; n } catch 99",
+            "99",
+        ),
+    ]);
+    let seed = failure("let mut n = 1 // 0\nfor i in 0..8 { n += 1 // i }\nn");
+    assert!(seed.contains("input:1:18"), "{seed}");
+    let early = failure("let mut n = 0\nfor i in 0..8 { n += 1 // (i - 2) }\nn");
+    assert!(
+        early.contains("input:2:28") && early.contains("input:2:17"),
+        "{early}"
+    );
+    let last = failure("let mut n = 0\nfor i in 0..3 { n += 1 // (i - 2) }\nn");
+    assert!(
+        last.contains("input:2:28") && !last.contains("input:2:17"),
+        "{last}"
+    );
+}
+
+#[test]
 fn long_loops_do_not_overflow_the_stack() {
     // Each iteration's value refers to the one before, so computing the
     // last computes a chain as long as the loop.

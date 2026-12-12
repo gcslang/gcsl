@@ -1045,6 +1045,32 @@ fn a_host_that_answers_nothing_can_look_at_pure_fields() {
 }
 
 #[test]
+fn a_range_reduction_waits_for_its_seed_only_when_the_result_is_read() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let text =
+        "extern fn read(): Int\nlet mut n = read()\nfor i in -2..=100 { n += i * i }\n[n, 7]";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let list = finished(&mut program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::List(items)) = list.view() else {
+        panic!()
+    };
+    assert_eq!(
+        integer(&finished(&mut program.test_request(Want::Look(items[1].clone()))).unwrap()),
+        7
+    );
+    let mut request = program.test_request(Want::Look(items[0].clone()));
+    let demands = waiting(&mut request);
+    assert_eq!(demands.len(), 1);
+    assert_eq!(items[0].depends_on(), [demands[0].call]);
+    // Another request can resume this work after the original goes away.
+    drop(request);
+    demands[0].take_fulfil().unwrap().value(int(42));
+    let result = finished(&mut program.test_request(Want::Look(items[0].clone()))).unwrap();
+    assert_eq!(integer(&result), 338_397);
+}
+
+#[test]
 fn defer_all_reports_the_calls_found_by_a_complete_request() {
     let mut bindings = Bindings::new();
     bindings.defer_all();
