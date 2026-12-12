@@ -159,10 +159,11 @@ impl Checker<'_> {
             Some(other) => return self.not_built(other.syntax(), "types given to this"),
             None => return Typed::ERROR,
         };
+        let name_span = self.span(name.syntax());
         let is_type = name
             .text()
-            .and_then(|text| self.scopes.lookup(&text))
-            .is_some_and(|(id, _)| self.scopes.bindings[id.0].ty_binding.is_some());
+            .and_then(|text| self.resolve_type_name(&text, name_span, false))
+            .is_some_and(|(_, id)| self.scopes.bindings[id.0].ty_binding.is_some());
         if is_type {
             return match self.applied_type(&name, &expr.args(), span, true) {
                 Some(ty) => self.type_value(&ty, span),

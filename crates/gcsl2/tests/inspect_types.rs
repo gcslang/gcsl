@@ -109,15 +109,15 @@ fn linked_answers_share_their_impl_heads() {
             "import Source from source
 type Box<T> = distinct { value: T }
 impl<T> Source<T> for Box<T> { fn first(): T { this.value } }
-fn boxed() { Box<Int> }",
+fn pass<T>(x: T) { x }",
         )
         .with_file(
             "/proj/main.gcsl",
             "import \"inspect\"
 import Source from source
-import more
-let item = more.boxed()
-[inspect.implements(item, type Source<Int>), inspect.implements(item, type Source<Bool>)]",
+import Box, pass from more
+let item = pass<Type>(Box<Int>)
+[inspect.implements(item, Source<Int>), inspect.implements(item, type Source<Bool>)]",
         );
     check_files(files, "[true, false]");
 }

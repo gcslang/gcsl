@@ -787,22 +787,38 @@ impl Checker<'_> {
     pub(crate) fn type_name(&mut self, name: &NameRef, report: bool) -> Option<Ty> {
         let text = name.text()?;
         let span = self.span(name.syntax());
-        let found = self.scopes.lookup(&text);
-        let Some((id, _)) = self.host_prelude_lookup(&text, found, false) else {
+        let (named, id) = self.resolve_type_name(&text, span, report)?;
+        self.record_type_read(named, id, span);
+        self.binding_type(id, &text, span, report)
+    }
+
+    /// The binding as written and the declaration it names. A generic
+    /// expression must distinguish a type from a function at the declaration,
+    /// before recording a read or deciding how to check its arguments.
+    pub(crate) fn resolve_type_name(
+        &mut self,
+        text: &str,
+        span: Span,
+        report: bool,
+    ) -> Option<(BindingId, BindingId)> {
+        let found = self.scopes.lookup(text);
+        let Some((named, _)) = self.host_prelude_lookup(text, found, false) else {
             if report {
-                self.unknown_type(&text, span);
+                self.unknown_type(text, span);
             }
             return None;
         };
-        let named = id;
-        let id = self.imported_type_binding(id, &text, span, report)?;
+        let id = self.imported_type_binding(named, text, span, report)?;
+        Some((named, id))
+    }
+
+    fn record_type_read(&mut self, named: BindingId, id: BindingId, span: Span) {
         if self.recorder.is_some() {
             self.note_occurrence(span, id, crate::facts::Access::Read);
             if named != id {
                 self.note_imported_use(span, named);
             }
         }
-        self.binding_type(id, &text, span, report)
     }
 
     /// The binding an import binding `id`, named `name` and used as a type
@@ -1054,21 +1070,8 @@ impl Checker<'_> {
     ) -> Option<Ty> {
         let text = name.text()?;
         let name_span = self.span(name.syntax());
-        let found = self.scopes.lookup(&text);
-        let Some((id, _)) = self.host_prelude_lookup(&text, found, false) else {
-            if report {
-                self.unknown_type(&text, name_span);
-            }
-            return None;
-        };
-        let named = id;
-        let id = self.imported_type_binding(id, &text, name_span, report)?;
-        if self.recorder.is_some() {
-            self.note_occurrence(name_span, id, crate::facts::Access::Read);
-            if named != id {
-                self.note_imported_use(name_span, named);
-            }
-        }
+        let (named, id) = self.resolve_type_name(&text, name_span, report)?;
+        self.record_type_read(named, id, name_span);
         self.scopes.bindings[id.0].read = true;
         let binding = self.scopes.bindings[id.0].ty_binding.clone();
         let wanted = match &binding {
