@@ -663,14 +663,17 @@ impl Checker<'_> {
         };
         let (Some(kind), Some(name)) = (expr.kind().and_then(|kind| kind.text()), expr.name())
         else {
-            self.expr(&object_expr);
+            let object = self.expr(&object_expr);
+            self.note_receiver(&object_expr, &object.ty, false);
             return Typed::ERROR;
         };
         let key = kinded_key(&kind, &name);
         if let Some(unit) = self.imported_unit(&object_expr) {
+            self.note_receiver(&object_expr, &Ty::Error, false);
             return self.unit_member(unit, &key, span);
         }
         let object = self.expr(&object_expr);
+        self.note_receiver(&object_expr, &object.ty, false);
         if object.ty == Ty::Error {
             return Typed::ERROR;
         }
@@ -706,6 +709,7 @@ impl Checker<'_> {
             self.report(diagnostic);
             return Typed::ERROR;
         };
+        self.note_field(span, &object.ty, &key, crate::facts::Access::Read);
         let Some(node) = object.node else {
             return Typed { node: None, ty };
         };

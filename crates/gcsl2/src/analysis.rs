@@ -318,9 +318,50 @@ impl Analysis {
             calls: BTreeMap::new(),
             tables: crate::completion::Tables::new(&all, &id),
         };
+        analysis.kind_uses(&all);
         analysis.merge_calls(&all);
         analysis.unattached_properties(&facts.declared);
         analysis
+    }
+
+    /// `test@boots` does not require `test` in the caller's scope.
+    /// Follow the definition to its head, where the checker resolved the
+    /// kind. A local kind with the same spelling need not be that kind.
+    fn kind_uses(&mut self, all: &[&Facts]) {
+        let mut added = BTreeMap::<FileId, Vec<Occurrence>>::new();
+        for usage in all.iter().flat_map(|facts| &facts.kinds) {
+            let Some(value) = self.occurrence(usage.name) else {
+                continue;
+            };
+            let Some(head) = self.symbol(self.definition(value.symbol)).kind() else {
+                continue;
+            };
+            let mut record = |span: Span, at| {
+                if let Some(found) = self.occurrence_at(head.file, at)
+                    && head.range.contains_range(found.span.range)
+                {
+                    added.entry(span.file).or_default().push(Occurrence {
+                        span,
+                        symbol: self.definition(found.symbol),
+                        access: Access::Read,
+                    });
+                }
+            };
+            if let Some(family) = usage.family {
+                record(family, head.range.start());
+            }
+            // Search inside the name. Asking about its end would scan
+            // earlier occurrences before trying the left border.
+            if !head.range.is_empty() {
+                record(usage.kind, head.range.end() - TextSize::new(1));
+            }
+        }
+        for (file, mut kinds) in added {
+            let occurrences = self.occurrences.entry(file).or_default();
+            occurrences.append(&mut kinds);
+            occurrences.sort_by_key(|at| SpanKey::of(at.span));
+            occurrences.dedup();
+        }
     }
 
     /// A property with no declaration after it is not part of a checked

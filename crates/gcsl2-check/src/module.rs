@@ -2193,12 +2193,15 @@ impl Checker<'_> {
                 self.not_built(item.syntax(), "imports of every member of an enum");
                 continue;
             }
-            let Some(name) = item.name().and_then(|name| name.text()) else {
+            let Some(name_node) = item.name() else {
+                continue;
+            };
+            let Some(name) = name_node.text() else {
                 continue;
             };
             // A definition of a kind is imported by its kinded key, and
             // keeps it: `import test@boots from lib` binds `test@boots`.
-            if item.kind().is_some() {
+            if let Some(kind) = item.kind() {
                 let Some(key) = item.key() else {
                     continue;
                 };
@@ -2206,7 +2209,10 @@ impl Checker<'_> {
                     self.renamed_on_import(&item, &alias, "a definition of a kind");
                 }
                 let key: Arc<str> = key.into();
-                let span = self.span(item.syntax());
+                let span = self.span(name_node.syntax());
+                if self.recorder.is_some() {
+                    self.note_kind_use(span, Some(kind));
+                }
                 let imported = target.map_or(Imported::Nothing, |target| {
                     Imported::Name(target, key.clone())
                 });

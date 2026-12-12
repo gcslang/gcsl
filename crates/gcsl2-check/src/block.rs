@@ -832,7 +832,7 @@ impl Checker<'_> {
         let scope = self.scopes.scopes.get(scope)?;
         let spread_origins =
             |spread: &SpreadEntry, name: &str| spread.origins.as_ref()?.get(name).cloned();
-        let origins: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = listed
+        let mut origins: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = listed
             .iter()
             .filter_map(|(name, _)| {
                 let field = scope.field(name).map(|at| &scope.fields[at]);
@@ -856,6 +856,16 @@ impl Checker<'_> {
                 Some((name.clone(), places))
             })
             .collect();
+        // Definitions have a separate namespace. Their keys contain `@`,
+        // so they can share the origin table without becoming fields.
+        origins.extend(scope.definitions.iter().filter_map(|definition| {
+            let places = match (definition.binding, definition.spread) {
+                (Some(id), _) => Arc::from([self.binding_key(id)]),
+                (_, Some(spread)) => spread_origins(&scope.spreads[spread], &definition.key)?,
+                _ => return None,
+            };
+            Some((definition.key.clone(), places))
+        }));
         Some(origins.into())
     }
 

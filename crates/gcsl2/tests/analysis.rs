@@ -337,6 +337,81 @@ fn a_property_is_declared_with_a_role_of_its_own() {
 }
 
 #[test]
+fn kind_names_and_definition_names_have_separate_targets_even_through_imports() {
+    let lib = "/proj/lib/tools.gcsl";
+    let a = clean(&[
+        (
+            lib,
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }\ntest boots(port: Int) { port }",
+        ),
+        (
+            MOD,
+            "import lib\nimport test@boots from lib\nresult = test@boots(42)\nother = lib.test@boots(81)",
+        ),
+    ]);
+    let kind = a.symbol(lib, "defkind test", "test");
+    let boots = a.symbol(lib, "test boots", "boots");
+    assert_eq!(a.symbol(lib, "test boots", "test"), kind);
+    for context in ["import test@boots", "test@boots(42)", "lib.test@boots(81)"] {
+        let (head, _) = a.at(MOD, context, "test");
+        let (name, access) = a.at(MOD, context, "boots");
+        assert_eq!(a.analysis.definition(head), kind);
+        assert_eq!(a.analysis.definition(name), boots);
+        assert_eq!(
+            access,
+            if context.starts_with("import") {
+                Access::Declaration
+            } else {
+                Access::Call
+            }
+        );
+    }
+    let calls = a.analysis.calls(a.file(MOD));
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        assert_eq!(a.analysis.definition(call.symbol.unwrap()), boots);
+        assert_eq!(call.signature.params[0].name.as_deref(), Some("port"));
+    }
+}
+
+#[test]
+fn an_enum_keyed_reference_uses_the_member_in_the_definitions_head() {
+    let lib = "/proj/lib/kinds.gcsl";
+    let a = clean(&[
+        (
+            lib,
+            "type Toolchain = enum { [String]: String }\ntype Toolchain::C = { cc: String }\ndefkind Toolchain<T: Toolchain>(name: String, _member: Type<T>, body: Thunk<Int>): String { \"{name}={body()}\" }\nToolchain::C gcc() { 1 }",
+        ),
+        (
+            MOD,
+            "import Toolchain::C@gcc from lib\nresult = Toolchain::C@gcc()",
+        ),
+    ]);
+    let family = a.symbol(lib, "type Toolchain =", "Toolchain");
+    let member = a.symbol(lib, "type Toolchain::C", "C");
+    let gcc = a.symbol(lib, "Toolchain::C gcc", "gcc");
+    for context in ["import Toolchain::C@gcc", "Toolchain::C@gcc()"] {
+        for (name, expected) in [("Toolchain", family), ("C", member), ("gcc", gcc)] {
+            assert_eq!(
+                a.analysis.definition(a.symbol(MOD, context, name)),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn a_definition_read_from_a_spread_object_keeps_both_symbols() {
+    let a = one(
+        "defkind test<R>(_name: String, body: () -> R) -> R { body() }\nlet suite = { test boots(port: Int) { port } }\nlet copy = { ...suite }\nresult = copy.test@boots(42)",
+    );
+    let kind = a.symbol(MOD, "defkind test", "test");
+    let boots = a.symbol(MOD, "test boots", "boots");
+    assert_eq!(a.at(MOD, "copy.test@boots", "test"), (kind, Access::Read));
+    assert_eq!(a.at(MOD, "copy.test@boots", "boots"), (boots, Access::Call));
+}
+
+#[test]
 fn a_definition_keeps_its_kind_and_written_properties_in_source_order() {
     let a = one(r#"property repeated tag(label: String)
 defkind test<R>(_name: String, body: () -> R) -> R { body() }

@@ -201,6 +201,7 @@ impl Groups {
             hints,
             impls,
             calls,
+            kinds,
             scopes,
             units,
             receivers,
@@ -235,6 +236,9 @@ impl Groups {
         }
         for item in calls {
             parts[group(item.span.file)].calls.push(item);
+        }
+        for item in kinds {
+            parts[group(item.name.file)].kinds.push(item);
         }
         for item in scopes {
             let owner = match item.at {

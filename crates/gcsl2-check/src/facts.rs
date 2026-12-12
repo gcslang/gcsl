@@ -370,6 +370,19 @@ pub struct DefinitionHead {
     pub repeated: bool,
 }
 
+/// The two names in `test@boots`. A kind keyed on an enum has an extra
+/// name, the family before `::` in `Toolchain::C@gcc`. The declaration
+/// of the definition determines which kind it is, even through imports.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct KindUse {
+    /// The name after `@`.
+    pub name: Span,
+    /// The name immediately before `@`.
+    pub kind: Span,
+    /// The enum, if the kind is keyed on one.
+    pub family: Option<Span>,
+}
+
 /// What is known about a symbol.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SymbolFact {
@@ -837,6 +850,8 @@ pub struct Facts {
     pub impls: Vec<ImplFact>,
     /// Each call of something callable, in order of where it is.
     pub calls: Vec<CallFact>,
+    /// The names that refer to a kind and one of its definitions.
+    pub kinds: Vec<KindUse>,
     /// What each scope declared, in order of the scopes: see the
     /// [module](self).
     pub scopes: Vec<ScopeFact>,
@@ -984,6 +999,7 @@ pub(crate) struct Recorder {
     defaults: Defaults,
     /// Each call of something callable, by the call's place.
     calls: Fast<Span, (CallRecord, Within)>,
+    kinds: Vec<(KindUse, Within)>,
     /// What each path through a dotted binding names, as `dev.peios` and
     /// `dev.peios.installerd` through `dev`: see [`Checker::note_dotted`].
     dotted: HashMap<(BindingId, Arc<str>), Target>,
@@ -1192,6 +1208,41 @@ impl Checker<'_> {
     pub(crate) fn note_expr(&mut self, expr: &gcsl2_syntax::ast::Expr, typed: &crate::Typed) {
         let span = self.span(expr.syntax());
         self.note_type(span, &typed.ty);
+        let token = match expr {
+            Expr::KindedName(name) => name.at_token(),
+            Expr::KindedField(field) => field.at_token(),
+            _ => return,
+        };
+        if let Some(at) = token {
+            let name = self.callee_span(expr);
+            self.note_kind_use(name, at.prev_token());
+            // A binding is read at the whole expression for diagnostics.
+            // Only the part after `@` names it for navigation.
+            if let Some((recorder, _)) = self.recording() {
+                if let Some(read) = recorder.occurrences.remove(&span) {
+                    recorder.occurrences.insert(name, read);
+                }
+                if let Some(read) = recorder.fields.remove(&span) {
+                    recorder.fields.insert(name, read);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn note_kind_use(&mut self, name: Span, kind: Option<gcsl2_syntax::SyntaxToken>) {
+        let Some(kind) = kind.filter(|token| token.kind().is_name()) else {
+            return;
+        };
+        let family = kind
+            .prev_token()
+            .filter(|colon| colon.kind() == gcsl2_syntax::SyntaxKind::ColonColon)
+            .and_then(|colon| colon.prev_token())
+            .filter(|token| token.kind().is_name())
+            .map(|token| Span::new(name.file, token.text_range()));
+        let kind = Span::new(name.file, kind.text_range());
+        if let Some((recorder, owner)) = self.recording() {
+            recorder.kinds.push((KindUse { name, kind, family }, owner));
+        }
     }
 
     /// Notes that `callee` is what a call calls, if it names something.
@@ -1201,6 +1252,15 @@ impl Checker<'_> {
         let named = match callee {
             Expr::Name(name) => Some(name.syntax().text_range()),
             Expr::Field(field) => field.field().map(|name| name.syntax().text_range()),
+            Expr::KindedName(_) | Expr::KindedField(_) => {
+                let name = self.callee_span(callee);
+                if let Some((recorder, _)) = self.recording()
+                    && let Some((_, access, _)) = recorder.fields.get_mut(&name)
+                {
+                    *access = Access::Call;
+                }
+                Some(name.range)
+            }
             _ => None,
         };
         if let Some(range) = named {
@@ -1284,7 +1344,18 @@ impl Checker<'_> {
     }
 
     fn callee_span(&self, callee: &Expr) -> Span {
+        let after = |at: Option<gcsl2_syntax::SyntaxToken>| {
+            let whole = self.span(callee.syntax());
+            at.map_or(whole, |token| {
+                Span::new(
+                    self.file,
+                    gcsl2_diagnostics::TextRange::new(token.text_range().end(), whole.range.end()),
+                )
+            })
+        };
         match callee {
+            Expr::KindedName(name) => after(name.at_token()),
+            Expr::KindedField(field) => after(field.at_token()),
             Expr::Field(field) => field.field().map_or_else(
                 || self.span(field.syntax()),
                 |name| self.span(name.syntax()),
@@ -2677,7 +2748,16 @@ impl Checker<'_> {
             Computation::Declarations => self.declared_facts(&mut symbols, &mut occurrences),
             _ => Default::default(),
         };
+        let mut kinds: Vec<_> = recorder
+            .kinds
+            .into_iter()
+            .filter(|(_, owner)| keep(owner))
+            .map(|(usage, _)| usage)
+            .collect();
+        kinds.sort_unstable_by_key(|usage| SpanKey::of(usage.name));
+        kinds.dedup();
         Some(Facts {
+            kinds,
             occurrences: occurrences.into_values().collect(),
             more,
             links,
