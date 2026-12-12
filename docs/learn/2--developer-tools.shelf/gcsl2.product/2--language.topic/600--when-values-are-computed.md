@@ -27,8 +27,9 @@ Code that only computes values has no effects that could happen in the
 wrong order, so computing it later, or not at all, never changes a
 program's meaning, only how much work it does.
 
-Ordered code is the exception. It runs where it is written, in the order
-written, and always, whether or not anything uses its result. See
+Ordered code runs when execution reaches it, even if nothing uses its
+result. Calls run in source order unless you explicitly group independent
+work in a [parallel block](~gcsl2/language/functions#independent-work-with-parallel). See
 [Unordered and ordered functions](~gcsl2/language/functions#how-ordered-code-runs).
 
 ## What it means
@@ -68,9 +69,11 @@ object without computing them, and the copy shares them with the original.
 
 **A list's items, and its length, are computed as far as they are
 needed.** Each item is computed the first time something needs it, so
-`[1 // 0, 2][1]` gives `2`. A list made by `filter` tests its items only
-as far as something reads it: `xs.filter(test).first()` stops at the first
-item that passes. Joining, slicing, and spreading lists share their items.
+`[1 // 0, 2][1]` gives `2`. With an unordered test, `xs.filter(test).first()`
+stops at the first item that passes. With an
+[ordered test](~gcsl2/language/iterable-methods#how-much-is-computed),
+`filter` tests every item before `first()` runs.
+Joining, slicing, and spreading lists share their items.
 See [Lists and Ranges](~gcsl2/language/lists-and-ranges).
 
 **Only the branch chosen is computed.** An `if` or a `match` computes its
@@ -91,3 +94,9 @@ goes. See [If and Match](~gcsl2/language/if-and-match) and
 of it, however deeply nested. An error in any field of the value shown is
 reported. A field that is replaced, or a local that is never used, isn't
 part of the value, so it is still never computed.
+
+To see which reads can cause work without running your program, use the
+[editor explanations](~gcsl2/getting-started/checking-programs#find-out-why-work-is-needed).
+If you embed GCSL 2, you can also
+[profile a request](~gcsl2/getting-started/embedding-gcsl#find-out-why-a-value-ran)
+to see which reads actually did.

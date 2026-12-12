@@ -276,6 +276,11 @@ or calls a function for its effect, such as `print("loading")`. A call
 without a name contributes no field. The results form one object with
 the fields in source order, whichever branch finishes first.
 
+The evaluator runs each branch until it finishes or has to wait. If
+the host returns a pending result for the first fetch, the second fetch
+can start while the first is in flight. A host that blocks until each
+fetch finishes will run the two fetches in sequence.
+
 The block is ordered. Inside a function, declare the function with `->`.
 The order of calls within one branch still matters, but you can't rely
 on the order between branches. A branch can read outer bindings and use
@@ -285,8 +290,9 @@ block. If one result depends on another, use it after the block.
 
 When a branch gives an object, its fields can still be lazy. The block
 waits for the object, even if you never read its fields. If a branch
-fails, the other unfinished branches are canceled. This can't undo
-effects that have already happened.
+fails, the other unfinished branches are canceled. Each branch still
+runs its registered cleanup. Cancellation can't undo effects that have
+already happened.
 
 ### Cleanup with defer
 
