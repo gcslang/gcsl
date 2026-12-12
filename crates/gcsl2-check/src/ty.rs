@@ -2875,6 +2875,10 @@ impl Ty {
 
     /// The values of this type that are also values of `pattern`.
     pub fn intersect(&self, pattern: &Ty) -> Ty {
+        self.intersect_in(pattern, &mut Narrowing::default())
+    }
+
+    fn intersect_in(&self, pattern: &Ty, walk: &mut Narrowing) -> Ty {
         if matches!(self, Ty::Error) || matches!(pattern, Ty::Error) {
             return Ty::Error;
         }
@@ -2887,13 +2891,16 @@ impl Ty {
             Ty::Var(var) if matches!(var.bound(), Ty::Any) => return pattern.clone(),
             _ => {}
         }
-        let mut kept = Vec::new();
-        for member in self.members().iter() {
-            for part in pattern.members().iter() {
-                kept.push(intersect_member(member, part));
+        walk.narrow(self, pattern, |walk| {
+            let parts = pattern.members();
+            let mut kept = Vec::new();
+            for member in self.members().iter() {
+                for part in parts.iter() {
+                    kept.push(intersect_member(member, part, walk));
+                }
             }
-        }
-        Ty::union(kept)
+            Ty::union(kept)
+        })
     }
 
     /// The values of this type that are not values of `pattern`, as nearly
@@ -2901,30 +2908,36 @@ impl Ty {
     /// without `true` is `false`, and `{ kind: "git" | "tar" }` without `{
     /// kind: "git" }` is `{ kind: "tar" }`.
     pub fn subtract(&self, pattern: &Ty) -> Ty {
+        self.subtract_in(pattern, &mut Narrowing::default())
+    }
+
+    fn subtract_in(&self, pattern: &Ty, walk: &mut Narrowing) -> Ty {
         if matches!(self, Ty::Error) || matches!(pattern, Ty::Error) {
             return Ty::Error;
         }
-        let mut kept = Vec::new();
-        for member in self.members().iter() {
-            let expanded: Vec<Ty> = match member {
-                Ty::Bool => vec![
-                    Ty::Literal(Literal::Bool(true)),
-                    Ty::Literal(Literal::Bool(false)),
-                ],
-                other => vec![other.clone()],
-            };
-            for part in expanded {
-                if part.fits(pattern) {
-                    continue;
+        walk.narrow(self, pattern, |walk| {
+            let mut kept = Vec::new();
+            for member in self.members().iter() {
+                let expanded: Vec<Ty> = match member {
+                    Ty::Bool => vec![
+                        Ty::Literal(Literal::Bool(true)),
+                        Ty::Literal(Literal::Bool(false)),
+                    ],
+                    other => vec![other.clone()],
+                };
+                for part in expanded {
+                    if part.fits(pattern) {
+                        continue;
+                    }
+                    let narrowed = pattern
+                        .members()
+                        .iter()
+                        .fold(part, |part, pattern| subtract_object(&part, pattern, walk));
+                    kept.push(narrowed);
                 }
-                let narrowed = pattern
-                    .members()
-                    .iter()
-                    .fold(part, |part, pattern| subtract_object(&part, pattern));
-                kept.push(narrowed);
             }
-        }
-        Ty::union(kept)
+            Ty::union(kept)
+        })
     }
 
     /// The values of this type that can equal `literal`, a literal type or
@@ -3575,9 +3588,35 @@ fn lone_spread(object: &ObjectTy) -> Option<&Ty> {
     }
 }
 
+/// At a recursive edge, keep the input type at that edge. The fields
+/// around it can still narrow the result or rule out a match entirely.
+/// Track only pairs on this path: the same pair reached in a sibling
+/// field must be narrowed independently.
+#[derive(Default)]
+struct Narrowing {
+    path: Vec<(Ty, Ty)>,
+}
+
+impl Narrowing {
+    fn narrow(&mut self, ty: &Ty, pattern: &Ty, step: impl FnOnce(&mut Self) -> Ty) -> Ty {
+        let unfolds = |ty: &Ty| matches!(ty, Ty::Named(_) | Ty::Var(_) | Ty::Union(_));
+        if !unfolds(ty) && !unfolds(pattern) {
+            return step(self);
+        }
+        let pair = (ty.clone(), pattern.clone());
+        if self.path.contains(&pair) {
+            return ty.clone();
+        }
+        self.path.push(pair);
+        let narrowed = step(self);
+        self.path.pop();
+        narrowed
+    }
+}
+
 /// The values of `member` that are also values of `part`, neither of
 /// which is a union.
-fn intersect_member(member: &Ty, part: &Ty) -> Ty {
+fn intersect_member(member: &Ty, part: &Ty, walk: &mut Narrowing) -> Ty {
     if member.fits(part) {
         return member.clone();
     }
@@ -3588,20 +3627,20 @@ fn intersect_member(member: &Ty, part: &Ty) -> Ty {
     match (member, part) {
         // A type parameter's values that are also `part`'s are among its
         // bound's.
-        (Ty::Var(var), _) => return var.bound().intersect(part),
-        (_, Ty::Var(var)) => return member.intersect(&var.bound()),
+        (Ty::Var(var), _) => return var.bound().intersect_in(part, walk),
+        (_, Ty::Var(var)) => return member.intersect_in(&var.bound(), walk),
         // A named type's values are told apart by their mark, so the
         // values of one that are also `part`'s are taken to be all of it,
         // if its payload has any in common.
         (Ty::Named(named), _) if nominal(member) => {
-            return if named.payload().intersect(part) == Ty::Never {
+            return if named.payload().intersect_in(part, walk) == Ty::Never {
                 Ty::Never
             } else {
                 member.clone()
             };
         }
         (_, Ty::Named(named)) if nominal(part) => {
-            return if member.intersect(named.payload()) == Ty::Never {
+            return if member.intersect_in(named.payload(), walk) == Ty::Never {
                 Ty::Never
             } else {
                 part.clone()
@@ -3623,7 +3662,7 @@ fn intersect_member(member: &Ty, part: &Ty) -> Ty {
                     }
                     return Ty::Never;
                 };
-                let narrowed = field.1.intersect(pattern_ty);
+                let narrowed = field.1.intersect_in(pattern_ty, walk);
                 if narrowed == Ty::Never {
                     return Ty::Never;
                 }
@@ -3637,7 +3676,7 @@ fn intersect_member(member: &Ty, part: &Ty) -> Ty {
                     }
                     return Ty::Never;
                 };
-                let narrowed = field.1.intersect(pattern_ty);
+                let narrowed = field.1.intersect_in(pattern_ty, walk);
                 if narrowed == Ty::Never {
                     return Ty::Never;
                 }
@@ -3652,7 +3691,7 @@ fn intersect_member(member: &Ty, part: &Ty) -> Ty {
             let items: Vec<Ty> = items
                 .iter()
                 .zip(pattern.iter())
-                .map(|(item, pattern)| item.intersect(pattern))
+                .map(|(item, pattern)| item.intersect_in(pattern, walk))
                 .collect();
             if items.contains(&Ty::Never) {
                 Ty::Never
@@ -3663,7 +3702,7 @@ fn intersect_member(member: &Ty, part: &Ty) -> Ty {
         (Ty::List(element), Ty::Tuple(pattern)) => {
             let items: Vec<Ty> = pattern
                 .iter()
-                .map(|pattern| element.intersect(pattern))
+                .map(|pattern| element.intersect_in(pattern, walk))
                 .collect();
             if items.contains(&Ty::Never) {
                 Ty::Never
@@ -3672,14 +3711,17 @@ fn intersect_member(member: &Ty, part: &Ty) -> Ty {
             }
         }
         (Ty::Tuple(items), Ty::List(element)) => {
-            let items: Vec<Ty> = items.iter().map(|item| item.intersect(element)).collect();
+            let items: Vec<Ty> = items
+                .iter()
+                .map(|item| item.intersect_in(element, walk))
+                .collect();
             if items.contains(&Ty::Never) {
                 Ty::Never
             } else {
                 Ty::Tuple(items.into())
             }
         }
-        (Ty::List(a), Ty::List(b)) => Ty::List(Arc::new(a.intersect(b))),
+        (Ty::List(a), Ty::List(b)) => Ty::List(Arc::new(a.intersect_in(b, walk))),
         _ => Ty::Never,
     }
 }
@@ -3687,7 +3729,7 @@ fn intersect_member(member: &Ty, part: &Ty) -> Ty {
 /// `member` without the values of `pattern`, an object type, as nearly as
 /// a type can say: when the pattern differs from the member in one field,
 /// that field loses the pattern's values. Otherwise `member`, unchanged.
-fn subtract_object(member: &Ty, pattern: &Ty) -> Ty {
+fn subtract_object(member: &Ty, pattern: &Ty, walk: &mut Narrowing) -> Ty {
     let (Ty::Object(object), Ty::Object(pattern)) = (member, pattern) else {
         return member.clone();
     };
@@ -3702,18 +3744,19 @@ fn subtract_object(member: &Ty, pattern: &Ty) -> Ty {
             if differing.is_some() {
                 return member.clone();
             }
-            differing = Some((index, field_ty.subtract(pattern_ty)));
+            differing = Some((index, field_ty, pattern_ty));
         }
     }
-    match differing {
-        Some((_, Ty::Never)) => Ty::Never,
-        Some((index, narrowed)) => {
-            let mut fields = object.fields.clone();
-            fields[index].1 = narrowed;
-            Ty::Object(Arc::new(object.with_fields(fields)))
-        }
-        None => Ty::Never,
+    let Some((index, field, pattern)) = differing else {
+        return Ty::Never;
+    };
+    let narrowed = field.subtract_in(pattern, walk);
+    if narrowed == Ty::Never {
+        return Ty::Never;
     }
+    let mut fields = object.fields.clone();
+    fields[index].1 = narrowed;
+    Ty::Object(Arc::new(object.with_fields(fields)))
 }
 
 /// Whether two list types share a value: any two do, since both hold the

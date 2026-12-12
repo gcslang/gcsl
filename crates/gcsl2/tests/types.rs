@@ -347,6 +347,27 @@ fn unguarded_parameter_bounds_stop_before_the_function_body() {
 }
 
 #[test]
+fn narrowing_recursive_bounds_keeps_checking_sibling_fields() {
+    values(&[
+        (
+            "type A = { next: A?; tag: Int }\ntype B = { next: B?; tag: String }\nfn pick(x: A) { if x is B { 1 } else { x.tag } }\npick({ next = none; tag = 2 })",
+            "2",
+        ),
+        (
+            "type A = { next: A?; tag: Int | String }\ntype B = { next: B?; tag: Int | Bool }\nfn pick(x: A) { match x { B => x.tag + 1; else => 0 } }\n[pick({ next = none; tag = 4 }), pick({ next = none; tag = \"s\" })]",
+            "[5, 0]",
+        ),
+        (
+            "type A = { next: A?; tag: Int }\ntype B = { next: B; tag: Int }\nfn pick(x: A) { if x is B { 1 } else { x.tag } }\npick({ next = none; tag = 7 })",
+            "7",
+        ),
+    ]);
+    // Flow analysis also runs on an invalid condition in the editor.
+    let invalid = "fn f<T: { next: T }, U: { next: U }>(x: T) { if x is U { 1 } else { 0 } }\n1";
+    assert!(failure(invalid).contains("is a type parameter"));
+}
+
+#[test]
 fn comparing_recursive_parameter_bounds_still_checks_the_other_fields() {
     let equal = "fn same<T: { next: T }, U: { next: U }>(x: T, y: U) { x == y }\n1";
     assert_eq!(value(equal), "1");
