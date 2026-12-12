@@ -144,6 +144,8 @@ pub struct RtImplicit {
 /// A type declaration in the program's table.
 #[derive(Clone, Debug)]
 pub struct TypeDef {
+    /// A document cannot construct this type directly from its payload.
+    pub sealed: bool,
     /// Its name, including the module when known.
     pub name: Arc<str>,
     /// What kind of type it declares.
@@ -1236,6 +1238,7 @@ mod tests {
 
         let mut builder = ProgramBuilder::new();
         let def = builder.add_type_def(TypeDef {
+            sealed: false,
             name: "Twice".into(),
             kind: TypeDefKind::Alias,
             target: RtType::Union(Arc::new([RtType::Param(0), RtType::Param(0)])),
@@ -1285,6 +1288,7 @@ mod tests {
         };
         let mut alias = |target| {
             builder.add_type_def(TypeDef {
+                sealed: false,
                 name: "Choice".into(),
                 kind: TypeDefKind::Alias,
                 target,
@@ -1325,6 +1329,7 @@ mod tests {
         let mut recursive = |name: &str, leaf| {
             let name: Arc<str> = name.into();
             let def = builder.add_type_def(TypeDef {
+                sealed: false,
                 name: name.clone(),
                 kind: TypeDefKind::Alias,
                 target: RtType::Any,

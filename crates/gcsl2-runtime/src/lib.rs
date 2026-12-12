@@ -754,6 +754,7 @@ mod tests {
         let test = |value: Value, mark: u64| {
             let mut builder = ProgramBuilder::new();
             let def = builder.add_type_def(TypeDef {
+                sealed: false,
                 name: "Thing".into(),
                 kind: TypeDefKind::Extern(MarkId::Distinct(mark)),
                 target: RtType::Any,

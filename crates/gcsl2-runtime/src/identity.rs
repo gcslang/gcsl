@@ -1664,7 +1664,9 @@ impl CodeIdentities {
                         let def = program.type_def(named.def);
                         match &def.kind {
                             TypeDefKind::Alias => frame.out.push(b'a'),
-                            TypeDefKind::Distinct(_) => frame.out.push(b'd'),
+                            TypeDefKind::Distinct(_) => {
+                                frame.out.push(if def.sealed { b's' } else { b'd' })
+                            }
                             TypeDefKind::Enum(_) => frame.out.push(b'e'),
                             TypeDefKind::Extern(_) => frame.out.push(b'x'),
                             TypeDefKind::Member { family, .. } => {

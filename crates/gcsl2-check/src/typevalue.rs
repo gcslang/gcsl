@@ -411,6 +411,7 @@ impl Checker<'_> {
             }
         };
         self.builder.add_type_def(TypeDef {
+            sealed: self.sealed.get(def.id()).is_some(),
             name: self.runtime_type_name(def),
             kind,
             target: RtType::Any,
