@@ -91,8 +91,55 @@ fn a_union_result_does_not_require_the_fields_of_its_only_projection() {
         "{ b = 3 }",
     );
     check(
-        "type B = distinct { b: Int }\nfn f(): { a: Int } | B { B{ b = 3 } }\nf()",
+        "type B = distinct { b: Int }\nfn f(b: { a: Int } | B): { a: Int } | B { b }\nf(B{ b = 3 })",
         "B{ b = 3 }",
+    );
+}
+
+#[test]
+fn each_return_uses_its_own_source_type_to_select_the_projection() {
+    check(
+        r#"fn f(first: Bool): { a: Int } | { b: Float } {
+    if first { return { a = 1; b = "wrong" } }
+    { a = "wrong"; b = 2 }
+}
+[f(true), f(false)]"#,
+        "[{ a = 1 }, { b = 2.0 }]",
+    );
+    check(
+        r#"fn f(): { result: { a: Int } | { b: Float } } {
+    { result = { a = "wrong"; b = 2 } }
+}
+f()"#,
+        "{ result = { b = 2.0 } }",
+    );
+}
+
+#[test]
+fn declared_results_convert_nested_fields_and_keep_method_receivers() {
+    check(
+        "type Node = { value: Float; next: Node? }
+fn f(): Node {
+    { value = 1; next = { value = 2; next = none; extra = 3 }; extra = 4 }
+}
+f()",
+        "{ value = 1.0; next = { value = 2.0; next = none } }",
+    );
+    check(
+        r#"type Name = distinct String
+fn f(): { plain: String; keep: Name } {
+    { plain = Name{ "a" }; keep = Name{ "b" }; extra = 1 }
+}
+f()"#,
+        r#"{ plain = "a"; keep = Name{ "b" } }"#,
+    );
+    check(
+        "fn f(): { get: (): Int } {
+    let base = { n = 7; fn get(): Int { n } }
+    { ...base; n = 9 }
+}
+f().get()",
+        "9",
     );
 }
 

@@ -2599,37 +2599,19 @@ impl Checker<'_> {
         // parameters gives an object of its value and each one's state. A
         // lambda that changes its caller's bindings gives an object of that,
         // and of their values, as one object: see `NodeKind::CallInPlace`.
-        let coercion = written.as_ref().and_then(|(written, _)| {
-            // A Float result needs a numeric conversion only if a return
-            // can give an Int. A redundant conversion can report an error
-            // in the caller that first needs this definition.
-            if written.unfold() == &Ty::Float && exits.iter().all(|exit| exit.ty.fits(written)) {
-                None
-            } else {
-                self.full_coercion(written)
-            }
-        });
-        // A distinct value given as a result of its payload's type loses its
-        // mark.
-        let unmark = written.as_ref().is_some_and(|(written, _)| {
-            exits
-                .iter()
-                .any(|exit| crate::convert::loses_mark(&exit.ty, written))
-        });
-        let coercion = if unmark {
-            Some(gcsl2_runtime::ir::Coercion::Plain(coercion.map(Arc::new)))
-        } else {
-            coercion
-        }
-        .map(Arc::new);
         let wrapped = stateful || states > 0;
         let span = spec.span;
         let entry = self.plan_node(&plan, end, span, &mut |this, index| {
             let exit = &exits[index];
             let mut value = exit.value??;
-            if let Some(coercion) = &coercion {
+            // As at a typed binding, the source type tells us which
+            // members of a union fit and which fields lose a mark. Two
+            // returns need not make the same choice.
+            if let Some((written, _)) = &written
+                && let Some(coercion) = this.coercion(&exit.ty, written, true)
+            {
                 let load = this.load(value, span);
-                let node = this.add(NodeKind::Coerce(load, coercion.clone()), span);
+                let node = this.add(NodeKind::Coerce(load, Arc::new(coercion)), span);
                 value = this.slot(node);
             }
             if !wrapped {
