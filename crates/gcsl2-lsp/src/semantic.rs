@@ -357,14 +357,17 @@ impl View<'_> {
     }
 
     fn hints(&self, range: Range) -> Vec<InlayHint> {
-        self.analysis
-            .inlay_hints(self.file)
+        let hints = self.analysis.inlay_hints(self.file);
+        self.lines
+            .on_lines(hints, range, |hint| usize::from(hint.at.range.end()))
             .iter()
             .filter_map(|hint| {
                 if hint.ty.widened.is_empty() {
                     return None;
                 }
-                let position = self.lines.range(hint.at.range, self.encoding).end;
+                let position = self
+                    .lines
+                    .position(usize::from(hint.at.range.end()), self.encoding);
                 if !(range.start..=range.end).contains(&position) {
                     return None;
                 }

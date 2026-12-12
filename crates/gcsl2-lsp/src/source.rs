@@ -144,6 +144,34 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// Keep rows on the requested lines from a slice sorted by byte offset.
+    /// The caller still checks the first and last columns in its encoding.
+    pub(crate) fn on_lines<'b, T>(
+        &self,
+        rows: &'b [T],
+        range: Range,
+        offset: impl Fn(&T) -> usize,
+    ) -> &'b [T] {
+        let starts = &self.index.0;
+        let Some(&start) = starts.get(range.start.line as usize) else {
+            return &[];
+        };
+        let rows = if start == 0 {
+            rows
+        } else {
+            &rows[rows.partition_point(|row| offset(row) < start)..]
+        };
+        let after = range
+            .end
+            .line
+            .checked_add(1)
+            .and_then(|line| starts.get(line as usize));
+        match after {
+            Some(&end) => &rows[..rows.partition_point(|row| offset(row) < end)],
+            None => rows,
+        }
+    }
+
     pub(crate) fn position(&self, offset: usize, encoding: Encoding) -> Position {
         let offset = self.text.floor_char_boundary(offset);
         let starts = &self.index.0;
@@ -218,6 +246,40 @@ mod tests {
                         lines.position(offset, encoding),
                         Position::new(row as u32, column as u32),
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_sorted_offsets_by_line_preserves_each_hint_in_range() {
+        let text = "a😀b\r\nβ\rx\n";
+        let lines = Lines::new(text);
+        // Include a duplicate of every hint, both sides of CRLF and EOF.
+        let rows: Vec<_> = (0..=text.len())
+            .filter(|&at| text.is_char_boundary(at))
+            .flat_map(|at| [at, at])
+            .collect();
+        // Some endpoints lie within the surrogate pair, or past the file.
+        let positions: Vec<_> = (0..=4)
+            .flat_map(|line| (0..=7).map(move |column| Position::new(line, column)))
+            .chain([Position::new(u32::MAX, u32::MAX)])
+            .collect();
+        for encoding in [Encoding::Utf8, Encoding::Utf16] {
+            for &start in &positions {
+                for &end in &positions {
+                    let range = Range::new(start, end);
+                    let on_lines = lines.on_lines(&rows, range, |&at| at);
+                    let select = |rows: &[usize]| {
+                        rows.iter()
+                            .copied()
+                            .filter(|&at| (start..=end).contains(&lines.position(at, encoding)))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(select(on_lines), select(&rows), "{range:?}");
+                    assert!(on_lines.iter().all(|&at| {
+                        (start.line..=end.line).contains(&lines.position(at, encoding).line)
+                    }));
                 }
             }
         }
