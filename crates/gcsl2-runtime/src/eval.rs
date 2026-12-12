@@ -4243,13 +4243,14 @@ impl Machine<'_> {
         };
         let graph = self.graph;
         let line = self.line.clone();
+        let profile = self.profile.as_deref_mut();
         let other = move || {
             // It cuts as this one does, but hands nothing on, which would
             // nest the strands on this thread's stack. Its ordered calls are
             // this run's, so it numbers them on this run's line. One that
             // stops, waiting for a host, leaves its work in the values, as
             // a run's helpers do, for this strand to take up.
-            let mut machine = Machine::resume(graph, strand, line, true);
+            let mut machine = Machine::resume(graph, strand, line, true).profiling(profile);
             machine.inherited_line = inherited;
             machine.hands = false;
             drop(machine.run_until_stopped());
@@ -4279,7 +4280,7 @@ impl Machine<'_> {
     /// Computes each of `needed` on a strand of its own, after this one
     /// was cut, as [`crate::Run`] does, and lets the strand go: what it
     /// computes, or fails, stays in the values, where this strand finds it.
-    fn help(&self, needed: Vec<Needed>) {
+    fn help(&mut self, needed: Vec<Needed>) {
         let mut begun = std::collections::HashSet::new();
         for wanted in needed {
             if (wanted.prepare == Need::Look && wanted.lazy.computed().is_some())
@@ -4291,7 +4292,8 @@ impl Machine<'_> {
             // further, which would nest the strands on this thread's stack.
             // One that stops, waiting for a host, leaves its work in the
             // values, as a run's helpers do.
-            let mut machine = Machine::needing(self.graph, wanted, self.line.clone());
+            let mut machine = Machine::needing(self.graph, wanted, self.line.clone())
+                .profiling(self.profile.as_deref_mut());
             machine.cutting = true;
             machine.hands = false;
             drop(machine.run_until_stopped());
