@@ -60,6 +60,31 @@ fn run_files(files: &[(&str, &str)], path: &str) -> String {
 }
 
 const TEST: &str = "defkind test<R>(_name: String, body: () -> R) -> R { body() }\n";
+
+#[test]
+fn a_thunk_fixes_each_argument_and_shows_the_visible_names() {
+    let text = r#"import "inspect"
+defkind test(_name: String, body: Thunk<Int>) { body }
+test boots({_n}: {_n: Int}, _x: Int, _x: Int) { _x }
+let a = test@boots({_n = 1}, 5, 6)
+let b = test@boots({_n = 2}, 5, 6)
+[inspect.args(a), a(), inspect.identical(a, b)]"#;
+    assert_eq!(value(text), "[{ _x = 6 }, 6, false]");
+}
+
+#[test]
+fn inspecting_a_thunk_widens_errors_from_a_captured_callback() {
+    let text = r#"import "inspect"
+defkind test(_name: String, body: Thunk<Int>) { body }
+type Error::Oops = {}
+fn bad(): Int { throw Error::Oops{} }
+test open(escaping f: (): Int) { f() }
+test known(escaping f: (): Int throws Error::Oops) { f() }
+let a = test@open(bad)
+let b = test@known(bad)
+[inspect.throws(a) == Error, inspect.throws(b) == Error::Oops, try a() catch 7]"#;
+    assert_eq!(value(text), "[true, true, 7]");
+}
 const BUILD: &str = "defkind build<R>(_name: String, body: Thunk<R>): R { body() }\n";
 
 #[test]

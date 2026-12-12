@@ -2328,8 +2328,10 @@ impl Checker<'_> {
                     Some(Pattern::Name(name)) => name.text().map(Arc::from),
                     _ => None,
                 };
-                if matches!(spec.body, BodySyntax::Kinded(_)) && let Some(name) = &name {
-                    fixed.push((Arc::clone(name), slot.slot));
+                if matches!(spec.body, BodySyntax::Kinded(_)) {
+                    // Even an unused, destructured argument contributes
+                    // to the identity of the resulting thunk.
+                    fixed.push((name.clone(), slot.slot));
                 }
                 if let Some(pattern) = param.pattern() {
                     let binding = BindingId(this.scopes.bindings.len());
@@ -2686,7 +2688,7 @@ impl Checker<'_> {
         if let Some(entry) = entry {
             self.builder.set_entry(body, entry);
             self.builder.set_shape(body, Arc::new(ty.shape()));
-            self.record_signature(body, &ty);
+            self.record_body_signature(body, &ty, !errors.params.is_empty());
             if !self.standard_host_only() {
                 let params = ty
                     .params

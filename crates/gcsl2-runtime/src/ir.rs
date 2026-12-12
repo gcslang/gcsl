@@ -3367,10 +3367,8 @@ impl ProgramBuilder {
             })
             .collect();
         for (owner, signature) in signatures {
-            let info = signatures::InspectedBody {
-                signature,
-                fixed: fixed.remove(&owner).unwrap_or_default(),
-            };
+            let info =
+                signatures::InspectedBody::new(signature, fixed.remove(&owner).unwrap_or_default());
             fragments[fragment_of(owner).index()]
                 .signatures
                 .push((body(owner), info));

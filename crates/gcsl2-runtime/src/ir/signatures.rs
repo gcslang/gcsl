@@ -74,6 +74,23 @@ pub(crate) struct InspectedBody {
 }
 
 impl InspectedBody {
+    pub(super) fn new(signature: Signature, args: FixedArgs) -> Self {
+        // The thunk captures all fixed arguments. Inspection sees just
+        // the named ones, with the visible binding of each name.
+        let mut fixed = Vec::with_capacity(args.len());
+        let mut positions = HashMap::new();
+        for (name, slot) in args {
+            let Some(name) = name else { continue };
+            if let Some(&index) = positions.get(&name) {
+                fixed[index] = (name, slot);
+            } else {
+                positions.insert(name.clone(), fixed.len());
+                fixed.push((name, slot));
+            }
+        }
+        Self { signature, fixed }
+    }
+
     pub(super) fn retabled(&self, types: &[u32]) -> Self {
         let mut copy = self.clone();
         for (_, ty, _) in &mut copy.signature.params {
@@ -90,10 +107,11 @@ impl InspectedBody {
 pub(super) enum Record {
     Signature(BodyId, Signature),
     Throws(BodyId, RtType),
-    Fixed(BodyId, Vec<(Arc<str>, Slot)>),
+    Fixed(BodyId, FixedArgs),
 }
 
-pub(super) type Fixed = HashMap<BodyId, Vec<(Arc<str>, Slot)>>;
+type FixedArgs = Vec<(Option<Arc<str>>, Slot)>;
+pub(super) type Fixed = HashMap<BodyId, FixedArgs>;
 
 impl ProgramBuilder {
     /// Keep this callable's signature for inspection.
@@ -106,8 +124,8 @@ impl ProgramBuilder {
         self.signatures.push(Record::Throws(body, throws));
     }
 
-    /// A kind's thunk captures its entry's arguments by name.
-    pub fn set_fixed_args(&mut self, body: BodyId, args: Vec<(Arc<str>, Slot)>) {
+    /// A kind's thunk captures all its entry's arguments.
+    pub fn set_fixed_args(&mut self, body: BodyId, args: FixedArgs) {
         self.signatures.push(Record::Fixed(body, args));
     }
 
