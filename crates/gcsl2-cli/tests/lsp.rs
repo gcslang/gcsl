@@ -581,29 +581,11 @@ fn closing_a_member_or_module_marker_reveals_the_current_disk_state() {
     let member = dir.join("answer.gcsl");
     std::fs::write(&marker, "").unwrap();
     std::fs::write(&member, "fn answer(): Int { 1 }").unwrap();
-    let mut server = Server::start(dir);
-    server.request(
-        1,
-        "initialize",
-        json!({
-            "capabilities": {"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}}}
-        }),
-    );
-    server.notify("initialized", json!({}));
-    let Message::Request(watch) = server.receive() else {
-        panic!("missing watch request")
-    };
-    server.send(Response::new_ok(watch.id, Value::Null).into());
+    let mut server = Server::start_watching(dir);
     server.open(&file, "answer()");
     let at = json!({"textDocument":{"uri":uri(&file)}, "position":{"line":0,"character":1}});
     let hover = |server: &mut Server, id| {
         server.request(id, "textDocument/hover", at.clone())["contents"]["value"].clone()
-    };
-    let changed = |server: &mut Server, path: &Path, kind: u32| {
-        server.notify(
-            "workspace/didChangeWatchedFiles",
-            json!({"changes":[{"uri":uri(path),"type":kind}]}),
-        );
     };
     let close = |server: &mut Server, path: &Path| {
         server.notify(
@@ -615,7 +597,7 @@ fn closing_a_member_or_module_marker_reveals_the_current_disk_state() {
     server.open(&member, "fn answer(): String { \"overlay\" }");
     assert_eq!(hover(&mut server, 3), "fn answer(): String");
     std::fs::remove_file(&member).unwrap();
-    changed(&mut server, &member, 3);
+    server.disk_change(&member, 3);
     assert_eq!(hover(&mut server, 4), "fn answer(): String");
     close(&mut server, &member);
     assert_eq!(
@@ -625,14 +607,14 @@ fn closing_a_member_or_module_marker_reveals_the_current_disk_state() {
 
     server.open(&member, "fn answer(): String { \"overlay\" }");
     std::fs::write(&member, "fn answer(): Bool { true }").unwrap();
-    changed(&mut server, &member, 1);
+    server.disk_change(&member, 1);
     assert_eq!(hover(&mut server, 6), "fn answer(): String");
     close(&mut server, &member);
     assert_eq!(hover(&mut server, 7), "fn answer(): Bool");
 
     server.open(&marker, "");
     std::fs::remove_file(&marker).unwrap();
-    changed(&mut server, &marker, 3);
+    server.disk_change(&marker, 3);
     assert_eq!(hover(&mut server, 8), "fn answer(): Bool");
     close(&mut server, &marker);
     assert_eq!(
@@ -640,9 +622,96 @@ fn closing_a_member_or_module_marker_reveals_the_current_disk_state() {
         json!([])
     );
     std::fs::write(&marker, "").unwrap();
-    changed(&mut server, &marker, 1);
+    server.disk_change(&marker, 1);
     assert_eq!(hover(&mut server, 10), "fn answer(): Bool");
     server.stop(11);
+}
+
+#[test]
+fn imported_members_refresh_after_directory_events_and_multiple_watcher_batches() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let file = dir.join("mod.gcsl");
+    let dep = dir.join("dep");
+    let member = dep.join("member.gcsl");
+    std::fs::create_dir(&dep).unwrap();
+    std::fs::write(&member, "fn answer(): Int { 42 }").unwrap();
+    let mut server = Server::start_watching(dir);
+    server.open(&file, "import dep\nresult = dep.answer()\n");
+    let at = json!({"textDocument":{"uri":uri(&file)}, "position":{"line":1,"character":14}});
+    let hover = |server: &mut Server, id| {
+        server.request(id, "textDocument/hover", at.clone())["contents"]["value"].clone()
+    };
+    assert_eq!(hover(&mut server, 2), "fn answer(): Int");
+
+    // No query between changes. Looking only at the last batch would
+    // leave the imported signature stale.
+    std::fs::write(&member, "fn answer(): Bool { true }").unwrap();
+    server.disk_change(&member, 2);
+    let sibling = dir.join("other.gcsl");
+    std::fs::write(&sibling, "other = 1").unwrap();
+    server.disk_change(&sibling, 1);
+    assert_eq!(hover(&mut server, 3), "fn answer(): Bool");
+
+    // The editor reports the directory only, even when the new contents
+    // use exactly the same file name.
+    std::fs::remove_file(&member).unwrap();
+    std::fs::remove_dir(&dep).unwrap();
+    server.disk_change(&dep, 3);
+    assert_eq!(
+        server.request(4, "textDocument/definition", at.clone()),
+        json!([])
+    );
+    std::fs::create_dir(&dep).unwrap();
+    std::fs::write(&member, "fn answer(): String { \"fresh\" }").unwrap();
+    server.disk_change(&dep, 1);
+    assert_eq!(hover(&mut server, 5), "fn answer(): String");
+    server.stop(6);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_watch_event_for_the_target_refreshes_every_import_alias() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let file = dir.join("mod.gcsl");
+    let source = dir.join("provider/value.gcsl");
+    for folder in ["provider", "byfile", "byhard"] {
+        std::fs::create_dir(dir.join(folder)).unwrap();
+    }
+    std::fs::write(&source, "answer = 1").unwrap();
+    symlink(dir.join("provider"), dir.join("bydir")).unwrap();
+    symlink(&source, dir.join("byfile/value.gcsl")).unwrap();
+    std::fs::hard_link(&source, dir.join("byhard/value.gcsl")).unwrap();
+    let mut server = Server::start_watching(dir);
+    server.open(
+        &file,
+        concat!(
+            "import bydir\nimport byfile\nimport byhard\n",
+            "a = bydir.answer\nb = byfile.answer\nc = byhard.answer\n",
+        ),
+    );
+    for (version, expected) in [(1, "answer: 1"), (2, "answer: 2")] {
+        if version == 2 {
+            // A watcher may report only the physical target. Refreshing
+            // that lexical path alone leaves all three imports stale.
+            std::fs::write(&source, "answer = 2").unwrap();
+            server.disk_change(&source, 2);
+        }
+        for line in 3..6 {
+            let hover = server.request(
+                version * 10 + line,
+                "textDocument/hover",
+                json!({
+                    "textDocument":{"uri":uri(&file)}, "position":{"line":line,"character":13}
+                }),
+            );
+            assert_eq!(hover["contents"]["value"], expected);
+        }
+    }
+    server.stop(30);
 }
 
 #[test]
@@ -2054,6 +2123,30 @@ impl Server {
                 return response;
             }
         }
+    }
+
+    fn start_watching(dir: &Path) -> Self {
+        let mut server = Self::start(dir);
+        server.request(
+            1,
+            "initialize",
+            json!({
+                "capabilities": {"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}}}
+            }),
+        );
+        server.notify("initialized", json!({}));
+        let Message::Request(watch) = server.receive() else {
+            panic!("missing watch request")
+        };
+        server.send(Response::new_ok(watch.id, Value::Null).into());
+        server
+    }
+
+    fn disk_change(&mut self, path: &Path, kind: u32) {
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes":[{"uri":uri(path),"type":kind}]}),
+        );
     }
 
     fn initialize_semantics(&mut self) -> Value {
