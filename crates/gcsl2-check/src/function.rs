@@ -1466,7 +1466,7 @@ impl Checker<'_> {
                 };
                 if let Some(diagnostic) = crate::failure::throws_claim_broken(&later, own, at) {
                     let found = extra.errors.clone();
-                    self.report_in(diagnostic, checked_in);
+                    self.diagnostics.propagated_claim(diagnostic, checked_in);
                     // Each error once.
                     let known = self
                         .def_call_set

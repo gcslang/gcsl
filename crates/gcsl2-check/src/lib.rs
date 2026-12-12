@@ -3337,14 +3337,8 @@ impl Checker<'_> {
     }
 
     fn report(&mut self, diagnostic: Diagnostic) {
-        self.report_in(diagnostic, self.checking_definition());
-    }
-
-    /// Reports `diagnostic` as found checking `definition`, the top-level
-    /// definition it was checked in, if any: for what is found of it only
-    /// after, when another is checked.
-    fn report_in(&mut self, diagnostic: Diagnostic, definition: Option<function::DefId>) {
-        self.diagnostics.push(diagnostic, definition);
+        self.diagnostics
+            .push(diagnostic, self.checking_definition());
     }
 
     /// Notes that checking went deeper than it allows, which is reported.

@@ -650,6 +650,28 @@ root(1)"#,
 }
 
 #[test]
+fn two_recursive_paths_to_one_error_break_a_claim_once() {
+    for (body, via) in [
+        ("a(n) + c(n)", "fn c(n: Int): Int { a(n) }"),
+        ("a(n) + (try a(n) catch 0)", ""),
+    ] {
+        let rendered = failure(&format!(
+            r#"fn a(n: Int): Int {{ if n <= 0 {{ throw "deep" }} else {{ b(n - 1) }} }}
+fn b(n: Int): Int throws Never {{ {body} }}
+{via}
+try a(1) catch 123"#
+        ));
+        assert_eq!(
+            rendered
+                .matches("this definition can also throw `Error::Message`")
+                .count(),
+            1,
+            "{body}\n{rendered}"
+        );
+    }
+}
+
+#[test]
 fn retrying_a_loop_or_lambda_still_reports_a_broken_recursive_claim() {
     for body in [
         "let mut result = none; for i in 0..1 { result := a(i) }",
