@@ -64,7 +64,14 @@ impl Checker<'_> {
                 return Test::Kind(Vec::new());
             };
             let value = self.load(slot, span);
-            return Test::Node(self.add(NodeKind::TestType { value, ty }, span));
+            return Test::Node(self.add(
+                NodeKind::TestType {
+                    value,
+                    ty,
+                    check_signatures: false,
+                },
+                span,
+            ));
         }
         if pattern.inside {
             return Test::Node(self.test_node(&Path::Slot(slot), ty, span));

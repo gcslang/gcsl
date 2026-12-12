@@ -13,12 +13,9 @@ impl Checker<'_> {
     /// signature after the type of the specific instance has been lost.
     pub(crate) fn record_host_signature(&mut self, body: BodyId, ty: &FnTy) {
         // Calls through a narrower signature need this in standalone
-        // programs too. The rest of the signature is only for the host.
+        // programs too, as do runtime tests against an open type.
         if ty.params.iter().any(|param| param.ty.holds_var()) {
             self.builder.set_generic_inputs(body);
-        }
-        if self.standard_host_only() {
-            return;
         }
         let mut params = Vec::with_capacity(ty.params.len() + 1);
         let mut needs_instance = false;
@@ -35,6 +32,9 @@ impl Checker<'_> {
         };
         self.builder
             .set_host_signature(body, params, result, needs_instance);
+        if self.standard_host_only() {
+            return;
+        }
         // A host's argument is converted as a call written here
         // converts it: whatever its own type, to the parameter's.
         let coercions = ty

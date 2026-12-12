@@ -557,9 +557,10 @@ impl Program {
         Fitting::new(self).fits(a, b)
     }
 
-    /// A host can supply a callable behind a broader type. Its shape
-    /// alone doesn't prove the body can take the advertised arguments.
-    pub(crate) fn host_callable_fits(
+    /// A host or a test against an open type can supply a callable
+    /// behind a broader type. Its shape alone doesn't prove the body can
+    /// take the advertised arguments.
+    pub(crate) fn callable_fits(
         &self,
         body: &crate::ir::Body,
         expected: &RtCallable,

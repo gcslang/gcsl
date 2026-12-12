@@ -766,7 +766,14 @@ mod tests {
                 NodeKind::Const(Value::Type(std::sync::Arc::new(ty))),
                 span(0),
             );
-            let is = builder.add(NodeKind::TestType { value, ty }, span(0));
+            let is = builder.add(
+                NodeKind::TestType {
+                    value,
+                    ty,
+                    check_signatures: false,
+                },
+                span(0),
+            );
             evaluate(builder.finish(is)).unwrap().to_string()
         };
         assert_eq!(test(thing(1), 7), "true");

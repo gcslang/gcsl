@@ -614,7 +614,17 @@ impl Checker<'_> {
                     ty: Ty::Bool,
                 };
             };
-            let node = self.add(NodeKind::TestType { value, ty }, span);
+            // A concrete bound has already passed report_untestable.
+            // An open one can acquire a signature only at the call.
+            let check_signatures = bound.holds_var() || matches!(bound, Ty::Any | Ty::Callable);
+            let node = self.add(
+                NodeKind::TestType {
+                    value,
+                    ty,
+                    check_signatures,
+                },
+                span,
+            );
             return Typed::new(node, Ty::Bool);
         }
         let outer = self.implicit_scope.replace(operand.ty.clone());

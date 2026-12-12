@@ -21,7 +21,9 @@ pub(super) struct TypeTesting {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
-    Language,
+    Language {
+        check_signatures: bool,
+    },
     HostArgument {
         place: gcsl2_diagnostics::Span,
         allow_ints: bool,
@@ -125,8 +127,8 @@ impl Machine<'_> {
 }
 
 impl TypeTesting {
-    pub(super) fn new(program: &Program, value: Value, ty: RtType) -> Self {
-        Self::value(program, value, ty, Purpose::Language)
+    pub(super) fn new(program: &Program, value: Value, ty: RtType, check_signatures: bool) -> Self {
+        Self::value(program, value, ty, Purpose::Language { check_signatures })
     }
 
     pub(super) fn host_answer(program: &Program, value: Value, ty: RtType, checked: bool) -> Self {
@@ -384,11 +386,16 @@ impl TypeTesting {
                 };
                 let body = program.body(function.body());
                 let fits = match self.purpose {
-                    Purpose::Language => body.shape().is_some_and(|own| own.fits(&callable.shape)),
+                    Purpose::Language {
+                        check_signatures: false,
+                    } => body.shape().is_some_and(|own| own.fits(&callable.shape)),
+                    Purpose::Language {
+                        check_signatures: true,
+                    } => program.callable_fits(body, &callable, false),
                     Purpose::HostArgument { .. } | Purpose::HostAnswer { .. } => {
                         self.erased |= body.needs_instance();
                         let checked = matches!(self.purpose, Purpose::HostAnswer { checked: true });
-                        !body.is_stateful() && program.host_callable_fits(body, &callable, checked)
+                        !body.is_stateful() && program.callable_fits(body, &callable, checked)
                     }
                 };
                 answer(self, fits);
@@ -443,7 +450,7 @@ impl TypeTesting {
 
 /// Tests an already computed value, without ever asking for more work.
 pub(crate) fn computed_fits(program: &Program, value: Value, ty: RtType) -> bool {
-    TypeTesting::new(program, value, ty)
+    TypeTesting::new(program, value, ty, false)
         .advance(program)
         .unwrap_or(false)
 }

@@ -1241,8 +1241,13 @@ impl CodeIdentities {
                 text(&mut frame.out, &mark.shown);
                 next.push(Work::Node(*operand));
             }
-            NodeKind::TestType { value, ty } => {
+            NodeKind::TestType {
+                value,
+                ty,
+                check_signatures,
+            } => {
                 out.push(32);
+                flag(out, *check_signatures);
                 nodes(&mut next, &[*value, *ty]);
             }
             NodeKind::TypeUnion(left, right) => {

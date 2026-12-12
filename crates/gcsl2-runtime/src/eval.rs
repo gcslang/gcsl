@@ -471,7 +471,7 @@ enum Task {
     Lookup(NodeId),
     /// Take a type and a value off the value stack, and push whether the
     /// value is of the type.
-    TestType,
+    TestType { check_signatures: bool },
     /// Go on with a test of a value's type, whose next value is on the top
     /// of the value stack, to be tested against the type.
     TestValue(Box<TypeTesting>, RtType),
@@ -1567,7 +1567,7 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::BindField(object));
                 self.force_at(&lazy, Some(self.code().node(id).span));
             }
-            Task::TestType => {
+            Task::TestType { check_signatures } => {
                 let Value::Type(ty) = self.pop() else {
                     unreachable!("the checker guarantees a type");
                 };
@@ -1576,6 +1576,7 @@ impl<'p> Machine<'p> {
                     self.program,
                     value,
                     (*ty).clone(),
+                    check_signatures,
                 )));
             }
             Task::TestValue(mut testing, ty) => {
@@ -3106,8 +3107,12 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Complete);
                 self.tasks.push(Task::Eval(needle));
             }
-            &NodeKind::TestType { value, ty } => {
-                self.tasks.push(Task::TestType);
+            &NodeKind::TestType {
+                value,
+                ty,
+                check_signatures,
+            } => {
+                self.tasks.push(Task::TestType { check_signatures });
                 self.tasks.push(Task::Eval(ty));
                 self.tasks.push(Task::Eval(value));
             }

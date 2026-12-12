@@ -1322,6 +1322,9 @@ pub enum NodeKind {
         value: NodeId,
         /// The type.
         ty: NodeId,
+        /// A type parameter can stand for a callable whose signature the
+        /// checker could not compare. Require runtime evidence in that case.
+        check_signatures: bool,
     },
     /// The union of two types.
     TypeUnion(NodeId, NodeId),
@@ -1493,7 +1496,7 @@ impl NodeKind {
             | NodeKind::Field(operand, _) => (Some(*operand), None, &[]),
             NodeKind::Object(object) => (None, None, &object.spreads),
             NodeKind::Lookup { object, key, .. } => (Some(*object), Some(*key), &[]),
-            NodeKind::TestType { value, ty } => (Some(*value), Some(*ty), &[]),
+            NodeKind::TestType { value, ty, .. } => (Some(*value), Some(*ty), &[]),
             NodeKind::TypeUnion(left, right) => (Some(*left), Some(*right), &[]),
             NodeKind::Arith(_, _, lhs, rhs)
             | NodeKind::Compare(_, _, lhs, rhs)
@@ -1691,7 +1694,9 @@ impl NodeKind {
             | NodeKind::Lookup {
                 object: a, key: b, ..
             }
-            | NodeKind::TestType { value: a, ty: b }
+            | NodeKind::TestType {
+                value: a, ty: b, ..
+            }
             | NodeKind::TypeUnion(a, b) => {
                 *a = node(*a);
                 *b = node(*b);

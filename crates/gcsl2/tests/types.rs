@@ -1404,6 +1404,58 @@ apply({cb = bad},Row)"#,
 }
 
 #[test]
+fn open_type_tests_need_more_than_the_shape_of_a_callback() {
+    values(&[
+        (
+            r#"type F = (Int): Int
+fn bad(_n: String): String { "oops" }
+fn good(n: Int): Int { n + 1 }
+fn id<T>(n: T): T { n }
+fn check<T>(x: Any, t: Type<T>) { x is t }
+[check(bad, F), check(good, F), check(id<String>, F), check(good, type (String): Int), check(good, type (Int): String), check(id<Int>, type (Never): Any), check(F, Type<F>)]"#,
+            "[false, true, false, false, false, true, true]",
+        ),
+        (
+            r#"type F = (Int): Int
+type Box<T> = distinct { value: T }
+fn bad(_n: String): String { "oops" }
+fn check<T>(x: Any, t: Type<T>) { x is t }
+[check([bad], List<F>), check({cb = bad}, type {cb: F}), check([bad, 3], type [F, Int]), check(Box<(String): String>{ value = bad }, Box<F>), check({cb = bad}, type { [String]: F })]"#,
+            "[false, false, false, false, false]",
+        ),
+        (
+            r#"type F = (Int): Int
+fn good(_n: Int): Int { abort "not called" }
+fn check(x: Any, t: Type) { x is t }
+[check(good, F), check(good, type (String): Int), check({cb = good; unused = abort "unused"}, type {cb: F})]"#,
+            "[true, false, true]",
+        ),
+        // A concrete bound can prove a signature the body erases.
+        (
+            r#"type F = (Int): Int
+fn id<T>(n: T): T { n }
+fn check(x: List<F>, t: Type<List<F>>) { x is t }
+check([id<Int>], List<F>)"#,
+            "true",
+        ),
+        (
+            r#"fn cast<T>(x: Any, t: Type<T>): T { if x is t { x } else { abort "no" } }
+fn good(n: Int): Int { n + 1 }
+let f = cast(good, type (Int): Int)
+[f(1), cast(2, Int), cast([3], List<Int>)]"#,
+            "[2, 2, [3]]",
+        ),
+    ]);
+    let message = failure(
+        r#"fn cast<T>(x: Any, t: Type<T>): T { if x is t { x } else { abort "wrong callback" } }
+fn bad(_n: String): String { "oops" }
+let f = cast(bad, type (Int): Int)
+f(1) + 1"#,
+    );
+    assert!(message.contains("wrong callback"), "{message}");
+}
+
+#[test]
 fn dynamic_guards_can_still_test_callable_shapes_and_type_values() {
     values(&[
         (

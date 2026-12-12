@@ -155,9 +155,9 @@ fn twice(value: Any, ty: Type<Int>): Int {
 
 A test against a type in a binding can look at the items of a list, which
 computes them, so `[1, "x"] is t` with `t` holding `List<Int>` is `false`.
-It can't tell callables apart by the types of their parameters, so a test
-whose type can be a callable type, on a value that can be a callable, is an
-error. See [Types](~gcsl2/language/types) for what tests can tell.
+If the checker can see that a test would have to tell two callables apart
+by their parameter or result types, it reports an error.
+See [Types](~gcsl2/language/types) for what tests can tell.
 
 This limit also applies to a callable in a list, a tuple or an object.
 For example, a test on an `Any` value can tell whether a field holds a
@@ -165,6 +165,19 @@ callable that takes one argument, using `(Never): Any`. It cannot tell
 whether the callable takes an `Int` and gives a `String`. A field holding a
 *type* can still be tested against `Type<(Int): String>`, because a type
 value includes the signature.
+
+A generic test may first encounter a callable type when the function runs.
+In that case, the test checks the signature the callable has kept, without
+calling it. If that signature cannot establish the requested types, the
+test gives `false`. For example, a generic function can share one body
+between calls and lose the types of a particular use.
+
+```gcsl
+fn accepts<T>(value: Any, ty: Type<T>): Bool { value is ty }
+fn increment(n: Int): Int { n + 1 }
+type Step = (Int): Int
+[accepts(increment, Step), accepts(increment, type (String): Int)]    # [true, false]
+```
 
 A [trait](~gcsl2/language/traits-and-methods) used as a type value keeps
 its type arguments. For example, a range gives integers, so it passes a
