@@ -1579,6 +1579,7 @@ impl Checker<'_> {
         });
         let body = *body;
         if let DefBody::Built(body) = body
+            && !self.unlinked()
             && self.modules.inspects()
         {
             let throws = self.inspected_throws(&ty);
@@ -2810,7 +2811,12 @@ impl Checker<'_> {
                 (None, _) => entry,
             };
         let entry = entry.filter(|_| ok);
-        if let Some(entry) = entry {
+        // The checker keeps the callable's type and the fact that its
+        // body succeeded. Runtime signatures, host argument conversions
+        // and source annotations are only read from linked code.
+        if let Some(entry) = entry
+            && !self.unlinked()
+        {
             self.builder.set_entry(body, entry);
             self.builder.set_shape(body, Arc::new(ty.shape()));
             let explanation = (self.modules.inspects() && ty.params.iter().all(|p| p.default))

@@ -209,7 +209,7 @@ impl Checker<'_> {
         };
         let param_tys = prototype.params.clone();
 
-        let shape = CallShape {
+        let shape = Arc::new(CallShape {
             params: param_tys
                 .iter()
                 .map(|param| ParamShape {
@@ -220,16 +220,18 @@ impl Checker<'_> {
                 })
                 .collect(),
             ordered: false,
-        };
+        });
         let lambda = self.builder.begin_body(0);
         self.builder.end_body();
-        self.builder.set_shape(lambda, Arc::new(shape.clone()));
-        self.record_signature(lambda, &prototype);
+        if !self.unlinked() {
+            self.builder.set_shape(lambda, shape.clone());
+            self.record_signature(lambda, &prototype);
+        }
         let id = (span.range, self.builder.current_body());
         let ty = LambdaTy {
             id,
             shown: shown(params.as_ref(), &param_tys, &undecided).into(),
-            shape: Arc::new(shape),
+            shape,
         };
         self.generic_log.push((lambda.index(), id));
         self.generics.insert(
