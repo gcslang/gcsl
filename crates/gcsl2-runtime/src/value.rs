@@ -14,6 +14,8 @@ use crate::lazy::{Lazy, dismantle};
 mod joined;
 mod list_index;
 
+pub(crate) use joined::PreviousWindow;
+
 /// A value a program computes.
 #[derive(Clone, Debug)]
 pub enum Value {

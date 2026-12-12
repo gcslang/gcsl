@@ -25,7 +25,7 @@ use gcsl2_diagnostics::Span;
 
 use crate::ir::{Coercion, Program};
 use crate::lazy::Lazy;
-use crate::value::{Function, List, Value};
+use crate::value::{Function, List, PreviousWindow, Value};
 
 /// How a rest is computed, and the code it is reported at.
 #[derive(Clone)]
@@ -64,6 +64,9 @@ pub(crate) enum Step {
         from: usize,
         size: usize,
         windows: bool,
+        /// Reuse the overlap if it is still live. The source and start
+        /// above are always the authoritative recipe.
+        previous: Option<Arc<PreviousWindow>>,
     },
     /// The items an iterator gives: `pull` called with `iterator` gives
     /// `[item, rest]`, or `none` at the end.

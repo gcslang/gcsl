@@ -725,6 +725,7 @@ impl ValueIdentities {
                 from,
                 size,
                 windows,
+                previous: _,
             } => {
                 recipe.hash.write(b"c");
                 recipe.list(source);

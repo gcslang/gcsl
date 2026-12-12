@@ -17,7 +17,7 @@ use crate::int::Int;
 use crate::ir::{Coercion, NodeId, NodeKind, Program};
 use crate::lazy::Lazy;
 use crate::rest::{Making, Step, calling_fails};
-use crate::value::{Cursor, Function, List, Next, Range, Value};
+use crate::value::{Cursor, Function, List, Next, PreviousWindow, Range, Value};
 
 /// A comparison of two lists whose lengths are being found, before their
 /// items are compared: see [`Machine::equal_lengths`].
@@ -41,20 +41,37 @@ pub(super) struct RestWork {
     /// called and waits for what it gave.
     waiting: Option<Lazy>,
     called: bool,
-    /// The items `Chunks` has gathered, and for windows, where the next
-    /// window starts.
-    gathered: Vec<Lazy>,
+    /// The chunk under construction and where the next window starts.
+    chunk: Chunk,
     next_window: Option<Cursor>,
+}
+
+enum Chunk {
+    /// Collect slots from the start of a chunk or window.
+    Gathering(Vec<Lazy>),
+    /// The cursor is already at the end of this overlapping window.
+    Sliding(List),
 }
 
 impl RestWork {
     pub(super) fn new(making: Making) -> Self {
+        let previous = match &making.step {
+            Step::Chunks {
+                previous: Some(hint),
+                ..
+            } => hint.resume(),
+            _ => None,
+        };
+        let (chunk, cursor) = match previous {
+            Some((window, end)) => (Chunk::Sliding(window), Some(end)),
+            None => (Chunk::Gathering(Vec::new()), None),
+        };
         Self {
             making,
-            cursor: None,
+            cursor,
             waiting: None,
             called: false,
-            gathered: Vec::new(),
+            chunk,
             next_window: None,
         }
     }
@@ -443,49 +460,66 @@ impl Machine<'_> {
             from,
             size,
             windows,
+            ..
         } = &work.making.step
         else {
             unreachable!("a chunk's work")
         };
         let (size, windows) = (*size, *windows);
         let cursor = work.cursor.get_or_insert_with(|| Cursor::at(source, *from));
-        while work.gathered.len() < size {
-            match cursor.next() {
-                Next::Item(item) => {
-                    if work.gathered.is_empty() {
-                        work.next_window = Some(cursor.clone());
+        let chunk = match &mut work.chunk {
+            Chunk::Gathering(items) => {
+                while items.len() < size {
+                    match cursor.next() {
+                        Next::Item(item) => {
+                            if windows && items.is_empty() {
+                                work.next_window = Some(cursor.clone());
+                            }
+                            items.push(item);
+                        }
+                        Next::End => break,
+                        Next::Need(rest) => return self.rest_waits(work, &rest, true),
                     }
-                    work.gathered.push(item);
                 }
-                Next::End => break,
-                Next::Need(rest) => return self.rest_waits(work, &rest, true),
+                List::new(std::mem::take(items))
             }
-        }
-        let gathered = std::mem::take(&mut work.gathered);
-        if gathered.is_empty() || (windows && gathered.len() < size) {
+            Chunk::Sliding(previous) => {
+                // Advance the recipe's start by exactly one slot as for
+                // a normal window. Only the new last slot can need work.
+                work.next_window.get_or_insert_with(|| {
+                    let mut start = Cursor::at(source, *from);
+                    let first = start.next();
+                    debug_assert!(matches!(first, Next::Item(_)));
+                    start
+                });
+                match cursor.next() {
+                    Next::Item(item) => previous.shifted(item),
+                    Next::End => return self.values.push(Value::List(List::new(Vec::new()))),
+                    Next::Need(rest) => return self.rest_waits(work, &rest, true),
+                }
+            }
+        };
+        let ended = chunk.known_len() < size;
+        if chunk.known_len() == 0 || (windows && ended) {
             return self.values.push(Value::List(List::new(Vec::new())));
         }
-        let ended = gathered.len() < size;
-        let after = if windows {
-            work.next_window.take()
-        } else {
-            work.cursor.take()
-        };
-        let rest = match after {
-            Some(after) if !ended => {
-                let (part, at) = after.part();
-                let fails = part.rest().is_some_and(Lazy::may_fail);
-                let step = Step::Chunks {
-                    source: part.clone(),
-                    from: at,
-                    size,
-                    windows,
-                };
-                Some(self.next_rest(step, span, fails))
-            }
-            _ => None,
-        };
-        let chunk = Lazy::done(Value::List(List::new(gathered)));
+        let rest = (!ended).then(|| {
+            let (after, previous) = match &work.next_window {
+                Some(start) => (start, PreviousWindow::after(&chunk, cursor)),
+                None => (&*cursor, None),
+            };
+            let (part, at) = after.part();
+            let fails = part.rest().is_some_and(Lazy::may_fail);
+            let step = Step::Chunks {
+                source: part.clone(),
+                from: at,
+                size,
+                windows,
+                previous,
+            };
+            self.next_rest(step, span, fails)
+        });
+        let chunk = Lazy::done(Value::List(chunk));
         self.values
             .push(Value::List(List::with_rest(vec![chunk], rest)));
     }
@@ -779,6 +813,7 @@ impl Machine<'_> {
                             from: 0,
                             size,
                             windows,
+                            previous: None,
                         };
                         List::with_rest(Vec::new(), Some(self.next_rest(step, span, fails)))
                     }

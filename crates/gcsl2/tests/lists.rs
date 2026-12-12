@@ -439,6 +439,68 @@ for i in 3..203 {
 }
 
 #[test]
+fn wide_windows_reach_their_last_slot_and_leave_unread_items_lazy() {
+    let text = numbers(401)
+        + "
+let ys = xs.filter(x => if x == 400 { throw \"past the prefix\" } else { x % 2 == 0 })
+let zs = ys.map(x => if x == 2 { throw \"unused\" } else { x }).windows(65)
+[zs[135][64], zs[0][0], zs[1][63], zs[64][0], zs[65][64], zs[130][5]]";
+    // 399 filter calls and five distinct items, including a shared one.
+    assert_eq!(counted(&text), ("[398, 0, 128, 128, 258, 270]".into(), 404));
+    let failing = numbers(401)
+        + "
+let ys = xs.filter(x => if x == 400 { throw \"past the prefix\" } else { x % 2 == 0 })
+ys.windows(65)[136][0]";
+    assert!(failure(&failing).contains("past the prefix"));
+}
+
+#[test]
+fn a_wide_window_shares_the_contents_identity_of_its_source_slice() {
+    let program = load(
+        "let xs = (0..300).toList().filter(x => x % 2 == 0)
+let ws = xs.windows(65)
+window = ws[70]
+copy = xs[70..135]",
+    );
+    let fields = fields(&program);
+    assert_eq!(fields.len(), 2);
+    assert_eq!(
+        fields[0].contents_identity().unwrap(),
+        fields[1].contents_identity().unwrap()
+    );
+}
+
+#[test]
+fn simultaneous_reads_of_wide_windows_and_the_source_keep_the_same_slots() {
+    let program = load(
+        "xs = (0..512).toList().filter(x => x % 2 == 0)
+let ws = xs.windows(72)
+first = ws[14]
+last = ws[184]
+copy = xs[184..256]",
+    );
+    let root = request(&program, Want::Look(program.root()));
+    let Some(View::Object(fields)) = root.view() else {
+        panic!("an object")
+    };
+    let barrier = std::sync::Barrier::new(fields.len());
+    std::thread::scope(|scope| {
+        for (_, field) in &fields {
+            scope.spawn(|| {
+                let made = field.identity();
+                barrier.wait();
+                request(&program, Want::Look(field.clone()));
+                assert_eq!(made, field.identity());
+            });
+        }
+    });
+    assert_eq!(
+        fields[2].1.contents_identity().unwrap(),
+        fields[3].1.contents_identity().unwrap()
+    );
+}
+
+#[test]
 fn growing_slices_share_reached_slots_without_computing_the_tail_or_unused_items() {
     let text = numbers(401)
         + "
