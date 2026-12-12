@@ -266,6 +266,50 @@ fn an_answer_that_comes_out_the_same_does_not_recompute_what_uses_it() {
 }
 
 #[test]
+fn questions_with_the_same_hash_keep_independent_answers() {
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    struct Colliding(u32);
+
+    impl std::hash::Hash for Colliding {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            state.write_u8(1);
+        }
+    }
+
+    impl Question<()> for Colliding {
+        type Answer = u32;
+
+        fn compute(&self, _: &Cx<'_, ()>) -> Result<u32, CutShort> {
+            Ok(self.0)
+        }
+
+        fn recover(&self, _: &Cycle) -> u32 {
+            unreachable!("an input asks for nothing")
+        }
+    }
+
+    impl Input<()> for Colliding {}
+
+    let mut engine = Engine::new(());
+    // The first question and the overflow table have the same lifetime.
+    for i in 0..50 {
+        engine.set(&Colliding(i), i + 100);
+    }
+    engine.evict(&Colliding(99));
+    engine.evict(&Colliding(0));
+    engine.evict(&Colliding(1));
+    engine.invalidate(&Colliding(2));
+    for i in (0..50).rev() {
+        assert_eq!(engine.ask(&Colliding(i)), if i < 3 { i } else { i + 100 });
+    }
+    engine.set(&Colliding(0), 100);
+    engine.invalidate_all::<Colliding>();
+    for i in 0..50 {
+        assert_eq!(engine.ask(&Colliding(i)), i);
+    }
+}
+
+#[test]
 fn evicting_a_derived_answer_refreshes_its_dependents() {
     let mut engine = Engine::new(world(&[("a", "hello")]));
     assert_eq!(engine.ask(&Twice("a")), 10);

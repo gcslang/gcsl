@@ -632,26 +632,67 @@ const SHARDS: usize = 64;
 /// asking many questions of one type at once rarely need the same lock.
 struct Answers<Q: Question<E>, E> {
     hasher: RandomState,
-    shards: Box<[Shard<Q, E>]>,
+    shards: Box<[Mutex<Shard<Q, E>>]>,
 }
 
-/// A part of the answers to the questions of one type.
-type Shard<Q, E> = Mutex<HashMap<Q, Arc<Slot<Q, E>>>>;
+/// A question can contain a path or a collection of names. Its slot
+/// already owns the key and we already hashed it to choose a shard.
+/// Keep a second map only for unequal questions with identical hashes.
+struct Shard<Q: Question<E>, E> {
+    primary: HashMap<u64, Arc<Slot<Q, E>>, std::hash::BuildHasherDefault<Prehashed>>,
+    collisions: HashMap<Q, Arc<Slot<Q, E>>>,
+}
+
+/// The table's randomly seeded hash, used as-is for the u64 index.
+#[derive(Default)]
+struct Prehashed(u64);
+
+impl std::hash::Hasher for Prehashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = u64::from_ne_bytes(bytes.try_into().expect("a single u64"));
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+}
+
+impl<Q: Question<E>, E> Shard<Q, E> {
+    fn get(&self, hash: u64, question: &Q) -> Option<&Arc<Slot<Q, E>>> {
+        let slot = self.primary.get(&hash)?;
+        if slot.key == *question {
+            Some(slot)
+        } else {
+            self.collisions.get(question)
+        }
+    }
+}
 
 impl<Q: Question<E>, E> Answers<Q, E> {
     fn new() -> Self {
         Self {
             hasher: RandomState::new(),
-            shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            shards: (0..SHARDS)
+                .map(|_| {
+                    Mutex::new(Shard {
+                        primary: HashMap::default(),
+                        collisions: HashMap::new(),
+                    })
+                })
+                .collect(),
         }
     }
 
     /// The part `question` is kept in.
-    fn shard(&self, question: &Q) -> &Shard<Q, E> {
-        // The hash's high bits, which the map in the part does not use
-        // first.
+    fn shard(&self, question: &Q) -> (u64, MutexGuard<'_, Shard<Q, E>>) {
+        // Leave the low bits for the bucket and the high bits for the
+        // hash table's control byte.
         let hash = self.hasher.hash_one(question);
-        &self.shards[(hash >> 58) as usize % SHARDS]
+        (hash, lock(&self.shards[(hash >> 32) as usize % SHARDS]))
     }
 }
 
@@ -885,7 +926,8 @@ impl<E: Send + Sync + 'static> Engine<E> {
     pub fn evict<Q: Question<E>>(&mut self, question: &Q) {
         self.revision += 1;
         self.with_table(|table: &Answers<Q, E>| {
-            if let Some(slot) = lock(table.shard(question)).get(question) {
+            let (hash, shard) = table.shard(question);
+            if let Some(slot) = shard.get(hash, question) {
                 *lock(&slot.state) = State::Empty;
             }
         });
@@ -909,7 +951,8 @@ impl<E: Send + Sync + 'static> Engine<E> {
         self.revision += 1;
         self.with_table(|table: &Answers<Q, E>| {
             for shard in &table.shards {
-                for slot in lock(shard).values() {
+                let shard = lock(shard);
+                for slot in shard.primary.values().chain(shard.collisions.values()) {
                     if let State::Done(memo) = &mut *lock(&slot.state) {
                         memo.stale = true;
                     }
@@ -962,8 +1005,8 @@ impl<E: Send + Sync + 'static> Engine<E> {
     /// The slot of `question`.
     fn slot<Q: Question<E>>(&self, question: &Q) -> Arc<Slot<Q, E>> {
         self.with_table(|table: &Answers<Q, E>| {
-            let mut slots = lock(table.shard(question));
-            if let Some(slot) = slots.get(question) {
+            let (hash, mut slots) = table.shard(question);
+            if let Some(slot) = slots.get(hash, question) {
                 return slot.clone();
             }
             let slot = Arc::new(Slot {
@@ -974,7 +1017,11 @@ impl<E: Send + Sync + 'static> Engine<E> {
                 waited: AtomicBool::new(false),
                 ring: Mutex::new(None),
             });
-            slots.insert(question.clone(), slot.clone());
+            if let std::collections::hash_map::Entry::Vacant(entry) = slots.primary.entry(hash) {
+                entry.insert(slot.clone());
+            } else {
+                slots.collisions.insert(question.clone(), slot.clone());
+            }
             slot
         })
     }
