@@ -1678,7 +1678,7 @@ fn has_lambda_in(ty: &Ty, seen: &mut Vec<Ty>) -> bool {
 /// while the rest of the block's declarations are being resolved.
 #[derive(Default)]
 struct Widening {
-    unchanged: Vec<*const TypeDef>,
+    aliases: HashMap<*const TypeDef, Option<Ty>>,
     references: crate::named::References,
 }
 
@@ -2169,9 +2169,10 @@ impl Ty {
     /// widening a directory's methods needn't copy every signature and its
     /// parameters when their results already have the required type.
     ///
-    /// Within this walk, remember the parameterless aliases that keep
-    /// their names. Two fields can name the same alias at every level,
-    /// so expanding each use separately would make a tree of a graph.
+    /// Within this walk, remember how each parameterless alias widened.
+    /// Two fields can name the same alias at every level, so expanding
+    /// each use separately would make a tree of a graph, even when the
+    /// only literal that widens is at the bottom.
     /// The input keeps the declarations alive throughout the walk.
     fn widened(&self, walk: &mut Widening) -> Option<Ty> {
         Some(match self {
@@ -2180,22 +2181,19 @@ impl Ty {
             // meaning holds no literal types worth widening.
             Ty::Named(named) if named.def.is_alias() => {
                 let def = Arc::as_ptr(&named.def);
-                if named.def.is_trait()
-                    || walk.unchanged.contains(&def)
-                    || named.def.recursive_when_widening(&mut walk.references)
-                {
+                if let Some(widened) = walk.aliases.get(&def) {
+                    return widened.clone();
+                }
+                if named.def.is_trait() || named.def.recursive_when_widening(&mut walk.references) {
                     return None;
                 }
                 let payload = named.payload();
                 let widened = payload.widen_in(walk);
-                if widened == *payload {
-                    if named.def.params.is_empty() && !matches!(payload, Ty::Error) {
-                        walk.unchanged.push(def);
-                    }
-                    return None;
-                } else {
-                    widened
+                let replacement = (widened != *payload).then_some(widened);
+                if named.def.params.is_empty() && !matches!(payload, Ty::Error) {
+                    walk.aliases.insert(def, replacement.clone());
                 }
+                return replacement;
             }
             Ty::Exact(inner) => Ty::Type(inner.clone()),
             Ty::Literal(literal) => literal.base(),
@@ -3790,6 +3788,35 @@ mod tests {
             throws: None,
             thunk: false,
         }))
+    }
+
+    #[test]
+    fn widening_a_literal_at_the_bottom_of_a_shared_alias_keeps_the_graph() {
+        let mut ty = string("source");
+        for i in 0..32 {
+            let span = Span::new(gcsl2_diagnostics::FileId::from_index(i), Default::default());
+            let id = DeclId::At(span, Role::Type);
+            let def = Arc::new(TypeDef::new(id, "Node".into(), vec![], DefKind::Alias));
+            def.set_target(ty);
+            let field = || Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])));
+            ty = object(&[("left", field()), ("right", field())]);
+        }
+        let mut widened = ty.widen();
+        for _ in 1..32 {
+            let Ty::Object(row) = widened else { panic!() };
+            let Ty::Object(left) = &row.fields()[0].1 else {
+                panic!()
+            };
+            let Ty::Object(right) = &row.fields()[1].1 else {
+                panic!()
+            };
+            assert!(Arc::ptr_eq(left, right));
+            widened = Ty::Object(left.clone());
+        }
+        assert_eq!(
+            widened,
+            object(&[("left", Ty::String), ("right", Ty::String)])
+        );
     }
 
     #[test]
