@@ -364,6 +364,21 @@ impl Modules {
     /// same units, and files found in the same order. Comparing trees by
     /// identity costs one comparison of addresses a file.
     pub fn same(&self, other: &Self) -> bool {
+        self.same_layout(
+            other,
+            |a, b| std::ptr::eq(&**a.parse.green(), &**b.parse.green()),
+            true,
+        )
+    }
+
+    /// Compare file positions and all loader decisions. Body edits can
+    /// move a public name without changing declaration order.
+    pub(crate) fn same_layout(
+        &self,
+        other: &Self,
+        mut files_match: impl FnMut(&UnitFile, &UnitFile) -> bool,
+        exact: bool,
+    ) -> bool {
         fn same_arc<T: PartialEq>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
             match (a, b) {
                 (None, None) => true,
@@ -376,13 +391,15 @@ impl Modules {
                 a.name == b.name
                     && a.parent == b.parent
                     && a.directory == b.directory
-                    && same_arc(a.declarations.as_ref(), b.declarations.as_ref())
+                    && (same_arc(a.declarations.as_ref(), b.declarations.as_ref())
+                        || (!exact
+                            && matches!((&a.declarations, &b.declarations),
+                            (Some(x), Some(y)) if x.order == y.order && x.exports == y.exports &&
+                                x.public_names().eq(y.public_names()))))
                     && same_arc(a.shared.as_ref(), b.shared.as_ref())
                     && a.files.len() == b.files.len()
                     && a.files.iter().zip(&b.files).all(|(a, b)| {
-                        a.file == b.file
-                            && a.prelude == b.prelude
-                            && std::ptr::eq(&**a.parse.green(), &**b.parse.green())
+                        a.file == b.file && a.prelude == b.prelude && files_match(a, b)
                     })
             })
             && self.targets == other.targets

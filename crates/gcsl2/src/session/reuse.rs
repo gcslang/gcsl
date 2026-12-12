@@ -141,9 +141,8 @@ fn a_retired_overlay_releases_its_parse_but_keeps_its_file_number() {
 }
 
 /// What each analysis computed. With no edit, or one to a file the module
-/// does not load, the program is the same, and nothing of it is computed
-/// again. After any edit to a file it loads, every definition is checked
-/// again: see section 1 of the plan. An analysis loads the whole prelude,
+/// does not load, the program is the same. In this fixture the import
+/// cycle makes every unit reachable from the changed unit. An analysis loads the whole prelude,
 /// so that a tool offers every name it declares: its library's files, and
 /// `io`, which they import.
 const COUNTS: &str = "\

@@ -79,6 +79,8 @@ pub(crate) struct Program;
 
 /// A program, as the loader gives it.
 pub(crate) struct Loaded {
+    /// A prior complete module analysis, never a chain of revisions.
+    pub(crate) baseline: Option<Arc<gcsl2_check::Baseline>>,
     /// Its units.
     pub(crate) modules: Modules,
     /// The language's prelude, and its file.
@@ -155,6 +157,9 @@ impl Question<Env> for ProgramDeclared {
             declared.set_unlinked();
         }
         declared.find_call_graph();
+        if let Some(base) = &loaded.baseline {
+            declared.reuse_from(base);
+        }
         Ok(Arc::new(declared))
     }
 
@@ -166,6 +171,9 @@ impl Question<Env> for ProgramDeclared {
 /// A top-level definition of the program, checked alone.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct CheckDefinition(pub(crate) Definition);
+
+/// Separate counter for jobs that take a verified answer without checking.
+struct ReusedDefinition;
 
 impl Question<Env> for CheckDefinition {
     type Answer = Option<Arc<CheckedDefinition>>;
@@ -184,10 +192,14 @@ impl Question<Env> for CheckDefinition {
     const WEIGHT: usize = 96;
 
     fn compute(&self, cx: &Cx<'_, Env>) -> Result<Self::Answer, CutShort> {
+        let declared = cx.ask(&ProgramDeclared)?;
+        if let Some(answer) = declared.reused_definition(self.0) {
+            computing::<ReusedDefinition>(cx);
+            return Ok(Some(answer));
+        }
         computing::<Self>(cx);
         #[cfg(test)]
         cx.env().counts.started.fetch_add(1, Ordering::Relaxed);
-        let declared = cx.ask(&ProgramDeclared)?;
         // One of definitions that use each other is answered with them.
         if let Some(members) = declared.group_of(self.0) {
             let group = cx.ask(&CheckGroup(members[0]))?;
@@ -555,6 +567,7 @@ mod tests {
         front.set(
             &Program,
             Some(Arc::new(Loaded {
+                baseline: None,
                 modules: loaded.modules,
                 prelude,
                 analyze: false,

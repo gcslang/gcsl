@@ -75,6 +75,7 @@ mod named;
 mod object;
 mod operation;
 mod replacement;
+mod reuse;
 mod shared;
 mod steps;
 mod string;
@@ -95,6 +96,7 @@ pub use module::{
     Declarations, Modules, Unit, UnitFile, UnitId, declarations, prelude_declarations,
 };
 pub use operation::{ExternKind, ExternUse, HostDeclaration};
+pub use reuse::Baseline;
 pub use shared::{Export, Member, Shared, export_of, exports_of, share};
 pub use ty::{
     DeclId, DefKind, FnTy, Literal, NamedTy, ObjectTy, ParamTy, Role, Ty, TypeDef, TypeVar,
@@ -593,6 +595,8 @@ pub struct Checked {
 /// What it holds is worked out in the order checking always has: the
 /// built-in types, the prelude, then the units, in the order given.
 pub struct Declared {
+    /// Answers whose input units are unchanged since a previous analysis.
+    reused: Option<reuse::Reused>,
     standard_host_only: bool,
     /// Whether no program is linked from it: see [`Declared::set_unlinked`].
     unlinked: bool,
@@ -2389,6 +2393,7 @@ impl Checker<'_> {
             "declaring a program checks none of its code"
         );
         Declared {
+            reused: None,
             standard_host_only: false,
             unlinked: false,
             graph: None,

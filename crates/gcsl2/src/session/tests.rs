@@ -35,14 +35,20 @@ fn parsing_follows_unsaved_directories_and_keeps_earlier_sources() {
     assert_eq!(session.file(member), Some(file));
     let marker = Path::new("/m/a/mod.gcsl");
     session.set_text(marker, "");
-    assert_eq!(session.parse_module(&Sequential, top).unwrap().files.len(), 1);
+    assert_eq!(
+        session.parse_module(&Sequential, top).unwrap().files.len(),
+        1
+    );
     session.clear_text(marker);
     session.set_text(member, "value = 2");
     let updated = session.parse_module(&Sequential, top).unwrap();
     assert_eq!(updated.files[1].file, file);
     assert_eq!(session.sources().file(file).text().as_ref(), "value = 2");
     session.clear_text(member);
-    assert_eq!(session.parse_module(&Sequential, top).unwrap().files.len(), 1);
+    assert_eq!(
+        session.parse_module(&Sequential, top).unwrap().files.len(),
+        1
+    );
     assert_eq!(sources.file(file).text().as_ref(), "value = 1");
 }
 
@@ -753,6 +759,50 @@ fn errors(result: io::Result<String>) -> String {
 /// It runs two seeds of 110 edits; `GCSL2_SESSION_SEEDS` and
 /// `GCSL2_SESSION_ROUNDS` give more of each, and `GCSL2_SESSION_FIRST`
 /// the first seed, to search further.
+#[test]
+fn body_edits_only_recheck_the_affected_units() {
+    let top = Path::new("/proj");
+    let path = Path::new("/proj/a/main.gcsl");
+    let host = Arc::new(MemoryHost::new()
+        .with_file("/proj/mod.gcsl", "")
+        .with_file(path, "fn val() { 1 }\nfn other() { val() }")
+        .with_file("/proj/b/lib.gcsl", "import a\nfn useA(): Int { a.other() }")
+        .with_file("/proj/c/users.gcsl", "import b\nfn indirect() { b.useA() }")
+        .with_file("/proj/d/data.gcsl", "type Name = distinct String\nfn named(x: Name): Name { x }\nfn next(x: Name) { named(x) }"));
+    let mut session = Session::new(host.clone(), &Options::new());
+    session.analyze_module(&Sequential, top).unwrap();
+    session.computations();
+    for body in ["2", "\"not an integer\"", "1 // 0", "missing", "4"] {
+        let text = format!("fn val() {{ {body} }}\nfn other() {{ val() }}");
+        session.set_text(path, text.clone());
+        let actual = session.analyze_module(&Threads(3), top).unwrap();
+        let counts = session.computations();
+        assert_eq!(
+            counts.get("ReusedDefinition"),
+            Some(&2),
+            "{body}: {counts:?}"
+        );
+        let mut fresh = Session::new(host.clone(), &Options::new());
+        fresh.set_text(path, text);
+        let expected = fresh.analyze_module(&Sequential, top).unwrap();
+        assert_eq!(
+            actual.canonical(&session.sources()),
+            expected.canonical(&fresh.sources()),
+            "{body}"
+        );
+    }
+    // Even an apparently compatible parameter change requires new tables.
+    session.set_text(path, "fn val(x: Int) { x }\nfn other() { val() }");
+    assert!(
+        !session
+            .analyze_module(&Sequential, top)
+            .unwrap()
+            .diagnostics
+            .is_empty()
+    );
+    assert!(!session.computations().contains_key("ReusedDefinition"));
+}
+
 #[test]
 fn a_session_gives_what_a_one_shot_function_gives_after_any_edits() {
     random_edits(false);

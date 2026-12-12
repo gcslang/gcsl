@@ -580,6 +580,7 @@ pub fn check_definitions(
     front.set(
         &checked::Program,
         Some(Arc::new(checked::Loaded {
+            baseline: None,
             modules: loaded.modules,
             prelude,
             analyze: false,

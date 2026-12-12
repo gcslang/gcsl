@@ -69,6 +69,7 @@ pub struct Session {
     /// At most one completed analysis. The session options and host are
     /// fixed, and editing any input advances the engine revision.
     last_analysis: Option<Snapshot>,
+    baseline: Option<Arc<gcsl2_check::Baseline>>,
 }
 
 struct Snapshot {
@@ -90,6 +91,7 @@ impl Session {
             overlay,
             sources: Arc::new(SourceMap::new()),
             last_analysis: None,
+            baseline: None,
         }
     }
 
@@ -114,6 +116,7 @@ impl Session {
             overlay,
             sources: Arc::new(SourceMap::new()),
             last_analysis: None,
+            baseline: None,
         }
     }
 
@@ -480,6 +483,7 @@ impl Session {
             front,
             jobs,
             checked::Loaded {
+                baseline: None,
                 modules: loaded.modules,
                 prelude: (prelude_file, prelude),
                 analyze,
@@ -557,6 +561,7 @@ impl Session {
                 front,
                 jobs,
                 checked::Loaded {
+                    baseline: if analyze { self.baseline.take() } else { None },
                     modules: loaded.modules,
                     prelude: (prelude_file, prelude),
                     analyze,
@@ -577,6 +582,9 @@ impl Session {
             phases.end(front.env(), "statements");
             diagnostics.extend(found);
             facts = learned;
+            if analyze && self.overlay.recording {
+                self.baseline = Some(declared.baseline(&answers));
+            }
             drop((declared, answers));
             phases.end(front.env(), "dropping");
         }
