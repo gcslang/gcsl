@@ -47,17 +47,13 @@ pub(super) fn class(args: &[Value]) -> Answer {
     Ok(Value::from(!text.is_empty() && text.chars().all(predicate)))
 }
 
-fn expansion_limit() -> ErrorKind {
-    ErrorKind::Aborted(Some("the resulting string is too large".into()))
-}
-
 fn append(output: &mut String, text: &str) -> Result<(), ErrorKind> {
     if text.len() > MAX_EXPANDED_BYTES.saturating_sub(output.len()) {
-        return Err(expansion_limit());
+        return Err(ErrorKind::string_too_large());
     }
     output
         .try_reserve(text.len())
-        .map_err(|_| expansion_limit())?;
+        .map_err(|_| ErrorKind::string_too_large())?;
     output.push_str(text);
     Ok(())
 }

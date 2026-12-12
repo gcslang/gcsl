@@ -3838,7 +3838,10 @@ impl<'p> Machine<'p> {
                 } else if right.is_empty() {
                     left
                 } else {
-                    format!("{left}{right}").into()
+                    let mut text = text::buffer(left.len().checked_add(right.len()), node.span)?;
+                    text.push_str(&left);
+                    text.push_str(&right);
+                    text.into()
                 }))
             }
             NodeKind::Join(JoinKind::List, ..) => {

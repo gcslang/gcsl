@@ -1,10 +1,20 @@
-//! Translate scalar positions to UTF-8 byte offsets. Copy only the result,
-//! so a small slice never keeps the rest of the source string alive.
+//! Build strings and translate scalar positions to UTF-8 byte offsets.
+//! Copy only the result, so a small slice never keeps the source alive.
 
 use std::sync::Arc;
 
-use super::{Machine, NodeId, NodeKind, SlotRef, Value};
+use super::{ErrorKind, EvalError, Machine, NodeId, NodeKind, SlotRef, Span, Value};
 use crate::lazy::{Lazy, WeakLazy};
+
+/// Check the requested length and reserve once. This covers construction
+/// of the buffer, not a later allocation to share it as an `Arc<str>`.
+pub(super) fn buffer(bytes: Option<usize>, span: Span) -> Result<String, EvalError> {
+    let failed = || EvalError::new(ErrorKind::string_too_large(), span);
+    let mut text = String::new();
+    text.try_reserve_exact(bytes.ok_or_else(failed)?)
+        .map_err(|_| failed())?;
+    Ok(text)
+}
 
 const MIN_BYTES: usize = 1024;
 
@@ -175,6 +185,18 @@ fn boundary(text: &str, len: usize, at: usize) -> usize {
 mod tests {
     use super::*;
     use crate::ir::Slot;
+
+    #[test]
+    fn impossible_string_sizes_abort_at_the_join() {
+        use gcsl2_diagnostics::{FileId, TextRange};
+        let span = Span::new(FileId::from_index(3), TextRange::default());
+        for size in [usize::MAX.checked_add(1), Some(usize::MAX)] {
+            let error = buffer(size, span).unwrap_err();
+            assert!(error.is_abort());
+            assert_eq!(error.span, span);
+            assert_eq!(error.kind, ErrorKind::string_too_large());
+        }
+    }
 
     #[test]
     fn lengths_match_live_allocations_not_byte_counts() {

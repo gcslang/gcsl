@@ -143,6 +143,11 @@ and any other is an error.
 `+` joins only strings: `"a" + 1` is an error. Interpolate the number
 instead: `"a{1}"`.
 
+If `+` or `join` cannot reserve the buffer for the combined text, the
+program aborts with `the resulting string is too large`. Allow space for
+the inputs and the result as well. The final copy into shared storage
+can still exhaust the host's memory.
+
 Comparisons look at code points alone, with no normalization or locale, so
 `"Z" < "a"` is `true`.
 

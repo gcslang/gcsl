@@ -21,12 +21,13 @@ pub(super) struct Places {
     left: Span,
     right: Span,
     item: Span,
+    expression: Span,
 }
 
 pub(super) enum Joined {
     Start(Places),
     Right(Places, usize, usize),
-    Finish(Arc<str>),
+    Finish(Arc<str>, Span),
 }
 
 impl Machine<'_> {
@@ -46,7 +47,7 @@ impl Machine<'_> {
         };
         let code = self.code();
         let mut item = None;
-        let mut left_call = None;
+        let mut sum = None;
         for i in body.input_count()..body.slot_count() {
             let node = code.node(body.initializer(Slot::new(i))?);
             match node.kind {
@@ -56,19 +57,21 @@ impl Machine<'_> {
                 } if matches!(code.node(index).kind, NodeKind::Index(Sequence::List, ..)) => {
                     item = Some(code.node(index).span);
                 }
-                NodeKind::Join(JoinKind::String, sum, right) if right == call => {
-                    let NodeKind::Join(JoinKind::String, left, _) = code.node(sum).kind else {
+                NodeKind::Join(JoinKind::String, prefix, right) if right == call => {
+                    let NodeKind::Join(JoinKind::String, left, _) = code.node(prefix).kind else {
                         return None;
                     };
-                    left_call = Some(code.node(left).span);
+                    sum = Some((code.node(left).span, node.span));
                 }
                 _ => {}
             }
         }
+        let (left, expression) = sum?;
         let places = Places {
-            left: left_call?,
+            left,
             right: code.node(call).span,
             item: item?,
+            expression,
         };
         Some((
             places,
@@ -116,7 +119,8 @@ impl Machine<'_> {
                     unreachable!("a right half is a list slice");
                 };
                 let end = list.len().expect("the parent found the length");
-                self.tasks.push(Task::Joined(Joined::Finish(separator)));
+                self.tasks
+                    .push(Task::Joined(Joined::Finish(separator, places.expression)));
                 self.join_half(places, 0, end)?;
             }
             Joined::Right(places, from, to) => {
@@ -124,7 +128,7 @@ impl Machine<'_> {
                 self.join_frame(places.right)?;
                 self.join_half(places, from, to)?;
             }
-            Joined::Finish(separator) => {
+            Joined::Finish(separator, span) => {
                 let last = self.pop();
                 let Value::List(list) = self.pop() else {
                     unreachable!("the slice is on the stack");
@@ -133,7 +137,7 @@ impl Machine<'_> {
                 self.values.push(if items.len() == 1 {
                     last
                 } else {
-                    Value::String(combine(items, &separator))
+                    Value::String(combine(items, &separator, span)?)
                 });
             }
         }
@@ -159,7 +163,7 @@ impl Machine<'_> {
 
 /// Once the slice's items have all succeeded, assemble it in one buffer
 /// instead of copying the text once per level of the call tree.
-fn combine(items: &[Lazy], separator: &str) -> Arc<str> {
+fn combine(items: &[Lazy], separator: &str, span: Span) -> Result<Arc<str>, EvalError> {
     fn text(item: &Lazy) -> &Arc<str> {
         let Some(Value::String(text)) = item.computed().map(Value::plain_ref) else {
             unreachable!("each item was forced as a string");
@@ -171,17 +175,20 @@ fn combine(items: &[Lazy], separator: &str) -> Arc<str> {
         let mut nonempty = parts.clone().filter(|part| !part.is_empty());
         let first = nonempty.next();
         if nonempty.next().is_none() {
-            return first.unwrap_or_else(|| text(&items[0])).clone();
+            return Ok(first.unwrap_or_else(|| text(&items[0])).clone());
         }
     }
+    let bytes = separator.len().checked_mul(parts.len() - 1).and_then(|n| {
+        parts
+            .clone()
+            .try_fold(n, |total, s| total.checked_add(s.len()))
+    });
+    let mut result = super::text::buffer(bytes, span)?;
     let first = parts.next().expect("a nonempty slice");
-    let bytes =
-        first.len() + separator.len() * parts.len() + parts.clone().map(|s| s.len()).sum::<usize>();
-    let mut result = String::with_capacity(bytes);
     result.push_str(first);
     for part in parts {
         result.push_str(separator);
         result.push_str(part);
     }
-    result.into()
+    Ok(result.into())
 }

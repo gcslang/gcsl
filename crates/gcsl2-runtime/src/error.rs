@@ -182,6 +182,10 @@ pub struct ArgumentNotTaken {
 }
 
 impl ErrorKind {
+    pub(crate) fn string_too_large() -> Self {
+        Self::Aborted(Some("the resulting string is too large".into()))
+    }
+
     /// Whether it is an abort: a failure no `catch` can catch, because an
     /// program aborted, an evaluation passed a limit on what it can use,
     /// or its host broke the contract.
