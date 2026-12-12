@@ -698,8 +698,8 @@ pub struct LoopNode {
 
 /// How to report a condition that does not hold, as `assert` does.
 ///
-/// Its operands are strings: the debug form of each part of the condition,
-/// in order, then the message written for it, if there is one. The report
+/// Its operands are strings: the message written for the condition, if
+/// there is one, then the debug form of each part in order. The report
 /// says the condition, then each part's text and value, leaving out a part
 /// whose text is its value, as a literal's is. When the condition compares
 /// its first two parts for equality, and their values are long, it shows
@@ -1336,9 +1336,10 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    /// The nodes this one computes from, in the order they are first
-    /// evaluated. An operation that can stop early, such as `And`, might
-    /// not evaluate them all.
+    /// The inputs of this node in its own body. Ordinary operations
+    /// evaluate them in this order. A lazy operation decides which to
+    /// evaluate and when. For example, a `Match` lists all arms before
+    /// its guards but tests the guards before evaluating the chosen arm.
     pub fn operands(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
         let extra: &[NodeId] = match self {
             NodeKind::Match { guards, .. } => guards,
@@ -1538,7 +1539,8 @@ impl NodeKind {
     }
 
     /// Replaces each node and body this one refers to with what `node` and
-    /// `body` give for it.
+    /// `body` give for it. This includes all [operands](Self::operands)
+    /// and references into other bodies, such as a loop's control node.
     fn renumber(&mut self, node: &impl Fn(NodeId) -> NodeId, body: &impl Fn(BodyId) -> BodyId) {
         let each = |nodes: &mut [NodeId]| {
             for id in nodes {
@@ -1625,11 +1627,7 @@ impl NodeKind {
             | NodeKind::Interpolate {
                 values: operands, ..
             } => each(operands),
-            NodeKind::BuiltinMany(_, operands) => {
-                for operand in operands {
-                    *operand = node(*operand);
-                }
-            }
+            NodeKind::BuiltinMany(_, operands) => each(operands),
             NodeKind::Object(object) => {
                 each(&mut object.spreads);
                 each(&mut object.keys);
@@ -3476,5 +3474,148 @@ impl ProgramBuilder {
         slots.sort_unstable();
         slots.dedup();
         slots.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gcsl2_diagnostics::{SourceMap, TextRange};
+
+    /// Every direct operand moves exactly once. The evaluator also
+    /// consumes the same sequence backwards to put work on its stack.
+    fn relocate(mut kind: NodeKind, operands: &[NodeId]) -> NodeKind {
+        let node = |id: NodeId| NodeId(id.0 + 10);
+        assert!(kind.operands().eq(operands.iter().copied()));
+        kind.renumber(&node, &|id| BodyId(id.0 + 20));
+        assert!(kind.operands().eq(operands.iter().copied().map(node)));
+        assert!(
+            kind.operands()
+                .rev()
+                .eq(operands.iter().rev().copied().map(node))
+        );
+        kind
+    }
+
+    #[test]
+    fn relocation_keeps_the_order_of_operand_groups_and_optional_inputs() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(NodeId);
+        relocate(
+            NodeKind::Object(ObjectNode {
+                shape: Arc::new(Shape::new([])),
+                spreads: vec![a, b],
+                fields: vec![],
+                keys: Box::new([c, d]),
+                dynamic: vec![],
+                definitions: None,
+            }),
+            &[a, b, c, d],
+        );
+        relocate(
+            NodeKind::Report(Box::new(ReportNode {
+                condition: "x == y".into(),
+                texts: vec!["x".into(), "y".into()],
+                shown: vec![a, b],
+                compares: true,
+                message: Some(c),
+            })),
+            &[c, a, b],
+        );
+        relocate(
+            NodeKind::Contains {
+                kind: ContainsKind::Item,
+                negate: false,
+                needle: a,
+                haystack: b,
+                by: Some(Box::new(EqualBy {
+                    project: c,
+                    tests: Arc::from([]),
+                })),
+                keys: None,
+            },
+            &[a, b, c],
+        );
+        relocate(NodeKind::Throw(a, None), &[a]);
+        relocate(NodeKind::Throw(a, Some(b)), &[a, b]);
+    }
+
+    #[test]
+    fn relocation_moves_loop_control_without_making_it_an_operand() {
+        let kind = NodeKind::Loop(Box::new(LoopNode {
+            iterate: Iterate::Pull { positions: false },
+            iterable: Some(NodeId(1)),
+            pull: Some(NodeId(2)),
+            body: BodyId(4),
+            initial: vec![],
+            control: NodeId(3),
+            exits: vec![],
+            collect: false,
+            returns: false,
+            keys: None,
+        }));
+        let NodeKind::Loop(moved) = relocate(kind, &[NodeId(1), NodeId(2)]) else {
+            unreachable!()
+        };
+        assert_eq!(moved.control, NodeId(13));
+        assert_eq!(moved.body, BodyId(24));
+    }
+
+    #[test]
+    fn relocating_a_fragment_preserves_lazy_branches_and_code_identity() {
+        let span = Span::new(SourceMap::new().add("test", ""), TextRange::default());
+        let build = |move_fragment: bool, fallback: bool| {
+            let mut builder = ProgramBuilder::new();
+            if move_fragment {
+                // Shift both node and body numbers before adding the entry.
+                builder.add(NodeKind::Unreachable, span);
+                let entry = builder.begin_fragment();
+                builder.open_only(vec![entry]);
+            }
+            let body = builder.begin_body(0);
+            let value = builder.add(NodeKind::Const(Value::Bool(true)), span);
+            let dead = builder.add(NodeKind::Unreachable, span);
+            let guard = builder.add(NodeKind::Const(Value::Bool(false)), span);
+            let choose = builder.add(
+                NodeKind::Match {
+                    scrutinee: value,
+                    tests: vec![ArmTest::Guard(0), ArmTest::Any],
+                    arms: vec![dead, value],
+                    guards: vec![guard],
+                },
+                span,
+            );
+            builder.set_entry(body, choose);
+            builder.end_body();
+            let catch = builder.begin_body(1);
+            let result = builder.add(NodeKind::Const(Value::Bool(fallback)), span);
+            builder.set_entry(catch, result);
+            builder.end_body();
+            let root = builder.add(
+                NodeKind::Try(Box::new(TryNode {
+                    body,
+                    catch: Some(catch),
+                })),
+                span,
+            );
+            let program = Arc::new(builder.finish(root));
+            let code = program.fragment(program.entry());
+            assert!(code.node(program.root()).kind.operands().next().is_none());
+            let choose = code.body(BodyId(1)).entry_node().unwrap();
+            assert!(
+                code.node(choose)
+                    .kind
+                    .operands()
+                    .eq([0, 1, 0, 2].map(NodeId))
+            );
+            assert!(matches!(
+                crate::evaluate(program.clone()),
+                Ok(Value::Bool(true))
+            ));
+            crate::CodeIdentities::new(program).entry_hash()
+        };
+        let original = build(false, false);
+        assert_eq!(original, build(true, false));
+        // The unentered catch still contributes to the program's identity.
+        assert_ne!(original, build(true, true));
     }
 }
