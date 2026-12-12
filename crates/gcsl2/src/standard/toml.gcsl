@@ -1,0 +1,20 @@
+import Data, converted from "data"
+import Instant from "time"
+
+let extern "builtin" fn tomlRead(text: String, instant: Type): [Any] | { line: Int; column: Int; reason: String }
+let extern "builtin" fn tomlWrite(value: Any): String | { path: String; found: String }
+let extern "builtin" fn dataDecode<T>(value: Any, into: Type<T>, allowExtra: Bool): T throws Error::Mismatch
+
+# Read a TOML document, optionally checking it against a declared type.
+fn parse<T>(text: String, into: Type<T> = Data, allowExtra: Bool = false): T throws Error::Syntax | Error::Mismatch {
+    let result = tomlRead(text, Instant)
+    if result is [Any] { return dataDecode(result[0], into, allowExtra) }
+    throw Error::Syntax{ format = "toml"; line = result.line; column = result.column; reason = result.reason }
+}
+
+# Write an object as a TOML document.
+fn write(value: Any): String throws Error::NotData {
+    let result = tomlWrite(converted(value))
+    if result is String { return result }
+    throw Error::NotData{ path = result.path; found = result.found }
+}

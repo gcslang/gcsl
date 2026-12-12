@@ -5,6 +5,7 @@ mod json;
 mod number;
 mod text;
 mod time;
+pub(crate) mod toml;
 
 use std::sync::Arc;
 
@@ -91,6 +92,15 @@ primitives! {
     JsonWrite: "jsonWrite"(Any, optional(IntType), Bool) -> RtType::union([
         StringType, record([("path", StringType), ("found", StringType)]),
     ]), &[0], json::write;
+    /// TOML data, with offset timestamps carrying the supplied instant type.
+    TomlRead: "tomlRead"(StringType, type_arg()) -> RtType::union([
+        RtType::Tuple([Any].into()),
+        record([("line", IntType), ("column", IntType), ("reason", StringType)]),
+    ]), &[], by_machine;
+    /// TOML text or the path and kind of a value that cannot be written.
+    TomlWrite: "tomlWrite"(Any) -> RtType::union([
+        StringType, record([("path", StringType), ("found", StringType)]),
+    ]), &[0], toml::write;
     /// Check and convert a decoded document against its target type.
     DataDecode: "dataDecode"(Any, type_arg(), Bool) -> Any, &[0], by_machine;
     /// Read a timestamp with a UTC offset, keeping the fractional second.

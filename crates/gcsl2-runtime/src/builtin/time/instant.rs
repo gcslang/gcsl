@@ -46,7 +46,7 @@ fn offset(zone: &str) -> Option<i64> {
     Some((h * 60 + m) * if zone.starts_with('-') { -60 } else { 60 })
 }
 
-fn parse(text: &str) -> Option<Int> {
+pub(in crate::builtin) fn parse(text: &str) -> Option<Int> {
     let (date, time) = text.split_once(['T', 't'])?;
     let (year_month, d) = date.rsplit_once('-')?;
     let (y, m) = year_month.rsplit_once('-')?;
