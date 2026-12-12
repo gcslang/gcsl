@@ -3636,7 +3636,7 @@ fn type_definition(ty: &Ty) -> Option<SymbolKey> {
 /// Types shown as text, each shown once.
 #[derive(Default)]
 pub(crate) struct Texts {
-    shown: HashMap<String, Arc<str>>,
+    shown: std::collections::HashSet<Arc<str>>,
     /// The texts of literal types, by literal.
     literals: HashMap<crate::ty::Literal, TypeText>,
     /// The texts of types whose parts are shared, as a definition's type
@@ -3712,11 +3712,11 @@ impl Texts {
 
     /// `text`, shared with any other the same.
     fn intern(&mut self, text: String) -> Arc<str> {
-        if let Some(shared) = self.shown.get(&text) {
+        if let Some(shared) = self.shown.get(text.as_str()) {
             return shared.clone();
         }
-        let shared: Arc<str> = text.as_str().into();
-        self.shown.insert(text, shared.clone());
+        let shared: Arc<str> = text.into();
+        self.shown.insert(shared.clone());
         shared
     }
 
