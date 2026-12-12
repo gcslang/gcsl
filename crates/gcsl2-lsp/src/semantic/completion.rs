@@ -89,7 +89,14 @@ pub(super) fn complete(
         } else {
             name
         };
-        if let Some(quality) = quality(name, query, &folded) {
+        // Cases are ready-to-insert patterns, so a quoted family already
+        // includes the opening backtick removed from the search query.
+        let search_name = if candidate.origin == Origin::Case {
+            name.trim_start_matches('`')
+        } else {
+            name
+        };
+        if let Some(quality) = quality(search_name, query, &folded) {
             let contextual = matches!(
                 candidate.origin,
                 Origin::Parameter
@@ -370,7 +377,7 @@ fn candidate_item(
     } else {
         format!("{label} ")
     };
-    let filter = if quoted {
+    let filter = if quoted && !name.starts_with('`') {
         format!("`{name}")
     } else {
         name.to_owned()

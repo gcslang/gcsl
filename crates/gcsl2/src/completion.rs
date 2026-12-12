@@ -1531,22 +1531,30 @@ impl Analysis {
         let Some(cases) = self.tables.cases(file, at.text_range()) else {
             return (place, Vec::new());
         };
-        let written = written_patterns(arms);
+        let open = cases.cases.iter().any(|case| case.open);
+        let written = if open {
+            written_patterns(arms)
+        } else {
+            HashSet::new()
+        };
         let mut candidates: Vec<Candidate> = Vec::new();
         for case in &cases.cases {
             if case.open {
                 // An open enum: its members, then `else`.
-                let name = case.written.clone();
-                let members = case
-                    .symbol
-                    .and_then(|_| self.members_named(file, offset, &name))
-                    .unwrap_or_default();
-                for mut member in members {
-                    let full: Arc<str> = format!("{name}::{}", member.name).into();
+                let Some(symbol) = case.symbol else {
+                    continue;
+                };
+                // Look up the actual name, then quote each part separately.
+                // The displayed spelling of a family can include backticks.
+                let name = &self.symbol(symbol).name;
+                let family = gcsl2_syntax::name::display(name);
+                for mut member in self.members_named(file, offset, name) {
+                    let part = gcsl2_syntax::name::display(&member.name);
+                    let full = format!("{family}::{part}");
                     if written.contains(&full) {
                         continue;
                     }
-                    member.name = full;
+                    member.name = full.into();
                     member.origin = Origin::Case;
                     candidates.push(member);
                 }
@@ -1566,7 +1574,6 @@ impl Analysis {
                 hides: None,
             });
         }
-        let open = cases.cases.iter().any(|case| case.open);
         if open && !cases.has_else {
             candidates.push(Candidate {
                 name: "else".into(),
@@ -1584,7 +1591,7 @@ impl Analysis {
     }
 
     /// The members of the enum `name`, visible at `offset` in `file`.
-    fn members_named(&self, file: FileId, offset: TextSize, name: &str) -> Option<Vec<Candidate>> {
+    fn members_named(&self, file: FileId, offset: TextSize, name: &str) -> Vec<Candidate> {
         // As after `name::`, without the syntax.
         let prefix = format!("{name}::");
         let visible = self.tables.visible(
@@ -1607,12 +1614,11 @@ impl Analysis {
         }
         let all = visible
             .iter()
-            .map(|(written, symbol, origin)| (written.clone(), *symbol, *origin));
+            .map(|(name, symbol, origin)| (name, *symbol, *origin));
         let shared = units.into_iter().flat_map(|unit| {
             self.tables
                 .shared(unit, true)
-                .map(|named| (named.name.clone(), named.symbol, Origin::Imported))
-                .collect::<Vec<_>>()
+                .map(|named| (&named.name, named.symbol, Origin::Imported))
         });
         for (written, symbol, origin) in all.chain(shared) {
             let Some(member) = written.strip_prefix(&prefix) else {
@@ -1622,7 +1628,7 @@ impl Analysis {
                 found.push(self.candidate(member.into(), symbol, origin));
             }
         }
-        Some(found)
+        found
     }
 
     /// What can be written at `offset` in `file`, in `import`, an `import`
@@ -1957,9 +1963,9 @@ fn written_fields(block: &SyntaxNode, typing: Option<&SyntaxToken>) -> HashSet<A
         .collect()
 }
 
-/// The patterns the arms of `arms`, a `match` or a `catch`, write, as
-/// written.
-fn written_patterns(arms: &SyntaxNode) -> HashSet<Arc<str>> {
+/// The patterns already written, ignoring trivia and optional backticks,
+/// so `` `Shape`::Square `` also handles `Shape::Square`.
+fn written_patterns(arms: &SyntaxNode) -> HashSet<String> {
     arms.children()
         .filter(|node| node.kind() == SyntaxKind::MatchArm)
         .filter_map(|arm| {
@@ -1969,13 +1975,22 @@ fn written_patterns(arms: &SyntaxNode) -> HashSet<Arc<str>> {
             let pattern = arm
                 .children()
                 .find(|node| node.text_range().end() <= arrow.text_range().start())?;
-            let text: String = pattern
+            let mut text = String::new();
+            for token in pattern
                 .descendants_with_tokens()
                 .filter_map(|element| element.into_token())
                 .filter(|token| !token.kind().is_trivia())
-                .map(|token| token.text().to_string())
-                .collect();
-            Some(Arc::from(text))
+            {
+                if token.kind() == SyntaxKind::QuotedIdent
+                    && let Ok(name) = gcsl2_syntax::name::text(token.kind(), token.text())
+                    && gcsl2_syntax::name::is_plain(name)
+                {
+                    text.push_str(name);
+                } else {
+                    text.push_str(token.text());
+                }
+            }
+            Some(text)
         })
         .collect()
 }

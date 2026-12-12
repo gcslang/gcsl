@@ -153,6 +153,8 @@ roles, such as type, parameter, function, and method.
 Type part of a name to see matching names and keywords. When the cursor
 is inside a name, accepting a suggestion replaces the whole name. An
 existing `=` on a named argument or `=>` on a match arm stays in place.
+In a `match` on an enum, completion lists unhandled members and adds
+backticks where needed, as in `` Shape::`half circle` => ``.
 
 After a dot, completion suggests fields and methods of the value on the
 left. It can also offer named arguments and fields still needed in a

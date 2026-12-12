@@ -1682,6 +1682,23 @@ fn f(s: Shape): Int {
 }
 
 #[test]
+fn enum_cases_look_up_names_and_offer_only_unhandled_spellings() {
+    let asked = one("type `if` = enum
+type `if`::`A space` = { side: Int }
+type `if`::`else` = { n: Int }
+type `if`::Plain = { value: Int }
+fn f(s: `if`): Int {
+    match s {
+        `if`::`A space` => 1
+        `if`::`Plain` => 2
+        ‸
+    }
+}");
+    let found = asked.completions();
+    assert_eq!(names(&found.candidates), ["`if`::`else`", "else"]);
+}
+
+#[test]
 fn a_catch_whose_errors_are_not_known_offers_else() {
     // A callable in a field whose written type gives no errors throws
     // `Error`: any.

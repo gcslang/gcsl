@@ -1829,6 +1829,8 @@ fn completion_replaces_one_name_and_keeps_existing_separators() {
         "test dev.peios.build() { 1 }\n",
         "type Status = enum\n",
         "type Status::Done = { n: Int }\n",
+        "type `if` = enum\n",
+        "type `if`::`a 😀 id` = { n: Int }\n",
     );
     std::fs::write(&path, definitions).unwrap();
     let mut server = Server::start(dir);
@@ -1924,6 +1926,13 @@ fn completion_replaces_one_name_and_keeps_existing_separators() {
             "Status::Done",
         ),
         (
+            "fn run(x: `if`): Int { match x { ",
+            "`i‸f`::Won",
+            " => 1 } }",
+            "`if`::`a 😀 id` =>",
+            "`if`::`a 😀 id`",
+        ),
+        (
             "import check@",
             "de‸v",
             " from lib",
@@ -1965,6 +1974,9 @@ fn completion_replaces_one_name_and_keeps_existing_separators() {
             .iter()
             .find(|item| item["label"] == label)
             .unwrap_or_else(|| panic!("missing {label} for {before}{token}{after}: {result}"));
+        if label.starts_with("`if`::") {
+            assert_eq!(item["filterText"], replacement);
+        }
         assert_eq!(
             item["textEdit"],
             json!({
