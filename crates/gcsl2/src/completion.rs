@@ -994,6 +994,22 @@ impl Analysis {
         file: FileId,
         offset: TextSize,
     ) -> Completions {
+        self.completions_filtering_names(parse, file, offset, |_, _| true)
+    }
+
+    /// As [`Self::completions_with_parse`], allowing a tool to skip copying
+    /// signatures and documentation for names it will discard. For visible
+    /// names in expressions, types and property annotations, `keep` sees
+    /// the typed range and each name in lookup order after shadowing.
+    /// Other candidates, such as members, keywords and suggested argument
+    /// values, are returned as usual.
+    pub fn completions_filtering_names(
+        &self,
+        parse: &gcsl2_syntax::Parse,
+        file: FileId,
+        offset: TextSize,
+        mut keep: impl FnMut(TextRange, &str) -> bool,
+    ) -> Completions {
         let root = parse.syntax();
         let offset = offset.min(root.text_range().end());
         if let Some(typed) = extern_provider_at(&root, file, offset) {
@@ -1033,10 +1049,11 @@ impl Analysis {
             return self.after_kind(file, offset, &separator).unwrap_or(empty);
         }
         let found = match at.before.as_ref().map(SyntaxToken::kind) {
-            Some(SyntaxKind::LBracket) if at.before.as_ref().is_some_and(property_open) => Some((
-                Place::Property,
-                self.names_at(file, offset, NameQuery::Property).collect(),
-            )),
+            Some(SyntaxKind::LBracket) if at.before.as_ref().is_some_and(property_open) => {
+                let mut names = Vec::new();
+                self.add_names(&mut names, at.typed, NameQuery::Property, &mut keep);
+                Some((Place::Property, names))
+            }
             Some(SyntaxKind::Dot | SyntaxKind::QuestionDot) => {
                 let dot = at.before.as_ref().expect("matched above");
                 self.after_dot(file, offset, dot)
@@ -1045,7 +1062,7 @@ impl Analysis {
                 let colons = at.before.as_ref().expect("matched above");
                 self.after_colons(file, offset, colons)
             }
-            _ => self.place_at(&root, &at, file, offset),
+            _ => self.place_at(&root, &at, file, offset, &mut keep),
         };
         let Some((place, candidates)) = found else {
             return empty;
@@ -1173,6 +1190,7 @@ impl Analysis {
         at: &At,
         file: FileId,
         offset: TextSize,
+        keep: &mut dyn FnMut(TextRange, &str) -> bool,
     ) -> Option<(Place, Vec<Candidate>)> {
         let anchor = match &at.name {
             Some(name) => name.parent()?,
@@ -1197,10 +1215,11 @@ impl Analysis {
             .and_then(|name| name.parent())
             .is_some_and(|parent| parent.kind() == SyntaxKind::Name);
         if !declaring && in_type(&anchor, offset) {
-            let names = self.names_at(file, offset, NameQuery::Type);
-            return Some((Place::TypeName, names.collect()));
+            let mut names = Vec::new();
+            self.add_names(&mut names, at.typed, NameQuery::Type, keep);
+            return Some((Place::TypeName, names));
         }
-        if let Some(found) = self.argument_at(file, offset, at) {
+        if let Some(found) = self.argument_at(file, offset, at, keep) {
             return Some(found);
         }
         if let Some(block) = statement_start(at, &anchor) {
@@ -1217,7 +1236,7 @@ impl Analysis {
                     })
                     .collect();
                 if !declaring {
-                    self.add_expression_candidates(&mut candidates, file, offset);
+                    self.add_names(&mut candidates, at.typed, NameQuery::Expression, keep);
                 }
                 return Some((Place::Field { block: span }, candidates));
             }
@@ -1226,26 +1245,40 @@ impl Analysis {
             return None;
         }
         let mut candidates = Vec::new();
-        self.add_expression_candidates(&mut candidates, file, offset);
+        self.add_names(&mut candidates, at.typed, NameQuery::Expression, keep);
         Some((Place::Name, candidates))
     }
 
-    /// Names and keywords usable where an expression can begin.
-    fn add_expression_candidates(
+    /// Select visible names before copying their details. Filtering out a
+    /// binding must not make a hidden keyword visible.
+    fn add_names(
         &self,
         candidates: &mut Vec<Candidate>,
-        file: FileId,
-        offset: TextSize,
+        typed: Span,
+        query: NameQuery<'_>,
+        keep: &mut dyn FnMut(TextRange, &str) -> bool,
     ) {
-        let names = self.names_at(file, offset, NameQuery::Expression);
-        // Make room for both keywords together with the visible bindings.
-        candidates.reserve(names.len() + 2);
-        candidates.extend(names);
-        for name in ["abort", "throw"] {
-            if !candidates
-                .iter()
-                .any(|candidate| candidate.name.as_ref() == name)
-            {
+        let expression = matches!(query, NameQuery::Expression);
+        let mut names = self
+            .tables
+            .visible(self, typed.file, typed.range.end(), query);
+        let keywords = ["abort", "throw"].map(|word| {
+            let visible = expression
+                && !names.iter().any(|(name, _, _)| name.as_ref() == word)
+                && !candidates
+                    .iter()
+                    .any(|candidate| candidate.name.as_ref() == word);
+            (word, visible)
+        });
+        names.retain(|(name, _, _)| keep(typed.range, name));
+        candidates.reserve(names.len() + if expression { 2 } else { 0 });
+        candidates.extend(
+            names
+                .into_iter()
+                .map(|(name, symbol, origin)| self.candidate(name, symbol, origin)),
+        );
+        for (name, visible) in keywords {
+            if visible {
                 candidates.push(Candidate {
                     name: name.into(),
                     role: None,
@@ -1291,6 +1324,7 @@ impl Analysis {
         file: FileId,
         offset: TextSize,
         at: &At,
+        keep: &mut dyn FnMut(TextRange, &str) -> bool,
     ) -> Option<(Place, Vec<Candidate>)> {
         let before = at.before.as_ref()?;
         if before.kind() == SyntaxKind::Eq && before.parent()?.kind() == SyntaxKind::NamedArg {
@@ -1305,7 +1339,7 @@ impl Analysis {
             if candidates.is_empty() {
                 return None;
             }
-            self.add_expression_candidates(&mut candidates, file, offset);
+            self.add_names(&mut candidates, at.typed, NameQuery::Expression, keep);
             return Some((
                 Place::Argument {
                     call: found.call.span,
@@ -1371,7 +1405,7 @@ impl Analysis {
             {
                 candidates.extend(self.tables.string_arguments(call.span, parameter, replace));
             }
-            self.add_expression_candidates(&mut candidates, file, offset);
+            self.add_names(&mut candidates, at.typed, NameQuery::Expression, keep);
         }
         Some((Place::Argument { call: call.span }, candidates))
     }
@@ -1709,19 +1743,6 @@ impl Analysis {
             origin: member_origin(member.from),
             hides: member.hides.clone(),
         }
-    }
-
-    /// Candidates for the matching names visible at `offset` in `file`.
-    fn names_at(
-        &self,
-        file: FileId,
-        offset: TextSize,
-        query: NameQuery<'_>,
-    ) -> impl ExactSizeIterator<Item = Candidate> {
-        self.tables
-            .visible(self, file, offset, query)
-            .into_iter()
-            .map(|(name, symbol, origin)| self.candidate(name, symbol, origin))
     }
 
     /// The candidate for `symbol`, written `name`, from `origin`.

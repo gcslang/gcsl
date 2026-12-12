@@ -472,6 +472,29 @@ fn f(tag: Int) { #[ta‸g] fn nested() { tag }; nested() }");
 }
 
 #[test]
+fn filtering_visible_names_runs_after_shadowing_and_before_collecting_details() {
+    let asked = one("fn outer(x: Int): Int { x }
+fn inner(outer: String, `throw`: String) { ou‸ter }");
+    let parse = gcsl2_syntax::parse(asked.file, asked.sources.file(asked.file).text());
+    let all = asked.completions();
+    let mut seen = Vec::new();
+    let kept = asked.analysis.completions_filtering_names(
+        &parse,
+        asked.file,
+        asked.offset,
+        |range, name| {
+            assert_eq!(range, all.typed.range);
+            seen.push(name.to_owned());
+            name == "outer"
+        },
+    );
+    assert_eq!(seen.iter().filter(|name| *name == "outer").count(), 1);
+    assert_eq!(names(&kept.candidates), ["outer", "abort"]);
+    assert_eq!(named(&kept, "outer"), named(&all, "outer"));
+    assert_eq!(named(&kept, "outer").role, Some(Role::Parameter));
+}
+
+#[test]
 fn a_shadowed_binding_yields_its_place_in_the_list_to_the_later_declaration() {
     let asked = one("fn f() {
     let x = 1

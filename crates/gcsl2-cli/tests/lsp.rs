@@ -1710,6 +1710,56 @@ fn completion_uses_the_current_scope_and_keeps_the_rest_of_the_file() {
 }
 
 #[test]
+fn completion_keeps_late_exact_matches_and_counts_only_visible_names() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&path, "");
+    // The folded matches come first in source order. A parameter shadows
+    // item000 and the only exact match comes after all the prefix matches.
+    for (id, folded, lower) in [(2, 256, 256), (3, 99, 100), (4, 100, 100)] {
+        let mut text = String::new();
+        for (prefix, count) in [("ITEM", folded), ("item", lower)] {
+            for i in 0..count {
+                text.push_str(&format!("{prefix}{i:03} = {i}\n"));
+            }
+        }
+        text.push_str("item = true\nfn f(item000: String) { item }");
+        server.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument":{"uri":uri(&path),"version":id},
+                "contentChanges":[{"text":text}]
+            }),
+        );
+        let response = server.request(
+            id,
+            "textDocument/completion",
+            json!({
+                "textDocument":{"uri":uri(&path)},
+                "position":{"line":folded+lower+1,"character":"fn f(item000: String) { item".len()}
+            }),
+        );
+        let items = response["items"].as_array().unwrap();
+        assert_eq!(response["isIncomplete"], folded + lower + 1 > 200);
+        assert_eq!(items.len(), 200);
+        assert_eq!(items[0]["label"], "item");
+        assert_eq!(items[1]["detail"], "String");
+        for (index, item) in items.iter().skip(1).enumerate() {
+            let expected = if index < lower {
+                format!("item{index:03}")
+            } else {
+                format!("ITEM{:03}", index - lower)
+            };
+            assert_eq!(item["label"], expected);
+        }
+    }
+    server.stop(5);
+}
+
+#[test]
 fn completion_replaces_one_name_and_keeps_existing_separators() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

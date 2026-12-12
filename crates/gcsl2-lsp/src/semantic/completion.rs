@@ -18,14 +18,31 @@ pub(super) fn complete(
     at: TextSize,
     snippets: bool,
 ) -> CompletionList {
-    let suggestions = view.analysis.completions_with_parse(parse, view.file, at);
     let source = view.sources.file(view.file).text();
+    let pattern = |range: TextRange| {
+        let prefix = &source[usize::from(range.start())..usize::from(range.end())];
+        let query = prefix.trim_matches('`');
+        (prefix, query, query.to_lowercase())
+    };
+    // Visible names all rank alike within each match quality. The first
+    // MAX_RESULTS can reach the menu, and one more tells us it is incomplete.
+    // Keep scanning for better matches further down the scope chain.
+    let mut counts = [0; 3];
+    let mut search = None;
+    let suggestions =
+        view.analysis
+            .completions_filtering_names(parse, view.file, at, |range, name| {
+                let (_, query, folded) = search.get_or_insert_with(|| pattern(range));
+                let Some(score) = quality(name, query, folded) else {
+                    return false;
+                };
+                let count = &mut counts[usize::from(score)];
+                *count += 1;
+                *count <= MAX_RESULTS + 1
+            });
     let typed = suggestions.typed.range;
     let start = usize::from(typed.start());
-    let end = usize::from(typed.end());
-    let prefix = &source[start..end];
-    let query = prefix.trim_matches('`');
-    let folded = query.to_lowercase();
+    let (prefix, query, folded) = search.unwrap_or_else(|| pattern(typed));
     let before = source[..start].rsplit(['\n', '\r']).next().unwrap_or("");
     let context = edit_context(parse, typed, &suggestions.place);
     let after = source[usize::from(context.next)..].trim_start_matches([' ', '\t']);
