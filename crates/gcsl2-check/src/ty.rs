@@ -1864,11 +1864,17 @@ impl SimpleArgument {
 impl AppliedAlias {
     pub(crate) fn of(ty: &Ty) -> Option<Self> {
         let Ty::Named(named) = ty else { return None };
-        if named.args.is_empty()
-            || !matches!(named.def.kind, DefKind::Alias)
-            || !named.def.recursion_checked()
-            || named.def.is_recursive()
-        {
+        if named.args.is_empty() || !named.def.recursion_checked() || named.def.is_recursive() {
+            return None;
+        }
+        Self::in_declaration(named)
+    }
+
+    /// A single search for a cycle can also recognise a repeated
+    /// provisional alias. Its result must not escape that search: the
+    /// declaration's meaning can change until validation finishes.
+    pub(crate) fn in_declaration(named: &NamedTy) -> Option<Self> {
+        if !matches!(named.def.kind, DefKind::Alias) {
             return None;
         }
         let mut remaining = 32;

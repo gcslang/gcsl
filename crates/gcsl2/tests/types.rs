@@ -332,6 +332,7 @@ fn unguarded_parameter_bounds_stop_before_the_function_body() {
         "fn bad<T: U, U: V, V: T?>(x: T) { x.missing }\n1",
         "fn bad<T: T | Int>(x: T): Int { x }\n1",
         "type Id<A> = A\nfn bad<T: Id<Id<T>>>(x: T): Int { x }\n1",
+        "type First<A, B> = A\nfn bad<T: First<T, Int> | First<Int, T>>(x: T): Int { x }\n1",
         "type Node<T> = T | { next: Node<T> }\nfn bad<T: Node<T>>(x: T): Int { x }\n1",
         "type Node<T> = T | { next: Node<T> }\ntype Probe = typeof bad(1)\nfn bad<T: Node<T>>(x: T): Int { x }\n1",
         "type Bad<T: T> = { value: T }\n1",
@@ -1109,6 +1110,31 @@ fn types_that_refer_to_themselves_are_compared_as_values() {
             "[false, true]",
         ),
     ]);
+}
+
+#[test]
+fn validation_shares_repeated_aliases_but_follows_cycles_in_arguments() {
+    let mut source = String::from("type A0<T> = T\ntype B0<T> = String\n");
+    for i in 1..=16 {
+        let j = i - 1;
+        source.push_str(&format!(
+            "type A{i}<T> = A{j}<T> | B{j}<T>\ntype B{i}<T> = B{j}<T> | A{j}<T>\n"
+        ));
+    }
+    source.push_str("type Container<T: A16<{ next: T }>> = { item: T }\n1");
+    assert_eq!(value(&source), "1");
+    assert_eq!(
+        value("type Id<T> = T\ntype Good = Id<Int> | Id<{ next: Good }>\n1"),
+        "1"
+    );
+    for text in [
+        "type Id<T> = T\ntype Bad = Id<Int> | Id<Bad>\n1",
+        "type A<T> = T | { next: A<T> }\ntype B<U> = A<U> | A<U>\ntype Bad = B<Int> | B<Bad>\n1",
+        "type A = B | C\ntype B = Int\ntype C = B | A\n1",
+    ] {
+        let message = failure(text);
+        assert!(message.contains("defined as itself"), "{text}: {message}");
+    }
 }
 
 #[test]

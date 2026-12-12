@@ -36,7 +36,7 @@ use gcsl2_syntax::name;
 use crate::block::{BindingId, BindingInfo};
 use crate::expr::quoted;
 use crate::suggest::similar;
-use crate::ty::{DeclId, DefKind, FnTy, NamedTy, Role, TypeDef, TypeVar, Visits};
+use crate::ty::{AppliedAlias, DeclId, DefKind, FnTy, NamedTy, Role, TypeDef, TypeVar, Visits};
 use crate::{Checker, Ty, Typed};
 
 /// What a binding that names a type names.
@@ -1988,8 +1988,18 @@ fn holds_trait(ty: &Ty) -> bool {
 /// the declarations it was reached through: whether unfolding it would
 /// never end.
 pub(crate) fn unguarded(ty: &Ty, path: &mut Vec<DeclId>) -> bool {
+    unguarded_in(ty, path, Some(&mut HashSet::new()))
+}
+
+fn unguarded_in(
+    ty: &Ty,
+    path: &mut Vec<DeclId>,
+    mut seen: Option<&mut HashSet<*const TypeDef>>,
+) -> bool {
     match ty {
-        Ty::Union(members) => members.iter().any(|member| unguarded(member, path)),
+        Ty::Union(members) => members
+            .iter()
+            .any(|member| unguarded_in(member, path, seen.as_deref_mut())),
         Ty::Named(named) => {
             if path.contains(named.def.id()) {
                 return true;
@@ -1997,8 +2007,26 @@ pub(crate) fn unguarded(ty: &Ty, path: &mut Vec<DeclId>) -> bool {
             if !named.def.is_resolved() {
                 return false;
             }
+            // Several arms of a union can lead through the same aliases.
+            // As long as no argument adds names to this path, a second
+            // visit will follow exactly the same declarations. From a
+            // use like Id<Other>, though, the argument itself can expose
+            // a cycle, so follow that path independently.
+            if named.def.is_implicit()
+                || named
+                    .args
+                    .iter()
+                    .any(|arg| matches!(arg, Ty::Named(_) | Ty::Union(_) | Ty::Error))
+            {
+                seen = None;
+            }
+            if let Some(visited) = &mut seen
+                && !visited.insert(Arc::as_ptr(&named.def))
+            {
+                return false;
+            }
             path.push(named.def.id().clone());
-            let found = unguarded(named.payload(), path);
+            let found = unguarded_in(named.payload(), path, seen);
             path.pop();
             found
         }
@@ -2016,19 +2044,29 @@ fn circular_bound(var: &TypeVar, bound: &Ty) -> bool {
     }
     let mut pending = vec![bound.clone()];
     let mut followed = HashSet::new();
+    let mut aliases = HashSet::new();
+    let mut references = References::default();
     while let Some(ty) = pending.pop() {
         match ty {
             Ty::Var(other) if other.id() == var.id() => return true,
             Ty::Var(other) if followed.insert(other.id().clone()) => pending.push(other.bound()),
             Ty::Union(items) => pending.extend_from_slice(&items),
             Ty::Named(named) if !named.def.is_trait() && named.def.is_resolved() => {
+                // The bound retains the uses and their payloads for
+                // this walk. Unlike unguarded(), we seek one fixed
+                // parameter, independent of the path through aliases.
+                if let Some(key) = AppliedAlias::in_declaration(&named)
+                    && !aliases.insert(key)
+                {
+                    continue;
+                }
                 // A declaration's typeof can reach this bound before
                 // recursion checks finish. Skip invalid aliases pending
                 // their own diagnostic, but follow guarded ones. In
                 // Node<T> = T | { next: Node<T> }, the naked T can still
                 // lead straight back to the parameter we are binding.
                 if !named.def.recursion_checked()
-                    && References::default().recursive(&named.def)
+                    && references.recursive(&named.def)
                     && unguarded(&named.def.target(), &mut vec![named.def.id().clone()])
                 {
                     continue;
