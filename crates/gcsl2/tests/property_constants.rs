@@ -95,6 +95,18 @@ fn an_earlier_parameter_hides_an_outer_constant_in_a_default() {
 #[test]
 fn an_object_reads_its_own_earlier_fields() {
     assert_eq!(
+        metadata(
+            "property timing(window: { start: Float; end: Float })\nlet start = 99\n#[timing({ start = 2; end = start })] fn deploy(): Int { start }\ndeploy"
+        ),
+        "{ window = { start = 2.0; end = 2.0 } }"
+    );
+    assert_eq!(
+        metadata(
+            "type MyNum = distinct Float\nproperty p(x: Any)\n#[p({ a = 3; b = MyNum{ a } })] fn f(): Int { 1 }\nf"
+        ),
+        "{ x = { a = 3; b = MyNum{ 3.0 } } }"
+    );
+    assert_eq!(
         metadata("property p(x: { a: Int; b: Int })\n#[p({ a = 1; b = a })] fn f(): Int { 1 }\nf"),
         "{ x = { a = 1; b = 1 } }"
     );
@@ -132,6 +144,14 @@ fn rest_parameters_convert_each_item() {
         metadata("property p(...xs: Float)\n#[p(1, 2)] fn f(): Int { 1 }\nf"),
         "{ xs = [1.0, 2.0] }"
     );
+    for usage in ["#[p()]", "#[p]"] {
+        assert_eq!(
+            metadata(&format!(
+                "property p(...xs: Thunk<Int>)\n{usage} fn f(): Int {{ 1 }}\nf"
+            )),
+            "{ xs = [] }"
+        );
+    }
 }
 
 #[test]
@@ -236,6 +256,37 @@ fn an_edit_can_introduce_the_first_property_in_a_different_directory() {
         session.clear_text(path);
         check(&mut session);
     }
+}
+
+#[test]
+fn an_object_can_hide_an_import_but_field_reads_are_not_constants() {
+    let files = MemoryHost::new()
+        .with_file("/proj/mod.gcsl", "")
+        .with_file("/proj/lib/lib.gcsl", "limit = 7")
+        .with_file(
+            "/proj/main.gcsl",
+            "import lib\nproperty p(x: Any)\n#[p({ lib = { limit = 11 }; y = lib.limit })] fn f(): Int { lib.limit }\nf",
+        );
+    let loaded = Program::load_file(
+        Load {
+            files: Arc::new(files),
+            options: Options::new(),
+            module_name: None,
+            jobs: &Sequential,
+            bindings: Bindings::nothing(),
+        },
+        "/proj/main.gcsl".as_ref(),
+    )
+    .unwrap();
+    assert!(loaded.program.is_none());
+    assert!(
+        loaded
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("not a field read")),
+        "{:?}",
+        loaded.diagnostics
+    );
 }
 
 #[test]

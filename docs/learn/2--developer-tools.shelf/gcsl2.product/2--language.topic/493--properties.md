@@ -27,9 +27,10 @@ the program.
 
 ## Declaring a property
 
-A property is declared like a function with no body and no result:
-`property` and its name, then its parameters. Parameters can have
-defaults, but a property can't have type parameters.
+Declare a property with `property`, its name and its parameters. Each
+parameter needs its own name, which becomes a field of the object the
+property holds. A parameter can have a default. A property can't have
+type parameters.
 
 ```gcsl
 property timeout(seconds: Int)
@@ -56,8 +57,9 @@ left out. So a misspelt name or a wrong type is an ordinary error.
 #[slow] test everything() { … }
 ```
 
-`#[retries]` and `#[slow]`, written without brackets, are allowed when
-every parameter has a default, or there are none.
+You can leave out the parentheses, as in `#[retries]` and `#[slow]`, when
+the property needs no arguments. A rest parameter receives an empty
+list if you give it no arguments.
 
 A property read from a directory an import bound is written with the
 directory's name: `#[jig.timeout(30)]` after `import jig`.
@@ -90,11 +92,26 @@ let doubled = limit * 2
 ```
 
 A call, an operator, a lambda, and an interpolated string are not
-constants. The error says which part of an argument is not one.
+constants. Neither is an argument that a call would wrap in a thunk.
+A default can't depend on another parameter. The error says which part
+of an argument isn't constant.
 
-What a property holds is its arguments converted to its parameters'
-types, as a call converts them: `#[timeout(30)]` on a property whose
-parameter is a `Float` holds `{ seconds = 30.0 }`.
+Within an object, a field can use the value of an earlier field. The
+property converts its arguments to the parameters' types as a call does.
+
+```gcsl
+property timing(window: { start: Float; end: Float })
+let start = 99
+#[timing({ start = 2; end = start })] fn deploy(): Int { start }
+deploy
+```
+
+The property holds `{ window = { start = 2.0; end = 2.0 } }`. Both
+fields use the object's `start`. Calling `deploy()` gives `99`.
+
+If converting a definition's property fails, the program fails to load.
+For example, a parameter of type `Float` can't take an integer too large
+for a finite `Float`.
 
 ## The value of a property
 

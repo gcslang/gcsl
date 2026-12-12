@@ -590,6 +590,7 @@ impl Checker<'_> {
         for (given, param) in given_args.iter().zip(&ty.params) {
             let value = match given {
                 Given::Nothing => Ok(None),
+                Given::Rest(items) if items.is_empty() => Ok(None),
                 Given::One(_) | Given::Rest(_) if matches!(&param.ty, Ty::Function(ty) if ty.thunk) =>
                 {
                     // Ordinary calls can wrap an expression as a thunk.
@@ -987,20 +988,45 @@ impl Checker<'_> {
             }
             // A name a directory an import bound shares, as in `lib.limit`;
             // otherwise a type read through one.
-            Expr::Field(_) => match self.named_binding(expr) {
-                Some(id) => self.binding_value(id, expr, span),
-                None => self.constant_leaf(expr).ok_or(not("a field read")),
-            },
+            Expr::Field(field) => {
+                if let Some(Expr::Name(object)) = field.object()
+                    && let Some(name) = object.text()
+                    && locals.iter().rev().any(|(local, _)| **local == name)
+                {
+                    return Err(not("a field read"));
+                }
+                match self.named_binding(expr) {
+                    Some(id) => self.binding_value(id, expr, span),
+                    None => self.constant_leaf(expr).ok_or(not("a field read")),
+                }
+            }
             Expr::Path(_) => self.constant_leaf(expr).ok_or(not("this")),
             Expr::Construct(construct) => {
-                // A member or a distinct type, made of a constant: its
-                // payload, marked as checking it marks it.
-                let named = self.on_trial(expr, |node, ty, this| {
-                    match (this.builder.kind(node), ty.unfold()) {
-                        (NodeKind::Mark(_, _), Ty::Named(named)) => Some(named.clone()),
-                        _ => None,
-                    }
-                });
+                // Resolve the target separately. The payload has already
+                // been checked with its surrounding fields in scope, and
+                // only `locals` still sees them. An undeclared member of
+                // an implicit enum gets its type from the whole expression.
+                let target = construct.target().ok_or(not("this"))?;
+                let named = self
+                    .on_trial(&target, |_, ty, _| {
+                        let Ty::Exact(ty) = ty else { return None };
+                        let Ty::Named(named) = ty.unfold() else {
+                            return None;
+                        };
+                        matches!(
+                            named.def.kind,
+                            crate::DefKind::Distinct | crate::DefKind::Member { .. }
+                        )
+                        .then(|| named.clone())
+                    })
+                    .or_else(|| {
+                        self.on_trial(expr, |node, ty, this| {
+                            match (this.builder.kind(node), ty.unfold()) {
+                                (NodeKind::Mark(_, _), Ty::Named(named)) => Some(named.clone()),
+                                _ => None,
+                            }
+                        })
+                    });
                 let (Some(named), Some(block)) = (named, construct.block()) else {
                     return Err(not("this"));
                 };
