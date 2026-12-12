@@ -733,6 +733,57 @@ fn looking_at_a_list_finds_its_length_and_identity() {
 }
 
 #[test]
+fn dropping_shared_slices_windows_and_spreads_releases_every_lazy_cell() {
+    // A request can make cells that another request or the main thread
+    // drops. Sum all the per-thread counts with wrapping arithmetic.
+    let before = count::live();
+    let workers = {
+        let program = load(
+            "let slots = for i in 0..514 { i }
+let xs = slots.filter(x => x % 2 == 0)
+let ys = xs.map(x => x * 3)
+let joined = [...ys, ...ys, ...xs, ...ys]
+let ws = joined.windows(65)
+prefix = joined[..160]
+longer = joined[..240]
+later = joined[1..=237]
+window = ws[960]
+copy = joined[960..1025]
+all = joined",
+        );
+        let root = request(&program, Want::Look(program.root()));
+        let Some(View::Object(fields)) = root.view() else {
+            panic!("an object")
+        };
+        let barrier = std::sync::Barrier::new(fields.len());
+        let workers = std::thread::scope(|scope| {
+            let threads: Vec<_> = fields
+                .iter()
+                .map(|(_, field)| {
+                    scope.spawn(|| {
+                        let start = count::live();
+                        barrier.wait();
+                        let value = request(&program, Want::Complete(field.clone()));
+                        assert!(value.depends_on().is_empty());
+                        drop(value);
+                        count::live().wrapping_sub(start)
+                    })
+                })
+                .collect();
+            threads.into_iter().fold(0usize, |total, thread| {
+                total.wrapping_add(thread.join().unwrap())
+            })
+        });
+        assert_eq!(
+            fields[3].1.contents_identity().unwrap(),
+            fields[4].1.contents_identity().unwrap()
+        );
+        workers
+    };
+    assert_eq!(count::live().wrapping_add(workers), before);
+}
+
+#[test]
 fn threads_sharing_a_graph_test_each_item_once() {
     const THREADS: usize = 12;
     const ITEMS: usize = 2000;
