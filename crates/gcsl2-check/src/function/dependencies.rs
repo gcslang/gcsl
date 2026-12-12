@@ -2,11 +2,11 @@
 //! Visit names in source order so the engine can request other answers
 //! first without depending on the order in which jobs happen to run.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
-use gcsl2_syntax::ast::Expr;
+use gcsl2_syntax::SyntaxKind;
 use gcsl2_syntax::green::GreenRef;
-use gcsl2_syntax::name;
 
 use super::DefId;
 use crate::{Definition, UnitId};
@@ -16,6 +16,36 @@ use crate::{Definition, UnitId};
 ///
 /// [`Declared::callees`]: crate::Declared::callees
 const MAX_CALLEE_METHODS: usize = 8;
+
+/// Deduplicate without changing encounter order. Most definitions use
+/// very few names. A large generated body, however, can have thousands
+/// of distinct identifiers and should not scan the prefix for each one.
+struct Ordered<T> {
+    items: Vec<T>,
+    seen: Option<HashSet<T>>,
+}
+
+impl<T: Copy + Eq + Hash> Ordered<T> {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            seen: None,
+        }
+    }
+
+    fn add(&mut self, item: T) {
+        let new = if self.items.len() < 16 {
+            !self.items.contains(&item)
+        } else {
+            self.seen
+                .get_or_insert_with(|| self.items.iter().copied().collect())
+                .insert(item)
+        };
+        if new {
+            self.items.push(item);
+        }
+    }
+}
 
 impl crate::Declared {
     /// The other units unit `unit`'s statements may read a field of, found
@@ -32,7 +62,7 @@ impl crate::Declared {
             return Vec::new();
         }
         let files = &self.modules.unit(unit).files;
-        let mut found = Vec::new();
+        let mut found = Ordered::new();
         let mut chain = Vec::new();
         let mut at = Some(unit);
         while let Some(owner) = at {
@@ -62,8 +92,8 @@ impl crate::Declared {
             at = self.modules.unit(owner).parent;
         }
         let mut add = |other: UnitId| {
-            if other != unit && !found.contains(&other) {
-                found.push(other);
+            if other != unit {
+                found.add(other);
             }
         };
         for name in reads {
@@ -87,7 +117,7 @@ impl crate::Declared {
                 }
             }
         }
-        found
+        found.items
     }
 
     /// The other top-level definitions `definition` may use, found from its
@@ -121,31 +151,19 @@ impl crate::Declared {
         let Some(unit) = def.unit else {
             return (Vec::new(), Vec::new());
         };
-        let mut units: Vec<UnitId> = Vec::new();
-        let mut add_unit = |other: UnitId| {
-            if !units.contains(&other) {
-                units.push(other);
-            }
-        };
-        let mut owners = Vec::new();
-        let mut at = Some(unit);
-        while let Some(unit) = at {
-            owners.push(unit);
-            at = self.modules.unit(unit).parent;
-        }
+        let mut units = Ordered::new();
         let file = def.syntax.span().file;
         let mut chain = Vec::new();
         let mut at = Some(unit);
         while let Some(unit) = at {
-            if let Some(scope) = &self.units[unit.index()].scope {
-                chain.push(scope);
-            }
+            chain.push((unit, &self.units[unit.index()]));
             at = self.modules.unit(unit).parent;
         }
         // As `Scopes::in_scope` finds a name at a unit's top level, from
         // `file`.
         let lookup = |name: &str| {
-            chain.iter().find_map(|scope| {
+            chain.iter().find_map(|(_, state)| {
+                let scope = state.scope.as_ref()?;
                 let public = scope.names.get(name).copied();
                 let private = scope
                     .private
@@ -172,49 +190,36 @@ impl crate::Declared {
                 .copied()?;
             self.bindings[binding.0].def
         };
-        let mut found = Vec::new();
-        let mut seen = std::collections::HashSet::from([definition]);
+        let mut found = Ordered::new();
         let mut add = |id: DefId| {
-            if self.defs[id.0].is_top_level() && seen.insert(Definition(id.0)) {
-                found.push(Definition(id.0));
+            if id.0 != definition.0 && self.defs[id.0].is_top_level() {
+                found.add(Definition(id.0));
             }
-        };
-        // A name's text, without backticks, from its token, which holds it.
-        let text = |token: &gcsl2_syntax::SyntaxToken| {
-            name::text(token.kind(), token.text())
-                .ok()
-                .map(str::to_owned)
         };
         let root = self.files[&file].syntax();
         let node = def.syntax.ptr.to_node(&root);
-        // Each name read, whether as a name or as a field's, once. The body
-        // is read from its green tree, since a walk of its syntax nodes
-        // would make each of them, which cost more than the rest of the
-        // walk: only a field read is made a syntax node.
-        let mut names: Vec<(gcsl2_syntax::SyntaxKind, &str)> = Vec::new();
+        // Borrow names from the tree. Qualified field reads contribute
+        // their callees first, then the direct reads in encounter order.
+        let mut names = Ordered::new();
         for each in GreenRef::of(&node).descendants() {
             match each.kind() {
-                gcsl2_syntax::SyntaxKind::NameRef => {
-                    if let Some((kind, name)) = each.first_token()
-                        && !names.iter().any(|(_, seen)| *seen == name)
-                    {
-                        names.push((kind, name));
+                SyntaxKind::NameRef => {
+                    if let Some(name) = each.name() {
+                        names.add(name);
                     }
                 }
                 // A field read through an import of a unit.
-                gcsl2_syntax::SyntaxKind::FieldExpr => {
-                    let Some(Expr::Field(field)) = Expr::cast(each.to_node()) else {
+                SyntaxKind::FieldExpr => {
+                    let mut children = each.children_with_field_names();
+                    let Some((object, false)) = children.next() else {
                         continue;
                     };
-                    let Some(Expr::Name(object)) = field.object() else {
-                        continue;
-                    };
-                    let imported = text(&object.token())
-                        .and_then(|object| lookup(&object))
-                        .and_then(|binding| self.imported.get(&binding));
-                    if let Some(crate::module::Imported::Unit(unit)) = imported
-                        && let Some(name) = field.field().and_then(|name| text(&name.token()))
-                        && let Some(id) = declared_in(*unit, &name)
+                    if object.kind() == SyntaxKind::NameRef
+                        && let Some(binding) = object.name().and_then(lookup)
+                        && let Some(crate::module::Imported::Unit(unit)) =
+                            self.imported.get(&binding)
+                        && let Some((field, _)) = children.find(|(_, field)| *field)
+                        && let Some(id) = field.name().and_then(|name| declared_in(*unit, name))
                     {
                         add(id);
                     }
@@ -222,14 +227,10 @@ impl crate::Declared {
                 _ => {}
             }
         }
-        for &(kind, name) in &names {
-            let Ok(name) = name::text(kind, name) else {
-                continue;
-            };
+        for name in names.items {
             // The unit whose field the name may be, as `units_read` finds a
             // statement's, or the one it is imported from.
-            for &owner in &owners {
-                let state = &self.units[owner.index()];
+            for &(owner, state) in &chain {
                 let binding = state.scope.as_ref().and_then(|scope| {
                     scope
                         .private
@@ -243,12 +244,12 @@ impl crate::Declared {
                         | crate::module::Imported::Name(other, _),
                     ) = self.imported.get(binding)
                     {
-                        add_unit(*other);
+                        units.add(*other);
                     }
                     break;
                 }
                 if state.public.contains_key(name) {
-                    add_unit(owner);
+                    units.add(owner);
                     break;
                 }
             }
@@ -279,6 +280,6 @@ impl crate::Declared {
                 }
             }
         }
-        (found, units)
+        (found.items, units.items)
     }
 }

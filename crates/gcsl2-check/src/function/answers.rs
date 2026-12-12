@@ -274,6 +274,25 @@ mod tests {
     }
 
     #[test]
+    fn many_callees_stay_in_first_use_order_without_duplicate_or_self_edges() {
+        use std::fmt::Write;
+        let mut source = String::from("fn root() { [");
+        for i in (0..48).rev() {
+            write!(source, "f{i}(), ").unwrap();
+        }
+        source.push_str("`f3`(), root(), f47()] }\n");
+        for i in 0..48 {
+            writeln!(source, "fn f{i}() {{ {i} }}").unwrap();
+        }
+        let (declared, _, _) = answer_fixture(&source);
+        let definitions = declared.definitions();
+        assert_eq!(definitions.len(), 49);
+        let expected: Vec<_> = definitions[1..].iter().rev().copied().collect();
+        assert_eq!(declared.callees(definitions[0]), expected);
+        assert_eq!(declared.callees_of(definitions[0]).as_ref(), expected);
+    }
+
+    #[test]
     fn an_answer_only_links_the_definitions_it_uses_directly() {
         let (declared, unit, file) = answer_fixture(
             "fn root(): Int { left() + right() }
