@@ -303,8 +303,8 @@ impl View<'_> {
         let mut locations = Vec::new();
         let many = spans.len() > 16;
         for span in spans {
+            let source = self.sources.file(span.file);
             let file = files.entry(span.file).or_insert_with(|| {
-                let source = self.sources.file(span.file);
                 let uri = source.name().parse::<Uri>().ok()?;
                 file_path(&uri)?;
                 let lines = (span.file != self.file).then(|| Lines::new(source.text()));
@@ -314,13 +314,12 @@ impl View<'_> {
                 continue;
             };
             let lines = lines.as_ref().unwrap_or(&self.lines);
-            let location = Location::new(uri.clone(), lines.range(span.range, self.encoding));
-            let first = if many {
-                seen.insert(location.clone())
-            } else {
-                !locations.contains(&location)
-            };
-            if first {
+            let range = lines.range(span.range, self.encoding);
+            if many && !seen.insert((source.name(), range)) {
+                continue;
+            }
+            let location = Location::new(uri.clone(), range);
+            if many || !locations.contains(&location) {
                 locations.push(location);
             }
         }

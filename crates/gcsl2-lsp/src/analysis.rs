@@ -103,6 +103,58 @@ pub(crate) struct Job {
 
 pub(crate) type Reports = BTreeMap<String, Vec<Report>>;
 
+/// Only while collecting the job. Keep reports and fixes in source order,
+/// including when several programs report the same imported error.
+#[derive(Default)]
+struct FileReports {
+    items: Vec<Report>,
+    first: HashMap<lsp_types::Range, usize>,
+}
+
+impl FileReports {
+    fn push(&mut self, report: Report) {
+        if self.items.len() == 32 {
+            for (index, old) in self.items.iter().enumerate() {
+                self.first.entry(old.diagnostic.range).or_insert(index);
+            }
+        }
+        if !self.first.is_empty() {
+            self.first
+                .entry(report.diagnostic.range)
+                .or_insert(self.items.len());
+        }
+        self.items.push(report);
+    }
+
+    fn merge(&mut self, diagnostic: Diagnostic, fixes: impl Iterator<Item = Fix>) {
+        // Different errors can share a range. Skip only the prefix that
+        // cannot match, then compare the entire diagnostic as usual.
+        let start = if self.first.is_empty() {
+            0
+        } else {
+            self.first
+                .get(&diagnostic.range)
+                .copied()
+                .unwrap_or(self.items.len())
+        };
+        if let Some(report) = self.items[start..]
+            .iter_mut()
+            .find(|r| r.diagnostic == diagnostic)
+        {
+            for fix in fixes {
+                if !report.fixes.contains(&fix) {
+                    report.fixes.push(fix);
+                }
+            }
+        } else {
+            self.push(Report {
+                diagnostic,
+                fixes: fixes.collect(),
+            });
+        }
+    }
+}
+
 pub(crate) struct Report {
     pub(crate) diagnostic: Diagnostic,
     pub(crate) fixes: Vec<Fix>,
@@ -204,7 +256,7 @@ pub(crate) fn check(
     encoding: Encoding,
     related_information: bool,
 ) -> Reports {
-    let mut reports = Reports::new();
+    let mut reports = BTreeMap::new();
     let classify = session(disk.clone(), &job.documents);
     let mut checked_modules = BTreeSet::new();
     let mut shared = None;
@@ -274,6 +326,9 @@ pub(crate) fn check(
         }
     }
     reports
+        .into_iter()
+        .map(|(uri, file)| (uri, file.items))
+        .collect()
 }
 
 /// Reuse a checker across small programs only within the same revision.
@@ -288,7 +343,7 @@ fn small_batch(sources: &SourceMap) -> bool {
 }
 
 fn add_reports(
-    reports: &mut Reports,
+    reports: &mut BTreeMap<String, FileReports>,
     sources: &SourceMap,
     diagnostics: Vec<gcsl2::Diagnostic>,
     encoding: Encoding,
@@ -369,22 +424,10 @@ fn add_reports(
             related_information: (!related.is_empty()).then_some(related),
             ..Default::default()
         };
-        let previous = reports.entry(primary.uri.as_str().to_owned()).or_default();
-        if let Some(report) = previous
-            .iter_mut()
-            .find(|report| report.diagnostic == diagnostic)
-        {
-            for fix in fixes {
-                if !report.fixes.contains(&fix) {
-                    report.fixes.push(fix);
-                }
-            }
-        } else {
-            previous.push(Report {
-                diagnostic,
-                fixes: fixes.collect(),
-            });
-        }
+        reports
+            .entry(primary.uri.as_str().to_owned())
+            .or_default()
+            .merge(diagnostic, fixes);
     }
 }
 
@@ -399,6 +442,44 @@ fn append_message(message: &mut String, part: &str) {
 mod tests {
     use super::*;
     use gcsl2::MemoryHost;
+
+    #[test]
+    fn many_reports_preserve_distinct_messages_and_combine_matching_fixes() {
+        let mut file = FileReports::default();
+        let diagnostic = |column: u32, message: &str| Diagnostic {
+            range: lsp_types::Range::new(
+                lsp_types::Position::new(0, column),
+                lsp_types::Position::new(0, column + 1),
+            ),
+            message: message.to_owned(),
+            ..Default::default()
+        };
+        let fix = |title: &str| Fix {
+            title: title.to_owned(),
+            preferred: true,
+            files: Vec::new(),
+        };
+        for column in 0..80 {
+            file.merge(diagnostic(column, "first"), std::iter::empty());
+        }
+        for column in [0, 31, 32, 79] {
+            file.merge(diagnostic(column, "other"), std::iter::once(fix("a")));
+            file.merge(
+                diagnostic(column, "other"),
+                [fix("a"), fix("b")].into_iter(),
+            );
+            file.merge(diagnostic(column, "first"), std::iter::once(fix("c")));
+        }
+        assert_eq!(file.items.len(), 84);
+        for (i, column) in [0, 31, 32, 79].into_iter().enumerate() {
+            let report = &file.items[80 + i];
+            assert_eq!(report.diagnostic, diagnostic(column, "other"));
+            assert_eq!(report.fixes.len(), 2);
+            assert_eq!(report.fixes[0].title, "a");
+            assert_eq!(report.fixes[1].title, "b");
+            assert_eq!(file.items[column as usize].fixes[0].title, "c");
+        }
+    }
 
     #[test]
     fn independent_programs_keep_their_own_diagnostics_across_check_batches() {
