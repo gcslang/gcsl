@@ -1674,6 +1674,75 @@ fn has_lambda_in(ty: &Ty, seen: &mut Vec<Ty>) -> bool {
     }
 }
 
+/// Questions about the syntax of a type, without unfolding aliases.
+#[derive(Clone, Copy)]
+enum Part {
+    Var,
+    Lambda,
+    Use,
+}
+
+/// Most types are small. Once a walk visits enough parts to be worth
+/// indexing, remember each part by its address in the borrowed graph.
+/// A shared subtree can have exponentially many paths to the same field.
+struct Search {
+    part: Part,
+    visits: usize,
+    seen: Option<HashSet<*const Ty>>,
+}
+
+impl Search {
+    fn new(part: Part) -> Self {
+        Self {
+            part,
+            visits: 0,
+            seen: None,
+        }
+    }
+
+    fn in_type(&mut self, ty: &Ty) -> bool {
+        self.visits += 1;
+        if self.visits > 32
+            && matches!(
+                ty,
+                Ty::Object(_) | Ty::Function(_) | Ty::Tuple(_) | Ty::Union(_) | Ty::Named(_)
+            )
+            && !self.seen.get_or_insert_default().insert(ty)
+        {
+            return false;
+        }
+        match ty {
+            Ty::Var(_) => matches!(self.part, Part::Var),
+            Ty::Lambda(_) => matches!(self.part, Part::Lambda),
+            Ty::Named(named) => match self.part {
+                Part::Use => !named.def.is_implicit(),
+                _ => named.args.iter().any(|arg| self.in_type(arg)),
+            },
+            Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => self.in_type(inner),
+            Ty::Tuple(items) | Ty::Union(items) => items.iter().any(|item| self.in_type(item)),
+            Ty::Object(object) => {
+                object.fields.iter().any(|(_, ty)| self.in_type(ty))
+                    || object.spreads.iter().any(|spread| self.in_type(spread))
+                    || object
+                        .keyed
+                        .iter()
+                        .chain(&object.rests)
+                        .any(|(key, ty)| self.in_type(key) || self.in_type(ty))
+            }
+            Ty::Function(function) => {
+                function.params.iter().any(|param| self.in_type(&param.ty))
+                    || self.in_type(&function.result)
+                    || (!matches!(self.part, Part::Var)
+                        && function
+                            .throws
+                            .as_ref()
+                            .is_some_and(|throws| self.in_type(&throws.errors)))
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Local to one widening. No declaration or provisional answer is kept
 /// while the rest of the block's declarations are being resolved.
 #[derive(Default)]
@@ -2018,89 +2087,21 @@ impl Ty {
         }
     }
 
-    /// Whether this type holds a type parameter, anywhere in it but a
-    /// declared type's meaning.
+    /// Whether this type holds a type parameter outside a declared type's meaning.
     pub(crate) fn holds_var(&self) -> bool {
-        match self {
-            Ty::Var(_) => true,
-            Ty::Named(named) => named.args.iter().any(Ty::holds_var),
-            Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => inner.holds_var(),
-            Ty::Tuple(items) | Ty::Union(items) => items.iter().any(Ty::holds_var),
-            Ty::Object(object) => {
-                object.fields.iter().any(|(_, ty)| ty.holds_var())
-                    || object.spreads.iter().any(Ty::holds_var)
-                    || object
-                        .keyed
-                        .iter()
-                        .chain(&object.rests)
-                        .any(|(key, ty)| key.holds_var() || ty.holds_var())
-            }
-            Ty::Function(function) => {
-                function.params.iter().any(|param| param.ty.holds_var())
-                    || function.result.holds_var()
-            }
-            _ => false,
-        }
+        Search::new(Part::Var).in_type(self)
     }
 
     /// Whether this type names a lambda checked at each call, anywhere in
     /// it but a declared type's meaning.
     pub(crate) fn mentions_lambda(&self) -> bool {
-        match self {
-            Ty::Lambda(_) => true,
-            Ty::Named(named) => named.args.iter().any(Ty::mentions_lambda),
-            Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => inner.mentions_lambda(),
-            Ty::Tuple(items) | Ty::Union(items) => items.iter().any(Ty::mentions_lambda),
-            Ty::Object(object) => {
-                object.fields.iter().any(|(_, ty)| ty.mentions_lambda())
-                    || object.spreads.iter().any(Ty::mentions_lambda)
-                    || object
-                        .keyed
-                        .iter()
-                        .chain(&object.rests)
-                        .any(|(key, ty)| key.mentions_lambda() || ty.mentions_lambda())
-            }
-            Ty::Function(function) => {
-                function
-                    .params
-                    .iter()
-                    .any(|param| param.ty.mentions_lambda())
-                    || function.result.mentions_lambda()
-                    || function
-                        .throws
-                        .as_ref()
-                        .is_some_and(|throws| throws.errors.mentions_lambda())
-            }
-            _ => false,
-        }
+        Search::new(Part::Lambda).in_type(self)
     }
 
     /// Whether this type holds a use of a declared type that
     /// [`with_fresh_uses`](Self::with_fresh_uses) makes anew.
     fn holds_uses(&self) -> bool {
-        match self {
-            Ty::Named(named) => !named.def.is_implicit(),
-            Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => inner.holds_uses(),
-            Ty::Tuple(items) | Ty::Union(items) => items.iter().any(Ty::holds_uses),
-            Ty::Object(object) => {
-                object.fields.iter().any(|(_, ty)| ty.holds_uses())
-                    || object.spreads.iter().any(Ty::holds_uses)
-                    || object
-                        .keyed
-                        .iter()
-                        .chain(&object.rests)
-                        .any(|(key, ty)| key.holds_uses() || ty.holds_uses())
-            }
-            Ty::Function(function) => {
-                function.params.iter().any(|param| param.ty.holds_uses())
-                    || function.result.holds_uses()
-                    || function
-                        .throws
-                        .as_ref()
-                        .is_some_and(|throws| throws.errors.holds_uses())
-            }
-            _ => false,
-        }
+        Search::new(Part::Use).in_type(self)
     }
 
     /// Whether every value of this type is a value of `other`. An error
@@ -2725,6 +2726,17 @@ impl Fitting {
             (Ty::Lambda(_), Ty::Any) => return false,
             (_, Ty::Any) => return true,
             _ => {}
+        }
+        // Structural equality would walk every path through two shared
+        // data records before we even begin checking their fields. The
+        // ordinary field check handles those records directly.
+        if let (Ty::Object(mine), Ty::Object(theirs)) = (a, b) {
+            if Arc::ptr_eq(mine, theirs) {
+                return true;
+            }
+            if mine.definitions().is_empty() && mine.is_data_record() {
+                return self.unfold(a, b);
+            }
         }
         if a == b {
             return true;
@@ -3701,6 +3713,28 @@ mod tests {
         assert_eq!(equality.cutoffs, 1);
         assert!(equality.complete.is_none());
         recursive.clear();
+    }
+
+    #[test]
+    fn searching_shared_types_visits_subtrees_once_and_still_checks_the_last_field() {
+        let tree = || {
+            let mut row = Ty::Int;
+            for _ in 0..32 {
+                row = object(&[("left", row.clone()), ("right", row)]);
+            }
+            row
+        };
+        let row = tree();
+        assert!(!row.holds_uses());
+        assert!(!row.mentions_lambda());
+        assert!(!row.holds_var());
+        assert!(row.fits(&tree()));
+        let span = Span::new(gcsl2_diagnostics::FileId::from_index(0), Default::default());
+        let id = DeclId::At(span, Role::Type);
+        let def = Arc::new(TypeDef::new(id, "Last".into(), vec![], DefKind::Alias));
+        def.set_target(Ty::String);
+        let last = Ty::Named(Arc::new(NamedTy::new(def, vec![])));
+        assert!(object(&[("row", row), ("last", last)]).holds_uses());
     }
 
     #[test]
