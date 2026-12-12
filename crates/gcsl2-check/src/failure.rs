@@ -176,8 +176,8 @@ impl Checker<'_> {
     ) -> bool {
         match &function.throws {
             Some(throws) => {
-                let throws = throws.clone();
                 self.throws(&throws.errors);
+                self.throws_captured(throws);
                 for param in &throws.params {
                     match given.get(*param) {
                         Some(GivenArg::Param(binding)) => self.throws_param(*binding),
@@ -185,7 +185,7 @@ impl Checker<'_> {
                         _ => self.throws_anything(),
                     }
                 }
-                throws.errors != Ty::Never || !throws.params.is_empty()
+                throws.errors != Ty::Never || throws.calls_parameter()
             }
             // A callable parameter whose type does not say throws what its
             // argument throws; any other callable that does not say can
@@ -208,14 +208,92 @@ impl Checker<'_> {
             .any(|callable| callable.params.iter().any(|(param, _)| *param == binding))
     }
 
+    /// A closure can be called before it leaves the function that made
+    /// it. Its captured arguments then still belong to a surrounding
+    /// callable. Binding numbers are local to one checker, so only the
+    /// places of the declarations travel with the type.
+    fn throws_captured(&mut self, throws: &Throws) {
+        for span in &throws.captured {
+            let binding = self
+                .callables
+                .iter()
+                .rev()
+                .flat_map(|callable| &callable.params)
+                .map(|(binding, _)| *binding)
+                .find(|binding| {
+                    binding.0 < self.scopes.bindings.len()
+                        && self.scopes.bindings[binding.0].name_span == *span
+                });
+            match binding {
+                Some(binding) => self.throws_param(binding),
+                None => self.throws_anything(),
+            }
+        }
+    }
+
+    /// Fix the errors of callbacks captured in the result at the call
+    /// that supplies them. Making the result does not call them.
+    pub(crate) fn call_result(&self, function: &crate::ty::FnTy, given: &[GivenArg]) -> Ty {
+        let Some(outer) = function.throws.as_ref().filter(|t| !t.returned.is_empty()) else {
+            return function.result.clone();
+        };
+        function.result.bind_captures(&|inner| {
+            if inner.captured.is_empty() {
+                return inner.clone();
+            }
+            let mut errors = vec![inner.errors.clone()];
+            let mut captured = Vec::new();
+            let mut remember = |at| {
+                if !captured.contains(&at) {
+                    captured.push(at);
+                }
+            };
+            for span in &inner.captured {
+                let Some((_, index)) = outer.returned.iter().find(|(at, _)| at == span) else {
+                    remember(*span);
+                    continue;
+                };
+                let ty = match given.get(*index) {
+                    Some(GivenArg::Value(ty)) => Some(ty),
+                    Some(GivenArg::Param(binding)) => {
+                        let param = &self.scopes.bindings[binding.0];
+                        if matches!(param.current.ty.unfold(), Ty::Function(f) if f.throws.is_none()) {
+                            remember(param.name_span);
+                            continue;
+                        }
+                        Some(&param.current.ty)
+                    }
+                    _ => None,
+                };
+                if let Some(Ty::Function(callback)) = ty.map(Ty::unfold)
+                    && let Some(known) = &callback.throws
+                    && known.params.is_empty()
+                {
+                    errors.push(known.errors.clone());
+                    for &at in &known.captured {
+                        remember(at);
+                    }
+                } else if let Some(any) = self.error_ty() {
+                    errors.push(any);
+                }
+            }
+            Arc::new(Throws {
+                errors: Ty::union(errors),
+                captured: captured.into(),
+                params: inner.params.clone(),
+                returned: inner.returned.clone(),
+            })
+        })
+    }
+
     /// Records that the code being checked calls a value of type `ty`,
     /// which was given to a callable parameter.
     fn throws_of_value(&mut self, ty: &Ty) {
         match ty.unfold() {
             Ty::Function(function) => match &function.throws {
                 Some(throws) => {
-                    let throws = throws.clone();
                     self.throws(&throws.errors);
+                    self.throws_captured(throws);
                     // What it throws through its own callable parameters is
                     // what their arguments throw, which are not known here.
                     if !throws.params.is_empty() {
@@ -460,14 +538,15 @@ impl Checker<'_> {
 
     /// What a definition or lambda whose body threw `errors` throws: the
     /// members, and those of the parameters whose bindings are `params`,
-    /// in order, that it calls. The calls of other callable parameters,
-    /// from around it, are its caller's.
+    /// in order, that it calls. A call-only parameter of an outer
+    /// callable runs in place. An escaping one can run much later.
     pub(crate) fn throws_of(
         &mut self,
         errors: &Errors,
         params: &[(BindingId, usize)],
     ) -> Arc<Throws> {
         let mut own = Vec::new();
+        let mut captured = Vec::new();
         for param in &errors.params {
             match params.iter().find(|(binding, _)| binding == param) {
                 Some((_, index)) => {
@@ -475,12 +554,23 @@ impl Checker<'_> {
                         own.push(*index);
                     }
                 }
-                None => self.throws_param(*param),
+                None => {
+                    let binding = &self.scopes.bindings[param.0];
+                    if binding.call_only.is_none()
+                        && matches!(binding.current.ty.unfold(), Ty::Function(_))
+                    {
+                        captured.push(binding.name_span);
+                    } else {
+                        self.throws_param(*param);
+                    }
+                }
             }
         }
         Arc::new(Throws {
             errors: errors.ty.clone(),
             params: own,
+            captured: captured.into(),
+            returned: Box::default(),
         })
     }
 
@@ -513,10 +603,7 @@ impl Checker<'_> {
             }
             return None;
         }
-        Some(Some(Arc::new(Throws {
-            errors: ty,
-            params: Vec::new(),
-        })))
+        Some(Some(Arc::new(Throws::known(ty))))
     }
 
     /// Checks what a definition's body throws, `inferred`, against what it

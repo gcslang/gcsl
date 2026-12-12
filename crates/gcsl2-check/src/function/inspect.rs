@@ -53,7 +53,7 @@ impl Checker<'_> {
         self.inspected_errors(
             ty.throws
                 .as_deref()
-                .filter(|throws| throws.params.is_empty())
+                .filter(|throws| !throws.calls_parameter())
                 .map(|throws| &throws.errors),
         )
     }

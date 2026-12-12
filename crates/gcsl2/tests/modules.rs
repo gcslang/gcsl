@@ -277,6 +277,25 @@ fn a_built_in_type_has_no_place_in_the_file_run() {
 }
 
 #[test]
+fn returned_closures_keep_callback_errors_across_units() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/util/wrap.gcsl",
+            "fn wrap(escaping callback: (): Int) { () => () => callback() }",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import util\nfn bad(): Int { 1 // 0 }\n\
+             fn forward(escaping f: (): Int) { util.wrap(callback = (f)) }\n\
+             let a = forward(bad)\nlet b = a()\n\
+             try b() catch err { Error::DivisionByZero => 7 }",
+        ),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "7");
+}
+
+#[test]
 fn only_the_file_run_supplies_the_result_of_a_shared_scope() {
     // Declaration dependencies can interleave the files' statements.
     // A sibling's last expression is its value even when it isn't run.

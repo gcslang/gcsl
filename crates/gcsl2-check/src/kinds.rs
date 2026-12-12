@@ -663,7 +663,7 @@ impl Checker<'_> {
             span,
         );
         self.mark_fails(node, throws);
-        let typed = Typed::new(node, function.result.clone());
+        let typed = Typed::new(node, self.call_result(&function, &given));
         if stepped {
             self.step(typed, span)
         } else {

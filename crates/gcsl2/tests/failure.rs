@@ -353,6 +353,43 @@ fn errors_flow_through_callables() {
 }
 
 #[test]
+fn making_a_closure_and_calling_it_have_separate_errors() {
+    let setup =
+        "fn bad(): Int { 1 // 0 }\nfn wrap(escaping f: (): Int) { () => f() }\nlet g = wrap(bad)\n";
+    assert_eq!(
+        value(&format!(
+            "{setup}try g() catch err {{ Error::DivisionByZero => 4 }}"
+        )),
+        "4"
+    );
+    let wrong = failure(&format!("{setup}let a: Int = try g()\na"));
+    assert!(wrong.contains("Error::DivisionByZero"), "{wrong}");
+    let unused = warned(
+        "fn bad(): Int { 1 // 0 }\nfn wrap(escaping f: (): Int) { () => f() }\ntry wrap(bad)",
+    );
+    assert!(unused.contains("cannot fail"), "{unused}");
+}
+
+#[test]
+fn callback_errors_follow_the_argument_through_returned_functions() {
+    let text = r#"fn bad(): Int { 1 // 0 }
+fn good(): Int { 7 }
+fn wrap(escaping callback: (): Int) { () => callback() }
+fn forward(escaping f: (): Int) { wrap(f) }
+fn pair(escaping a: (): Int, escaping b: (): Int) {
+    first = forward(a)
+    second = () => b()
+}
+let p = pair(good, bad)
+let q = pair(bad, good)
+let x: Int = p.first()
+let y: Int = q.second()
+[x, try p.second() catch err { Error::DivisionByZero => 1 },
+ try q.first() catch err { Error::DivisionByZero => 2 }, y]"#;
+    assert_eq!(value(text), "[7, 1, 2, 7]");
+}
+
+#[test]
 fn a_try_around_code_that_cannot_fail_is_warned_about() {
     insta::assert_snapshot!(warned("try 1 + 1 catch 0"));
 }

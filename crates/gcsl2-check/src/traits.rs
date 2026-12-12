@@ -4035,8 +4035,8 @@ impl Checker<'_> {
         }
         Some(Arc::new(FnTy {
             throws: Some(Arc::new(crate::ty::Throws {
-                errors: Ty::union(errors),
                 params,
+                ..crate::ty::Throws::known(Ty::union(errors))
             })),
             ..(*ty).clone()
         }))

@@ -186,6 +186,17 @@ fn apply(f: (Int): Int, x: Int): Int { f(x) }
 try apply(n => n // 0, 1) catch err { Error::DivisionByZero => 0 }    # 0
 ```
 
+If a function returns a lambda that calls an `escaping` parameter, the
+callback can fail when the lambda runs. Here `later` stores the callback
+and the checker infers what the returned lambda can throw.
+
+```gcsl
+fn later(escaping f: (): Int) { () => f() }
+
+let read = later(() => 1 // 0)
+try read() catch err { Error::DivisionByZero => 0 }    # 0
+```
+
 Where the checker can't know, the errors are `Error`, meaning any member,
 and a `catch` with arms needs an `else`. That is the case for a callable
 whose type doesn't say what it throws, other than a callable parameter.

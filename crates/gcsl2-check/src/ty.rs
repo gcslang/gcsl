@@ -1471,15 +1471,29 @@ pub struct Throws {
     /// Its callable parameters, by position, whose arguments' errors a call
     /// throws too, since the callable calls them.
     pub params: Vec<usize>,
+    /// Callback dependencies across a closure boundary. An argument to
+    /// the outer call can determine what a later call of its result throws.
+    pub(crate) captured: Box<[Span]>,
+    pub(crate) returned: Box<[(Span, usize)]>,
 }
 
 impl Throws {
+    pub(crate) fn known(errors: Ty) -> Self {
+        Self {
+            errors,
+            params: Vec::new(),
+            captured: Box::default(),
+            returned: Box::default(),
+        }
+    }
+
+    pub(crate) fn calls_parameter(&self) -> bool {
+        !self.params.is_empty() || !self.captured.is_empty()
+    }
+
     /// Throwing nothing.
     pub fn nothing() -> Arc<Self> {
-        Arc::new(Self {
-            errors: Ty::Never,
-            params: Vec::new(),
-        })
+        Arc::new(Self::known(Ty::Never))
     }
 }
 
@@ -1652,7 +1666,7 @@ fn throws_fit(mine: &FnTy, theirs: &FnTy, fits: &mut dyn FnMut(&Ty, &Ty) -> bool
         })
     };
     match &mine.throws {
-        Some(mine) if mine.params.is_empty() => fits(&mine.errors, &theirs.errors),
+        Some(mine) if !mine.calls_parameter() => fits(&mine.errors, &theirs.errors),
         _ => anything(&theirs.errors),
     }
 }
@@ -1852,6 +1866,7 @@ impl AppliedAlias {
 /// Questions about the syntax of a type, without unfolding aliases.
 enum Part<'a> {
     Var(&'a mut dyn FnMut(&Arc<TypeVar>) -> bool),
+    Capture(Span),
     Lambda,
     Use,
 }
@@ -1908,6 +1923,8 @@ impl<'a> Search<'a> {
             Ty::Tuple(items) | Ty::Union(items) => items.iter().any(|item| self.in_type(item)),
             Ty::Object(object) => {
                 object.fields.iter().any(|(_, ty)| self.in_type(ty))
+                    || (matches!(self.part, Part::Capture(_))
+                        && object.definitions.iter().any(|(_, ty)| self.in_type(ty)))
                     || object.spreads.iter().any(|spread| self.in_type(spread))
                     || object
                         .keyed
@@ -1916,6 +1933,14 @@ impl<'a> Search<'a> {
                         .any(|(key, ty)| self.in_type(key) || self.in_type(ty))
             }
             Ty::Function(function) => {
+                if let Part::Capture(at) = self.part
+                    && function
+                        .throws
+                        .as_ref()
+                        .is_some_and(|t| t.captured.contains(&at))
+                {
+                    return true;
+                }
                 function.params.iter().any(|param| self.in_type(&param.ty))
                     || self.in_type(&function.result)
                     || (!matches!(self.part, Part::Var(_))
@@ -1929,8 +1954,11 @@ impl<'a> Search<'a> {
     }
 }
 
+type BindCaptures<'a> = &'a dyn Fn(&Arc<Throws>) -> Arc<Throws>;
+
 enum Rewrite<'a> {
     Substitute(&'a dyn Fn(&DeclId) -> Option<Ty>),
+    Captures(BindCaptures<'a>),
     FreshUses,
 }
 
@@ -1962,7 +1990,9 @@ impl<'a> Rewriting<'a> {
         }
         let result = match self.rewrite {
             Rewrite::Substitute(replacement) => ty.substitute_parts(replacement, self),
-            Rewrite::FreshUses => ty.fresh_parts(self),
+            Rewrite::FreshUses if !ty.holds_uses() => ty.clone(),
+            Rewrite::FreshUses => ty.copy_parts(self, None),
+            Rewrite::Captures(bind) => ty.copy_parts(self, Some(bind)),
         };
         if self.visits > 32
             && let Some(key) = Branch::of(ty)
@@ -2218,11 +2248,17 @@ impl Ty {
         Rewriting::new(Rewrite::FreshUses).apply(self)
     }
 
-    fn fresh_parts(&self, walk: &mut Rewriting<'_>) -> Ty {
-        // A part that holds no use is shared as it is, rather than copied.
-        if !self.holds_uses() {
-            return self.clone();
-        }
+    pub(crate) fn captures(&self, param: Span) -> bool {
+        Search::new(Part::Capture(param)).in_type(self)
+    }
+
+    /// Specialize callbacks in an inferred result, including closures
+    /// inside records and tuples. Preserve sharing within this call.
+    pub(crate) fn bind_captures(&self, bind: BindCaptures<'_>) -> Ty {
+        Rewriting::new(Rewrite::Captures(bind)).apply(self)
+    }
+
+    fn copy_parts(&self, walk: &mut Rewriting<'_>, bind: Option<BindCaptures<'_>>) -> Ty {
         let mut each = |ty: &Ty| walk.apply(ty);
         match self {
             Ty::Named(named) if !named.def.is_implicit() => Ty::Named(Arc::new(NamedTy {
@@ -2275,9 +2311,12 @@ impl Ty {
                 result: each(&function.result),
                 ordered: function.ordered,
                 throws: function.throws.as_ref().map(|throws| {
+                    if let Some(bind) = bind {
+                        return bind(throws);
+                    }
                     Arc::new(Throws {
                         errors: each(&throws.errors),
-                        params: throws.params.clone(),
+                        ..(**throws).clone()
                     })
                 }),
                 thunk: function.thunk,

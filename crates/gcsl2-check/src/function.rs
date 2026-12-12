@@ -1524,10 +1524,7 @@ impl Checker<'_> {
             // A written claim is kept, and must still hold. What breaks it
             // is the caller's, found after it was checked.
             if let Some((at, checked_in)) = self.defs[caller.0].throws_at {
-                let later = Throws {
-                    errors: later,
-                    params: Vec::new(),
-                };
+                let later = Throws::known(later);
                 if let Some(diagnostic) = crate::failure::throws_claim_broken(&later, own, at) {
                     let found = extra.errors.clone();
                     self.diagnostics.propagated_claim(diagnostic, checked_in);
@@ -1555,7 +1552,7 @@ impl Checker<'_> {
         }
         let throws = Arc::new(Throws {
             errors: Ty::union([own.errors.clone(), extra]),
-            params: own.params.clone(),
+            ..(**own).clone()
         });
         let ty = Arc::new(FnTy {
             throws: Some(throws),
@@ -2581,10 +2578,10 @@ impl Checker<'_> {
         }
         // A written claim says what its body throws; what its callable
         // parameters throw is still its callers' to add.
-        let throws = match written_throws {
+        let mut throws = match written_throws {
             Some(Some(written)) => Arc::new(Throws {
                 errors: written.errors.clone(),
-                params: throws.params.clone(),
+                ..(*throws).clone()
             }),
             _ => throws,
         };
@@ -2631,6 +2628,20 @@ impl Checker<'_> {
                 result
             }
         };
+        // An inferred result can contain closures that call a parameter.
+        // Remember which argument supplies it, even across unit answers.
+        let returned = callable.params.iter().filter_map(|&(binding, index)| {
+            let param = params_ty.get(index)?;
+            if !param.escaping
+                || !matches!(param.ty.unfold(), Ty::Function(_))
+                || binding.0 >= self.scopes.bindings.len()
+            {
+                return None;
+            }
+            let span = self.scopes.bindings[binding.0].name_span;
+            result.captures(span).then_some((span, index))
+        });
+        Arc::make_mut(&mut throws).returned = returned.collect();
         let ordered = self.body_ordered(&spec, errors.ordered);
         let ty = Arc::new(FnTy {
             type_params: type_vars,
@@ -3750,10 +3761,13 @@ impl Checker<'_> {
             slots.push(slot);
             omitted.push(left_out);
         }
-        let ty = function.result.clone();
         if !ok {
-            return Typed { node: None, ty };
+            return Typed {
+                node: None,
+                ty: function.result.clone(),
+            };
         }
+        let ty = self.call_result(&function, &given_args);
         let throws = self.call_throws(&function, &given_args, in_place.or(callee_binding));
         // An ordered call is a step of the code it is in: see `steps`.
         let stepped = self.call_ordered(&function, &given_args, in_place.is_some(), span);
@@ -4019,7 +4033,7 @@ impl Checker<'_> {
         match given {
             Given::Nothing => (None, true, true),
             Given::One(arg) => {
-                let (typed, span, wrapped) = match &arg {
+                let (typed, span, wrapped, param_binding) = match &arg {
                     Arg::Spread(spread) => {
                         // One item of a tuple: spreading a tuple gives each
                         // of its items to a parameter of its own.
@@ -4035,7 +4049,16 @@ impl Checker<'_> {
                         let wrapped = value
                             .as_ref()
                             .is_some_and(|value| self.wraps(&param.ty, value, span));
-                        let typed = match value.as_ref().map(unparenthesized) {
+                        let value = value.as_ref().map(unparenthesized);
+                        let param_binding = match &value {
+                            Some(Expr::Name(name)) if !wrapped => name
+                                .text()
+                                .and_then(|text| self.scopes.lookup(&text))
+                                .map(|(id, _)| id)
+                                .filter(|id| self.is_callable_param(*id)),
+                            _ => None,
+                        };
+                        let typed = match value {
                             Some(value) if wrapped => {
                                 let (typed, carried) = self.wrap(&value, param, span, call_only);
                                 if !carried.is_empty() {
@@ -4063,10 +4086,8 @@ impl Checker<'_> {
                             Some(Expr::Name(name)) if call_only => {
                                 // Passing a call-only parameter on passes its
                                 // state on too.
-                                let found = name
-                                    .text()
-                                    .and_then(|text| self.scopes.lookup(&text))
-                                    .and_then(|(id, _)| self.scopes.bindings[id.0].call_only);
+                                let found = param_binding
+                                    .and_then(|id| self.scopes.bindings[id.0].call_only);
                                 if let Some(own) = found {
                                     self.call_only_ok = Some(name.syntax().text_range());
                                     *state = StateArg::PassedOn(own);
@@ -4080,16 +4101,8 @@ impl Checker<'_> {
                                 self.settle(typed, &param.ty, span)
                             }
                         };
-                        (typed, span, wrapped)
+                        (typed, span, wrapped, param_binding)
                     }
-                };
-                let param_binding = match &arg {
-                    Arg::Positional(Expr::Name(name)) => name
-                        .text()
-                        .and_then(|text| self.scopes.lookup(&text))
-                        .map(|(id, _)| id)
-                        .filter(|id| self.is_callable_param(*id)),
-                    _ => None,
                 };
                 self.last_given = Some(match param_binding {
                     Some(binding) => crate::failure::GivenArg::Param(binding),
