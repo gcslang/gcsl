@@ -1071,7 +1071,7 @@ impl Callable {
             .unwrap_or(("fn", function.name()));
         // What is put on it is constants, computed with no host.
         let properties = gcsl2_runtime::definition_properties(&program.0.graph, body, place)
-            .map(|computed| computed.expect("a property's value is a constant"))
+            .map(|computed| computed.expect("fallible properties were validated on load"))
             .unwrap_or_default();
         Some(Definition {
             kind: Arc::from(kind),
@@ -1097,7 +1097,7 @@ pub struct Definition {
     pub place: Span,
     /// The properties put on it, as `#[timeout(30)]`: see
     /// [`properties`](Self::properties).
-    properties: Vec<(Arc<str>, Value)>,
+    properties: Arc<[(Arc<str>, Value)]>,
     /// The identity of its code.
     identity: Identity,
 }

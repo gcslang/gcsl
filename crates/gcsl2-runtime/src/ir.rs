@@ -1729,9 +1729,27 @@ impl Fragment {
 
     /// The properties put on the definition whose body `body` is, if any.
     pub fn properties(&self, body: BodyId) -> Option<&Arc<DefinitionProperties>> {
-        self.properties
-            .iter()
-            .find_map(|(own, properties)| (*own == body).then_some(properties))
+        let index = self
+            .properties
+            .binary_search_by_key(&body.index(), |(id, _)| id.index())
+            .ok()?;
+        Some(&self.properties[index].1)
+    }
+
+    /// Constant bodies read no user code. Their only fallible operation
+    /// is converting an out-of-range integer to a finite float. Check
+    /// just the fragments that could contain such a conversion. A large
+    /// integer alone is legal, so the body must decide whether it fails.
+    pub(crate) fn property_checks(&self) -> &[(BodyId, Arc<DefinitionProperties>)] {
+        if !self.properties.is_empty()
+            && self.nodes.iter().any(
+                |node| matches!(&node.kind, NodeKind::Const(Value::Int(n)) if n.to_f64().is_err()),
+            )
+        {
+            &self.properties
+        } else {
+            &[]
+        }
     }
 
     /// How many bodies it has.
@@ -2250,6 +2268,7 @@ pub struct Linked {
 pub struct Checkpoint {
     nodes: usize,
     bodies: usize,
+    properties: usize,
     globals: usize,
     switches: usize,
     /// The bodies open then, with how many initializers each had.
@@ -2674,6 +2693,7 @@ impl ProgramBuilder {
         Checkpoint {
             nodes: self.node_bodies.len(),
             bodies: self.bodies.len(),
+            properties: self.properties.len(),
             globals: self.globals.len(),
             switches: self.switches.len(),
             open: self
@@ -2708,9 +2728,7 @@ impl ProgramBuilder {
         self.steps
             .retain(|node| (node.0 as usize) < checkpoint.nodes);
         self.bodies.truncate(checkpoint.bodies);
-        self.properties.retain(|(body, properties)| {
-            body.index() < checkpoint.bodies && properties.values.index() < checkpoint.bodies
-        });
+        self.properties.truncate(checkpoint.properties);
         self.fragments.truncate(checkpoint.bodies);
         self.roots.retain(|root| root.index() < checkpoint.bodies);
         // The earliest record of each body opened since is the one that
@@ -3303,6 +3321,12 @@ impl ProgramBuilder {
             fragments[fragment_of(owner).index()]
                 .properties
                 .push((body(owner), properties));
+        }
+        // Nested definitions finish before their enclosing bodies.
+        for fragment in &mut fragments {
+            fragment
+                .properties
+                .sort_unstable_by_key(|(body, _)| body.index());
         }
         // A chunk at a time, each let go once its nodes are moved; each
         // fragment's nodes are made room for when the first is moved, so

@@ -45,12 +45,13 @@
 //! it were overtaken: a host that keeps the order does not perform them,
 //! and [`Run::overtaken`] says which they were.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::EvalError;
 use crate::eval::{Machine, Needed, Stopped, Strand};
 use crate::graph::Graph;
+use crate::ir::{BodyId, DefinitionProperties, FragmentId};
 use crate::operation::{CallId, Demands, LazyValue, Line, Need, RawDemand};
 use crate::value::Value;
 
@@ -207,7 +208,55 @@ impl Run {
 
 /// The properties put on a definition: each property's key, as
 /// `lib:timeout`, with its value.
-pub type Properties = Vec<(Arc<str>, Value)>;
+pub type Properties = Arc<[(Arc<str>, Value)]>;
+
+// The entry and body proper of a definition share a values body. Fragments
+// can be reused across programs, so keep the values on the loaded graph.
+type PropertyCell = Arc<OnceLock<Result<Properties, EvalError>>>;
+pub(crate) type PropertyCache = Mutex<HashMap<(FragmentId, BodyId), PropertyCell>>;
+
+impl Graph {
+    /// Validate potentially fallible property conversions before exposing
+    /// infallible metadata to a host. No request into the user program is
+    /// needed. Successful checks populate the ordinary property cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failed conversion.
+    pub fn validate_properties(self: &Arc<Self>) -> Result<(), EvalError> {
+        for index in 0..self.program().fragment_count() {
+            let id = FragmentId::new(index);
+            let fragment = self.program().fragment(id);
+            for (_, properties) in fragment.property_checks() {
+                let entry = fragment
+                    .body(properties.values)
+                    .entry_node()
+                    .expect("a property body has an entry");
+                self.properties_for(id, properties, fragment.node(entry).span)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn properties_for(
+        self: &Arc<Self>,
+        fragment: FragmentId,
+        properties: &DefinitionProperties,
+        place: gcsl2_diagnostics::Span,
+    ) -> Result<Properties, EvalError> {
+        let cell = self
+            .properties
+            .get_or_init(Box::default)
+            .lock()
+            .expect("property cache is available")
+            .entry((fragment, properties.values))
+            .or_default()
+            .clone();
+        // Do not hold the table lock while computing a record.
+        cell.get_or_init(|| compute_properties(self, fragment, properties, place))
+            .clone()
+    }
+}
 
 /// The properties put on the definition whose body is `body`, computed,
 /// at `place`: each property's key, as `lib:timeout`, with its value, the
@@ -220,10 +269,19 @@ pub fn definition_properties(
     body: (crate::ir::FragmentId, crate::ir::BodyId),
     place: gcsl2_diagnostics::Span,
 ) -> Option<Result<Properties, EvalError>> {
-    let properties = graph.program().fragment(body.0).properties(body.1)?.clone();
+    let properties = graph.program().fragment(body.0).properties(body.1)?;
+    Some(graph.properties_for(body.0, properties, place))
+}
+
+fn compute_properties(
+    graph: &Arc<Graph>,
+    fragment: FragmentId,
+    properties: &DefinitionProperties,
+    place: gcsl2_diagnostics::Span,
+) -> Result<Properties, EvalError> {
     let function = crate::value::Function::new(
         "properties".into(),
-        (body.0, properties.values),
+        (fragment, properties.values),
         Box::new([]),
         None,
         false,
@@ -233,7 +291,7 @@ pub fn definition_properties(
     let RunStop::Finished(outcome) = run.step() else {
         unreachable!("a property's value needs no host")
     };
-    Some(outcome.map(|value| {
+    outcome.map(|value| {
         let Value::List(values) = value else {
             unreachable!("the checker makes a list of the values")
         };
@@ -243,7 +301,7 @@ pub fn definition_properties(
             .zip(values.known())
             .map(|((key, _), value)| (key.clone(), value.value().expect("computed in full")))
             .collect()
-    }))
+    })
 }
 
 #[cfg(test)]

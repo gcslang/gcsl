@@ -404,6 +404,12 @@ impl Program {
                         types,
                     }
                 })));
+                if let Some(loaded) = &program
+                    && let Err(error) = loaded.0.graph.validate_properties()
+                {
+                    checked.diagnostics.push(error.to_diagnostic());
+                    program = None;
+                }
             }
         }
         crate::sort_diagnostics(&mut checked.diagnostics, &checked.order);

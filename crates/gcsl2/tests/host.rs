@@ -1275,6 +1275,53 @@ let xs: { [Port]: String } = { [Port{123}] = "http" }; xs"#,
 }
 
 #[test]
+fn a_property_conversion_that_would_fail_is_reported_at_load() {
+    let huge = "9".repeat(400);
+    for declaration in [
+        format!("property p(value: Float)\n#[p({huge})]"),
+        format!("property p(values: List<Float>)\n#[p([1, {huge}])]"),
+        format!("property p(data: {{ n: Float }} = {{ n = {huge} }})\n#[p]"),
+    ] {
+        let loaded = Program::load_text(
+            load(Bindings::new()),
+            "input.gcsls",
+            &format!("{declaration} fn f(): Int {{ 1 }}\nf"),
+        );
+        assert!(
+            loaded.program.is_none()
+                && loaded.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.is_error() && diagnostic.message.contains("too large")
+                }),
+            "{:?}",
+            loaded.diagnostics
+        );
+    }
+    // The size alone is no error. This property keeps the integer as it is.
+    program(Program::load_text(
+        load(Bindings::new()),
+        "input.gcsls",
+        &format!("property p(value: Int)\n#[p({huge})] fn f(): Int {{ 1 }}\nf"),
+    ));
+}
+
+#[test]
+fn a_definition_shares_its_computed_properties_with_later_reads() {
+    let program = program(Program::load_text(
+        load(Bindings::new()),
+        "input.gcsls",
+        "property p(x: Float)\n#[p(7)] fn f(): Int { 1 }\nf",
+    ));
+    let handle = finished(&mut program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::Callable(callable)) = handle.view() else {
+        panic!("expected a function")
+    };
+    let first = callable.definition().unwrap();
+    let second = callable.definition().unwrap();
+    assert_eq!(first.properties().len(), 1);
+    assert!(std::ptr::eq(first.properties(), second.properties()));
+}
+
+#[test]
 fn a_loaded_definition_has_the_properties_put_on_it() {
     // Each converted to its parameters' types and given its defaults, as
     // a call of a function of the same parameters converts them; a

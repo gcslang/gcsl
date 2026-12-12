@@ -78,6 +78,7 @@ pub struct Graph {
     program: Arc<Program>,
     pub(crate) identities: ValueIdentities,
     purities: OnceLock<Box<Mutex<crate::purity::Purities>>>,
+    pub(crate) properties: OnceLock<Box<crate::run::PropertyCache>>,
     entry: OnceLock<Lazy>,
     /// The entry's main line: its file's top-level ordered calls, with
     /// those of the files whose main lines come before its value, are
@@ -253,6 +254,7 @@ impl Graph {
             entry: OnceLock::new(),
             entry_line: Line::new(),
             purities: OnceLock::new(),
+            properties: OnceLock::new(),
             retained: Arc::default(),
             needs,
             unordered: Mutex::new(HashMap::new()),
