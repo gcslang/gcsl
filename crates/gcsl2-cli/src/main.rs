@@ -268,8 +268,15 @@ impl Files for DiskHost {
         std::fs::read_dir(path)?
             .map(|entry| {
                 let entry = entry?;
-                // A link to a directory is a directory.
-                let is_dir = std::fs::metadata(entry.path())?.is_dir();
+                // Most directory listings already include the entry's
+                // type. Follow links so linked directories and errors
+                // resolving a target keep their usual meaning.
+                let kind = entry.file_type()?;
+                let is_dir = if kind.is_symlink() {
+                    std::fs::metadata(entry.path())?.is_dir()
+                } else {
+                    kind.is_dir()
+                };
                 Ok(DirEntry {
                     name: entry.file_name().to_string_lossy().into_owned(),
                     is_dir,

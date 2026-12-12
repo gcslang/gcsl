@@ -351,6 +351,46 @@ fn diagnostics_name_the_file_they_are_in() {
 }
 
 #[test]
+#[cfg(unix)]
+fn check_follows_linked_files_and_directories_and_reports_broken_links() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let project = dir.join("project");
+    let library = dir.join("source");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&library).unwrap();
+    std::fs::write(
+        project.join("mod.gcsl"),
+        "import dep\nvalue = dep.n + local\n",
+    )
+    .unwrap();
+    std::fs::write(library.join("api.gcsl"), "n = 3").unwrap();
+    std::fs::write(dir.join("sibling.gcsl"), "local = 1").unwrap();
+    symlink(&library, project.join("dep")).unwrap();
+    symlink(dir.join("sibling.gcsl"), project.join("extra.gcsl")).unwrap();
+    symlink("/dev/null", project.join("empty.gcsl")).unwrap();
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+            .current_dir(&project)
+            .args(["check", "--color", "never", "."])
+            .output()
+            .unwrap()
+    };
+    let output = check();
+    assert!(output.status.success(), "{}", stderr(&output));
+    symlink("missing", project.join("broken")).unwrap();
+    let output = check();
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("cannot check"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn check_checks_the_whole_module_without_running_it() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();
