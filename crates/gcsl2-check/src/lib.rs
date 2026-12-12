@@ -2423,6 +2423,7 @@ impl Checker<'_> {
             prelude_span: Span::new(file, gcsl2_diagnostics::TextRange::default()),
             method_callee: None,
             pending_bounds: Vec::new(),
+            pending_escaping: Vec::new(),
             throwing: vec![failure::Errors::none()],
             trying: false,
             last_given: None,
@@ -2494,6 +2495,7 @@ impl Checker<'_> {
                 && self.generic_log.is_empty()
                 && self.members_to_check.is_empty()
                 && self.pending_bounds.is_empty()
+                && self.pending_escaping.is_empty()
                 && self.def_calls.is_empty()
                 && self.changed_defs.is_empty()
                 && self.dispatches.is_empty()
@@ -2693,6 +2695,7 @@ impl Checker<'_> {
             prelude_span: declared.prelude_span,
             method_callee: None,
             pending_bounds: Vec::new(),
+            pending_escaping: Vec::new(),
             throwing: vec![failure::Errors::none()],
             trying: false,
             last_given: None,
@@ -3166,6 +3169,9 @@ pub(crate) struct Checker<'a> {
     /// The bounds that hold a trait that types given in type declarations
     /// must fit, checked once every `impl` is known.
     pending_bounds: Vec<PendingBound>,
+    /// An `escaping` parameter in a written type can refer to an alias
+    /// whose declaration has not yet been checked.
+    pending_escaping: Vec<(Ty, Diagnostic)>,
     /// The errors of the code being checked, innermost last: see
     /// [`failure`].
     throwing: Vec<failure::Errors>,

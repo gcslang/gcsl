@@ -387,7 +387,7 @@ impl Checker<'_> {
                 .zip(given)
                 .enumerate()
                 .any(|(index, (param, given))| {
-                    crate::function::is_call_only(param)
+                    param.call_only()
                         && runs(index)
                         && match given {
                             GivenArg::Value(ty) => ordered(ty),

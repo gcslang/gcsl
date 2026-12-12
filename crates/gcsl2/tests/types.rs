@@ -64,6 +64,96 @@ fn a_type_declared_in_a_loop_body_is_one_type() {
 }
 
 #[test]
+fn callback_aliases_pass_the_state_their_bodies_change() {
+    values(&[
+        (
+            "type Id<T> = T\ntype Fn<T> = (T): T\ntype F = Id<Id<Fn<Int>>>\nfn twice(f: F): Int { f(f(0)) }\nlet mut n = 0\nlet v = twice(x => { n += 1; x + n })\n[v,n]",
+            "[3, 2]",
+        ),
+        (
+            "type Op<T> = (): T\nfn twice<T>(cb: Op<T>) { [cb(), cb()] }\nlet mut n = 0\nlet xs = twice() { n += 1; n }\n[xs,n]",
+            "[[1, 2], 2]",
+        ),
+        (
+            "type F = (): Int\nfn run(f: F): Int { f() }\nfn forward(f: (): Int): Int { run(f) }\nlet mut n = 4\nlet v = forward(() => { n += 1; n }); [v,n]",
+            "[5, 5]",
+        ),
+        (
+            "type R = (Int): Int\nfn accept(f: R) { f(9) }\naccept() { x => x + 1 }",
+            "10",
+        ),
+        (
+            "type Op<T> = (): T\nfn twice<T>(cb: Op<T>) { [cb(), cb()] }\nlet mut n = 0\nlet xs = twice(() => { n += 1; n })\n[xs,n]",
+            "[[1, 2], 2]",
+        ),
+        (
+            "type Fn = (): Int\nfn run(f: Fn): Int { f() }\nlet call: (Fn): Int = run\nlet mut n = 0; let v = call(() => { n += 1; n }); [v,n]",
+            "[1, 1]",
+        ),
+        (
+            "type Apply = ((): Int): Int\nlet f: Apply = cb => cb()\nf(() => 9)",
+            "9",
+        ),
+        (
+            "type F = (): Int\nfn run(f: F = () => 2): Int { f() }\nrun()",
+            "2",
+        ),
+    ]);
+}
+
+#[test]
+fn callback_aliases_keep_storage_and_generic_substitution_rules() {
+    values(&[
+        (
+            "type Callback = (): Int\nfn expose(escaping f: Callback): Callback { f }\nexpose(() => 9)()",
+            "9",
+        ),
+        (
+            "type Op = (escaping F): F\ntype F = (): Int\nfn store(escaping cb: F): F { cb }\nlet keep: Op = store\nkeep(() => 1)()",
+            "1",
+        ),
+        (
+            "type Visit<T> = (Visit<T>): T\nfn run(escaping f: Visit<Int>): Int { f(f) }\nrun(_x => 1)",
+            "1",
+        ),
+        (
+            "type Id<T> = T\ntype Callback = (): Int\nfn keep<T>(f: Id<T>): T { f }\nkeep<Callback>(() => 42)()",
+            "42",
+        ),
+    ]);
+    for source in [
+        "type Callback = (): Int\nfn expose(f: Callback): Callback { f }\nexpose(() => 9)()",
+        "type Fn = (): Int\nfn store(escaping cb: Fn) { cb }\nfn wrap(cb: Fn) { store(cb) }\n1",
+    ] {
+        assert!(failure(source).contains("can only be called"), "{source}");
+    }
+    // A forward reference doesn't exempt a non-callable from validation.
+    assert!(
+        failure("type Op = (escaping F): F\ntype F = Int\n1").contains("only a callable parameter")
+    );
+}
+
+#[test]
+fn a_callable_cannot_gain_or_lose_a_state_input_through_assignment() {
+    for source in [
+        "fn take(x: Any): Any { x }; let a: ((): Int): Any = take; a(() => 1)",
+        "fn take(x: (): Int): Int { x() }; type F = (): Int; type G = (): Int; let f: (F | G): Int = take; f(() => 1)",
+        "fn take(x: (): Int): Int { x() }; fn v<T: (): Int>(a: T) { let f: (T): Int = take; f(a) }; v(() => 2)",
+        "type F = (): Int\nfn run(f: F = () => 2): Int { f() }\nlet k: (): Int = run; k()",
+    ] {
+        let message = failure(source);
+        assert!(message.contains("is declared as"), "{message}");
+    }
+    // An arity test doesn't pass an argument or state.
+    assert_eq!(
+        value(
+            "type Fn = (): Int\nfn run(f: Fn): Int { f() }\nlet f: Any = run\n[f is (Never): Any, f is Callable]"
+        ),
+        "[true, true]"
+    );
+}
+
+#[test]
 fn aliases_name_types() {
     values(&[
         // An alias is the type it names: an object given it loses the

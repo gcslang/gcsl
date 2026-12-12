@@ -56,6 +56,7 @@ use gcsl2_syntax::name;
 
 mod display;
 mod narrowing;
+mod parameter;
 mod union;
 
 /// A type.
@@ -1751,9 +1752,7 @@ impl FnTy {
                     default: param.default,
                     rest: param.rest,
                     escaping: param.escaping,
-                    call_only: matches!(param.ty, Ty::Function(_))
-                        && !param.escaping
-                        && !param.rest,
+                    call_only: param.call_only(),
                 })
                 .collect(),
             ordered: self.ordered,
@@ -1789,6 +1788,10 @@ fn function_fits(mine: &FnTy, theirs: &FnTy, fits: &mut dyn FnMut(&Ty, &Ty) -> b
                 Some(theirs) => {
                     mine.rest == theirs.rest
                         && mine.escaping == theirs.escaping
+                        // A caller and callee must agree on which arguments
+                        // also pass state. Never can only test the shape.
+                        && (mine.call_only() == theirs.call_only()
+                            || matches!(theirs.ty.unfold(), Ty::Never))
                         && (theirs.name.is_none() || theirs.name == mine.name)
                         && (!theirs.default || mine.default)
                         && (!theirs.allows_position(index) || mine.allows_position(index))
@@ -1796,10 +1799,7 @@ fn function_fits(mine: &FnTy, theirs: &FnTy, fits: &mut dyn FnMut(&Ty, &Ty) -> b
                 }
                 // An extra parameter must have a default, and must not take a
                 // state that a call through the other type would not give.
-                None => {
-                    mine.default
-                        && !(matches!(mine.ty, Ty::Function(_)) && !mine.escaping && !mine.rest)
-                }
+                None => mine.default && !mine.call_only(),
             });
     params_fit && fits(&mine.result, &theirs.result) && throws_fit(mine, theirs, fits)
 }
@@ -1840,14 +1840,18 @@ pub(crate) fn escaping_note(value: &Ty, expected: &Ty) -> Option<&'static str> {
     let (Ty::Function(value), Ty::Function(expected)) = (value.unfold(), expected.unfold()) else {
         return None;
     };
-    value
-        .params
-        .iter()
-        .zip(&expected.params)
+    let mut pairs = value.params.iter().zip(&expected.params);
+    if pairs
+        .clone()
         .any(|(mine, theirs)| mine.escaping != theirs.escaping)
-        .then_some(
+    {
+        return Some(
             "a call-only parameter and an `escaping` one are called differently, so a callable with one does not fit a type with the other",
-        )
+        );
+    }
+    pairs.any(|(mine, theirs)| {
+        mine.call_only() != theirs.call_only() && !matches!(theirs.ty.unfold(), Ty::Never)
+    }).then_some("a call-only parameter runs its argument in place, so it cannot be exchanged with an ordinary value parameter")
 }
 
 /// Whether a value of type `ty` can be, or hold, a lambda checked at each
@@ -2467,9 +2471,8 @@ impl Ty {
                         // its argument as a value, whatever it stands for:
                         // a callable it stands for is not call-only, so a
                         // lambda given for it takes no state.
-                        let escaping = param.escaping
-                            || (!matches!(param.ty, Ty::Function(_))
-                                && matches!(ty, Ty::Function(_)));
+                        let escaping =
+                            param.escaping || (ty.is_callback() && !param.ty.is_callback());
                         ParamTy {
                             ty,
                             escaping,

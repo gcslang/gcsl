@@ -358,6 +358,22 @@ A parameter whose type is a callable is call-only, unless it is declared
 call-only parameter. It can't be stored, returned, or given to an
 `escaping` parameter.
 
+Giving the callable type a name keeps the same rules. Here `run` can
+call its argument, and `keep` can return it for a later call.
+
+```gcsl
+type Action = (): Int
+fn run(body: Action): Int { body() }
+fn keep(escaping body: Action): Action { body }
+let saved = keep(() => 7)
+run(saved)    # 7
+```
+
+A function that takes `Any` can't stand in for `run`. It could store the
+callback, and its caller couldn't rely on changes made in place. A
+generic parameter written as `T` takes an ordinary value even when the
+caller gives `Action` for `T`.
+
 In exchange, a lambda given to a call-only parameter runs in place: it can
 change the bindings of the code that gives it.
 

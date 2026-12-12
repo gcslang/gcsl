@@ -824,9 +824,17 @@ impl Checker<'_> {
         }
     }
 
-    /// Reports `escaping` before a parameter of a callable type that is
-    /// `ty`, which is not a callable.
-    fn not_escaping(&mut self, escaping: &gcsl2_syntax::ast::EscapingType, ty: &Ty) {
+    /// An alias used after `escaping` may be declared later in the block
+    /// or in another unit. Keep its diagnostic until all names are known.
+    pub(crate) fn check_pending_escaping(&mut self, start: usize) {
+        for (ty, diagnostic) in self.pending_escaping.split_off(start) {
+            if !ty.is_callback() {
+                self.report(diagnostic);
+            }
+        }
+    }
+
+    fn not_escaping(&mut self, escaping: &gcsl2_syntax::ast::EscapingType, ty: &Ty, pending: bool) {
         let Some(token) = escaping.escaping() else {
             return;
         };
@@ -839,7 +847,12 @@ impl Checker<'_> {
                 format!("this parameter is `{ty}`"),
             );
         }
-        self.report(diagnostic.with_suggestion("remove `escaping`", removed, ""));
+        let diagnostic = diagnostic.with_suggestion("remove `escaping`", removed, "");
+        if pending {
+            self.pending_escaping.push((ty.clone(), diagnostic));
+        } else {
+            self.report(diagnostic);
+        }
     }
 
     /// The type `expr` names; `None` if it names none, which is reported
@@ -914,11 +927,14 @@ impl Checker<'_> {
                     .map(|param| match param {
                         TypeExpr::Escaping(escaping) => {
                             let ty = self.type_expr(&escaping.inner()?, report)?;
-                            if !matches!(ty, Ty::Function(_)) {
+                            let callback = ty.callback_kind();
+                            if callback != Some(true) {
                                 if report {
-                                    self.not_escaping(escaping, &ty);
+                                    self.not_escaping(escaping, &ty, callback.is_none());
                                 }
-                                return None;
+                                if callback == Some(false) {
+                                    return None;
+                                }
                             }
                             Some(ParamTy {
                                 escaping: true,

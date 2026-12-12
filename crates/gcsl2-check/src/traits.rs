@@ -923,8 +923,8 @@ impl Checker<'_> {
                 ok = false;
                 continue;
             };
-            let escaping = param.escaping().is_some()
-                || (matches!(ty, Ty::Function(_)) && param.rest().is_some());
+            let escaping =
+                param.escaping().is_some() || (ty.is_callback() && param.rest().is_some());
             params.push(ParamTy {
                 name,
                 ty,
@@ -1339,6 +1339,7 @@ impl Checker<'_> {
     /// that conflict, and the members of enums bounded by traits that do
     /// not implement them.
     pub(crate) fn finish_traits(&mut self) {
+        self.check_pending_escaping(0);
         let by_trait = TraitImpls::new(&self.impls);
         // In the order they are declared, so that what is reported does not
         // depend on a map's order. Which trait of a cycle of them is
@@ -3463,11 +3464,7 @@ impl Checker<'_> {
             Some("it is ordered")
         } else if function.params.iter().any(|param| param.rest) {
             Some("it takes a rest parameter")
-        } else if function
-            .params
-            .iter()
-            .any(|param| matches!(param.ty.unfold(), Ty::Function(_)) && !param.escaping)
-        {
+        } else if function.params.iter().any(ParamTy::call_only) {
             Some("it takes a callable that is only called")
         } else {
             None

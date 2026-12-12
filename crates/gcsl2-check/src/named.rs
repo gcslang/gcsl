@@ -263,8 +263,10 @@ impl Checker<'_> {
     /// Declares the type declarations among a block's `statements`, so that
     /// they can be used anywhere in it, then works out what each means.
     pub(crate) fn declare_types(&mut self, statements: &[Stmt]) {
+        let start = self.pending_escaping.len();
         let pending = self.declare_type_names(statements, None);
         self.declare_type_meanings(pending);
+        self.check_pending_escaping(start);
     }
 
     /// Declares the names of the types among `statements`, each in the

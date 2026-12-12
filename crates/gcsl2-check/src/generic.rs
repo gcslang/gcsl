@@ -52,9 +52,7 @@ use crate::block::{BindingId, Scope, Version};
 use crate::control::LoopContext;
 use crate::expr::quoted;
 use crate::flow::Narrowing;
-use crate::function::{
-    BodySyntax, Callable, FunctionSpec, Given, Spreading, StateArg, is_call_only,
-};
+use crate::function::{BodySyntax, Callable, FunctionSpec, Given, Spreading, StateArg};
 use crate::ty::{FnTy, LambdaTy, ParamTy};
 use crate::{Checker, SlotAt, Ty, Typed};
 
@@ -574,7 +572,7 @@ impl Checker<'_> {
             generic.param_tys.iter().zip(&generic.undecided).enumerate()
         {
             match target.params.get(index) {
-                Some(theirs) => params.push((theirs.ty.clone(), is_call_only(theirs))),
+                Some(theirs) => params.push((theirs.ty.clone(), theirs.call_only())),
                 None if !undecided => params.push((param.ty.clone(), false)),
                 // It does not fit, which the caller reports.
                 None => return typed,
@@ -727,7 +725,7 @@ impl Checker<'_> {
                     .zip(&key.params)
                     .map(|(param, (ty, call_only))| ParamTy {
                         ty: ty.clone(),
-                        escaping: matches!(ty, Ty::Function(_)) && !call_only,
+                        escaping: ty.is_callback() && !call_only,
                         ..param.clone()
                     })
                     .collect(),

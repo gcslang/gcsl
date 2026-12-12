@@ -29,7 +29,7 @@ use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
 use gcsl2_syntax::ast::{Arg, Expr, TypeExpr};
 
 use crate::expr::quoted;
-use crate::function::{BodySyntax, Given, Spreading, is_call_only, lambda_body, unparenthesized};
+use crate::function::{BodySyntax, Given, Spreading, lambda_body, unparenthesized};
 use crate::ty::{AppliedAlias, DeclId, FnTy, Literal, NamedTy, ObjectTy, TypeVar, spread_into};
 use crate::{Checker, Ty, Typed};
 
@@ -107,7 +107,7 @@ impl Checker<'_> {
                     // permission that give() would have granted to pass
                     // a call-only parameter on, but never to store it.
                     let outer = self.call_only_ok;
-                    if is_call_only(param)
+                    if param.call_only()
                         && let Expr::Name(name) = unparenthesized(&value)
                     {
                         self.call_only_ok = Some(name.syntax().text_range());
@@ -167,10 +167,7 @@ impl Checker<'_> {
         for index in lambdas {
             let param = &function.params[index];
             let expected = substitute_known(&param.ty, vars, &found);
-            let call_only = is_call_only(&crate::ty::ParamTy {
-                ty: expected.clone(),
-                ..param.clone()
-            });
+            let call_only = param.call_only();
             let checkpoint = self.checkpoint();
             let (typed, at) = match &given[index] {
                 Given::One(arg) => {

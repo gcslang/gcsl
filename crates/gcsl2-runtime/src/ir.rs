@@ -931,6 +931,11 @@ impl CallShape {
                 Some(theirs) => {
                     mine.rest == theirs.rest
                         && mine.escaping == theirs.escaping
+                        // A call-only argument supplies state. In the other
+                        // direction the pattern may be Never, which tests
+                        // arity without ever supplying a value. Full type
+                        // comparisons check that exception separately.
+                        && (!theirs.call_only || mine.call_only)
                         && (!theirs.default || mine.default)
                         // Only the first default still accepts a positional
                         // argument. Later defaults cannot fill a required

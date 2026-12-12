@@ -892,7 +892,11 @@ impl<'p> Fitting<'p> {
                         .params
                         .iter()
                         .zip(&theirs.params)
-                        .all(|(mine, theirs)| self.fits(theirs, mine))
+                        .zip(mine.shape.params.iter().zip(&theirs.shape.params))
+                        .all(|((a, b), (given, expected))| {
+                            (given.call_only == expected.call_only || self.fits(b, &T::Never))
+                                && self.fits(b, a)
+                        })
                     && self.fits(&mine.result, &theirs.result)
             }
             (T::Callable(_), T::AnyCallable) => true,

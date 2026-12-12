@@ -2167,13 +2167,13 @@ impl Checker<'_> {
                         .expected
                         .as_ref()
                         .and_then(|expected| expected.params.get(index))
-                        .is_some_and(is_call_only);
+                        .is_some_and(ParamTy::call_only);
                 }
                 param
                     .ty()
                     .and_then(|annotation| annotation.ty())
                     .and_then(|ty| self.type_expr(&ty, false))
-                    .is_some_and(|ty| matches!(ty, Ty::Function(_)))
+                    .is_some_and(|ty| ty.is_callback())
             })
             .collect();
         let states = call_only.iter().filter(|call_only| **call_only).count();
@@ -2417,7 +2417,7 @@ impl Checker<'_> {
                         this.scopes.scopes[scope].params.push((binding, index));
                         // A primitive given a callable calls it, so a call of
                         // the primitive throws what its argument throws.
-                        if builtin && matches!(ty, Ty::Function(_)) {
+                        if builtin && ty.is_callback() {
                             this.throws_param(binding);
                         }
                         if probed && let Some(probe) = &mut this.probe {
@@ -2436,7 +2436,7 @@ impl Checker<'_> {
                     }
                 }
                 let escaping = param.escaping().is_some();
-                if escaping && !matches!(ty, Ty::Function(_) | Ty::Error) {
+                if escaping && !ty.is_callback() && ty != Ty::Error {
                     let token = param.escaping().expect("checked above");
                     let at = Span::new(this.file, token.text_range());
                     this.report(
@@ -2450,7 +2450,7 @@ impl Checker<'_> {
                 // So is a lambda's, unless it is given where one is, and
                 // one whose type only its default gives.
                 let escaping = escaping
-                    || (matches!(ty, Ty::Function(_)) && !call_only[index])
+                    || (ty.is_callback() && !call_only[index])
                     || kind_body == Some(index);
                 param_tys.push(ParamTy {
                     name,
@@ -3076,7 +3076,7 @@ impl Checker<'_> {
         span: Span,
         in_place: bool,
     ) -> (Typed, Vec<(BindingId, Ty)>) {
-        let expected = match expected {
+        let expected = match expected.map(Ty::unfold) {
             Some(Ty::Function(function)) => Some(function.clone()),
             _ => None,
         };
@@ -3743,7 +3743,7 @@ impl Checker<'_> {
         let mut states: Vec<StateArg> = Vec::new();
         let mut given_args: Vec<crate::failure::GivenArg> = Vec::with_capacity(given.len());
         for (param, given) in function.params.iter().zip(given) {
-            let call_only = is_call_only(param);
+            let call_only = param.call_only();
             let mut state = StateArg::Unchanged;
             self.last_given = None;
             let given_span = match &given {
@@ -4169,7 +4169,7 @@ impl Checker<'_> {
             }
             Given::Block(block) => {
                 let span = self.span(block.syntax());
-                let typed = if matches!(param.ty, Ty::Function(_)) {
+                let typed = if param.ty.is_callback() {
                     let (typed, carried) = self.lambda_from(
                         block.params(),
                         BodySyntax::Expr(Expr::Block(block.clone())),
@@ -4646,12 +4646,6 @@ pub(crate) enum StateArg {
     /// The caller's own call-only parameter, whose state is in this hidden
     /// binding.
     PassedOn(BindingId),
-}
-
-/// Whether `param` is call-only: a callable parameter that is not
-/// `escaping`. A callable given to one runs in place.
-pub(crate) fn is_call_only(param: &ParamTy) -> bool {
-    matches!(param.ty, Ty::Function(_)) && !param.escaping && !param.rest
 }
 
 /// A lambda's body, if it has one.
