@@ -44,7 +44,7 @@
 //! fits wherever its bound does.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1595,6 +1595,48 @@ struct Widening {
     references: crate::named::References,
 }
 
+/// A key for two declarations in a single walk of their fields. The
+/// owning types keep both declarations alive throughout the walk.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AliasPair(*const TypeDef, *const TypeDef);
+
+impl AliasPair {
+    pub(crate) fn of(left: &Ty, right: &Ty) -> Option<Self> {
+        Some(Self(left.fixed_alias()?, right.fixed_alias()?))
+    }
+}
+
+/// During one equality check we may assume an enclosing pair can be
+/// equal to stop recursion. Only a positive answer reached without
+/// relying on such an assumption can be reused on another path.
+#[derive(Default)]
+struct Equality {
+    active: Vec<(Ty, Ty)>,
+    complete: Option<HashSet<AliasPair>>,
+    cutoffs: usize,
+}
+
+impl Equality {
+    fn fields(&mut self, left: &Ty, right: &Ty) -> bool {
+        let Some(pair) = AliasPair::of(left, right) else {
+            return left.may_equal_in(right, self);
+        };
+        if self
+            .complete
+            .as_ref()
+            .is_some_and(|set| set.contains(&pair))
+        {
+            return true;
+        }
+        let before = self.cutoffs;
+        let may = left.may_equal_in(right, self);
+        if may && self.cutoffs == before {
+            self.complete.get_or_insert_default().insert(pair);
+        }
+        may
+    }
+}
+
 impl Ty {
     /// The empty object's type, `{}`.
     pub fn empty_object() -> Self {
@@ -2349,29 +2391,30 @@ impl Ty {
     /// Whether some value is of both types, as far as `==` is concerned:
     /// literal types are widened, and an `Int` can equal a `Float`.
     pub fn may_equal(&self, other: &Ty) -> bool {
-        self.may_equal_in(other, &mut Vec::new())
+        self.may_equal_in(other, &mut Equality::default())
     }
 
     /// [`Ty::may_equal`], with the pairs being worked out that enclose
     /// this one in `assumed`. An alias that refers to itself is unfolded
     /// without end, so a pair that may hold one is taken to hold while it
     /// is being worked out, and the comparison stops where it comes round.
-    fn may_equal_in(&self, other: &Ty, assumed: &mut Vec<(Ty, Ty)>) -> bool {
+    fn may_equal_in(&self, other: &Ty, assumed: &mut Equality) -> bool {
         let unfolds = |ty: &Ty| matches!(ty, Ty::Named(_) | Ty::Union(_));
         let tracked = unfolds(self) || unfolds(other);
         if tracked {
             let pair = (self.clone(), other.clone());
-            if assumed.contains(&pair) {
+            if assumed.active.contains(&pair) {
+                assumed.cutoffs += 1;
                 return true;
             }
-            assumed.push(pair);
+            assumed.active.push(pair);
         }
         let (mine, theirs) = (self.members(), other.members());
         let may = mine
             .iter()
             .any(|a| theirs.iter().any(|b| members_may_equal(a, b, assumed)));
         if tracked {
-            assumed.pop();
+            assumed.active.pop();
         }
         may
     }
@@ -2822,7 +2865,7 @@ fn spread_origins(base: &ObjectTy, given: &ObjectTy) -> Option<Origins> {
 /// as far as `==` is concerned: literal types are widened, and an `Int`
 /// can equal a `Float`. A distinct type's values are marked, so they are
 /// never equal to a plain literal: `Version{ "1" } == "1"` cannot hold.
-fn members_may_equal(a: &Ty, b: &Ty, assumed: &mut Vec<(Ty, Ty)>) -> bool {
+fn members_may_equal(a: &Ty, b: &Ty, assumed: &mut Equality) -> bool {
     let nominal = |ty: &Ty| matches!(ty, Ty::Named(named) if !named.def.is_alias());
     match (a, b) {
         (Ty::Var(var), _) => var.bound().may_equal_in(b, assumed),
@@ -2833,7 +2876,7 @@ fn members_may_equal(a: &Ty, b: &Ty, assumed: &mut Vec<(Ty, Ty)>) -> bool {
         (Ty::Object(mine), Ty::Object(theirs)) => mine.fields.iter().all(|(name, mine)| {
             theirs
                 .lookup(name)
-                .is_none_or(|theirs| mine.may_equal_in(&theirs, assumed))
+                .is_none_or(|theirs| assumed.fields(mine, &theirs))
         }),
         // Every value of a distinct type, an enum or a member is marked, so
         // it shares values only with a type it fits, or that fits it.
@@ -2848,7 +2891,9 @@ fn members_may_equal(a: &Ty, b: &Ty, assumed: &mut Vec<(Ty, Ty)>) -> bool {
         _ if nominal(a) || nominal(b) => a.fits(b) || b.fits(a),
         _ => {
             let (a, b) = (a.widen(), b.widen());
-            let numeric = |ty: &Ty| ty.num_kind().is_some();
+            // These are already widened individual members. Aliases,
+            // nominal types and type parameters were handled above.
+            let numeric = |ty: &Ty| matches!(ty, Ty::Int | Ty::Float);
             (numeric(&a) && numeric(&b)) || a.fits(&b) || b.fits(&a) || lists_may_equal(&a, &b)
         }
     }
@@ -3460,6 +3505,44 @@ mod tests {
         assert!(!Ty::Int.may_equal(&Ty::Bool));
         assert!(Ty::union([Ty::Int, Ty::None]).may_equal(&Ty::None));
         assert!(Ty::List(Arc::new(Ty::Int)).may_equal(&Ty::List(Arc::new(Ty::String))));
+    }
+
+    #[test]
+    fn equality_reuses_shared_alias_pairs_but_not_recursive_assumptions() {
+        let declaration = |file| {
+            let span = Span::new(
+                gcsl2_diagnostics::FileId::from_index(file),
+                Default::default(),
+            );
+            let id = DeclId::At(span, Role::Type);
+            Arc::new(TypeDef::new(id, "Node".into(), vec![], DefKind::Alias))
+        };
+        let alias = |def: &Arc<TypeDef>| Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])));
+        let tree = |start, mut ty: Ty| {
+            for i in start..start + 12 {
+                let def = declaration(i);
+                def.set_target(ty);
+                ty = object(&[("left", alias(&def)), ("right", alias(&def))]);
+            }
+            ty
+        };
+        let left = tree(0, Ty::Int);
+        let mut equality = Equality::default();
+        assert!(left.may_equal_in(&tree(12, Ty::Float), &mut equality));
+        assert_eq!(equality.complete.unwrap().len(), 12);
+        assert!(!left.may_equal(&tree(12, Ty::String)));
+
+        let recursive = declaration(24);
+        recursive.set_target(object(&[("next", alias(&recursive))]));
+        recursive.set_recursive();
+        let wrapper = declaration(25);
+        wrapper.set_target(object(&[("tree", alias(&recursive))]));
+        let ty = object(&[("root", alias(&wrapper))]);
+        let mut equality = Equality::default();
+        assert!(ty.may_equal_in(&ty, &mut equality));
+        assert_eq!(equality.cutoffs, 1);
+        assert!(equality.complete.is_none());
+        recursive.clear();
     }
 
     #[test]

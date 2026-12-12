@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use gcsl2_runtime::ir::Coercion;
 
+use crate::ty::AliasPair;
 use crate::{Checker, Ty, TypeDef};
 
 /// Repeated uses of an alias in one conversion can share the whole
@@ -25,7 +26,7 @@ type AliasPlans = HashMap<*const TypeDef, Option<Arc<Coercion>>>;
 
 /// For a conversion from a known type, the source, target and whether
 /// fields are stripped all matter.
-type FieldPlans = HashMap<(*const TypeDef, *const TypeDef, bool), Option<Arc<Coercion>>>;
+type FieldPlans = HashMap<(AliasPair, bool), Option<Arc<Coercion>>>;
 
 /// Whether a value of type `source`, given type `target`, loses its mark:
 /// whether it can be of a distinct type or an enum's member that `target`
@@ -157,10 +158,7 @@ impl Checker<'_> {
         strip: bool,
         plans: &mut FieldPlans,
     ) -> Option<Arc<Coercion>> {
-        let key = source
-            .fixed_alias()
-            .zip(target.fixed_alias())
-            .map(|(a, b)| (a, b, strip));
+        let key = AliasPair::of(source, target).map(|pair| (pair, strip));
         if let Some(plan) = key.and_then(|pair| plans.get(&pair)) {
             return plan.clone();
         }

@@ -143,7 +143,7 @@ use crate::Checker;
 use crate::block::BindingId;
 use crate::function::{DefId, Owner};
 use crate::named::TypeBinding;
-use crate::ty::{DeclId, DefKind, FnTy, Ty};
+use crate::ty::{AliasPair, DeclId, DefKind, FnTy, Ty};
 
 /// What a symbol is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -3018,7 +3018,7 @@ struct Unfolded {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Visit {
     Origins(*const crate::TypeDef),
-    Fitted(*const crate::TypeDef, *const crate::TypeDef),
+    Fitted(AliasPair),
 }
 
 impl Unfolded {
@@ -3056,10 +3056,7 @@ fn fitted(
                 unfolded.cutoffs += 1;
                 return;
             }
-            let pair = value
-                .fixed_alias()
-                .zip(expected.fixed_alias())
-                .map(|(a, b)| Visit::Fitted(a, b));
+            let pair = AliasPair::of(value, expected).map(Visit::Fitted);
             unfolded.visit(pair, |unfolded| {
                 unfolded.value.push(named.def.id().clone());
                 fitted(named.payload(), expected, links, forgotten, unfolded);
