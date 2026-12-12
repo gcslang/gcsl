@@ -1824,6 +1824,11 @@ impl CodeIdentities {
                 self.type_tests(frame, tests);
                 self.coercion(frame, otherwise);
             }
+            Coercion::Projected { target, plan, .. } => {
+                frame.out.push(12);
+                self.rt_type(frame, target);
+                self.coercion(frame, plan);
+            }
         }
     }
 

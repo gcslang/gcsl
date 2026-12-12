@@ -1023,6 +1023,17 @@ pub enum Coercion {
     /// that refers to itself, whose conversion does too: see
     /// [`ProgramBuilder::reserve_coercion`].
     Recursive(u32),
+    /// A record projected to a union. The caller can use more precise
+    /// field types than the receiving body. Both identify the same
+    /// destination by its entry in the conversion table.
+    Projected {
+        /// The union's index after linking.
+        index: u32,
+        /// The destination type, for portable code identity.
+        target: Arc<crate::types::RtType>,
+        /// The conversion chosen from the available source types.
+        plan: Arc<Coercion>,
+    },
     /// An object, keeping every field it has, with those named here
     /// converted: for a type that holds every field of a type parameter's
     /// value, which the checker cannot list.
@@ -1966,6 +1977,7 @@ impl Coercion {
                             .any(child)
                 }
                 Coercion::List(item) => child(item),
+                Coercion::Projected { plan, .. } => child(plan),
                 Coercion::Tuple(items) => items.iter().flatten().any(child),
                 Coercion::Union(members) => {
                     members.iter().any(|member| visit(member, program, seen))
@@ -2067,6 +2079,15 @@ impl Coercion {
                 fallback: fallback.as_ref().map(each),
             },
             Coercion::Recursive(index) => Coercion::Recursive(coercions[*index as usize]),
+            Coercion::Projected {
+                index,
+                target,
+                plan,
+            } => Coercion::Projected {
+                index: coercions[*index as usize],
+                target: Arc::new(target.retabled(types)),
+                plan: each(plan),
+            },
             Coercion::Keep(fields) => Coercion::Keep(
                 fields
                     .iter()

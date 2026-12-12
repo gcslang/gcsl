@@ -4680,7 +4680,13 @@ fn convert(
             }
             return convert(program, otherwise, value, span, context);
         }
-        (Coercion::Recursive(_) | Coercion::Union(_) | Coercion::ByShape { .. }, value) => value,
+        (
+            Coercion::Recursive(_)
+            | Coercion::Projected { .. }
+            | Coercion::Union(_)
+            | Coercion::ByShape { .. },
+            value,
+        ) => value,
         (_, value) => value.plain(),
     };
     Ok(match (coercion, value) {
@@ -4691,19 +4697,22 @@ fn convert(
         },
         // Converting the value takes one step of the conversion; what it
         // holds is converted when it is first needed.
-        (Coercion::Recursive(index), value) => {
-            // An object this conversion made already has its type.
+        (Coercion::Recursive(index) | Coercion::Projected { index, .. }, value) => {
+            // A caller may already have projected this object to the
+            // parameter's union with more information than the body has.
             if let Value::Object(object) = &value
                 && object.converted() == Some(*index)
             {
                 return Ok(value);
             }
-            return Ok(
-                match convert(program, program.coercion(*index), value, span, context)? {
-                    Value::Object(object) => Value::Object(object.mark_converted(*index)),
-                    other => other,
-                },
-            );
+            let plan = match coercion {
+                Coercion::Projected { plan, .. } => plan.as_ref(),
+                _ => program.coercion(*index),
+            };
+            return Ok(match convert(program, plan, value, span, context)? {
+                Value::Object(object) => Value::Object(object.mark_converted(*index)),
+                other => other,
+            });
         }
         (Coercion::Float, Value::Int(value)) => {
             let value = value
