@@ -325,21 +325,21 @@ impl Analysis {
             let symbol = self
                 .occurrence(call.callee)
                 .map(|occurrence| occurrence.symbol);
-            // The defaults a call's type does not hold, from the signature
-            // of the symbol it calls.
+            // Fill defaults from the symbol and intern the result once for
+            // all calls with this signature and symbol.
             let signature = match symbol {
                 Some(symbol) => defaulted
                     .entry((Arc::as_ptr(&call.signature), symbol))
-                    .or_insert_with(|| with_defaults(&call.signature, self, symbol))
+                    .or_insert_with(|| share(with_defaults(&call.signature, self, symbol)))
                     .clone(),
-                None => call.signature.clone(),
+                None => share(call.signature.clone()),
             };
             self.calls.entry(call.span.file).or_default().push(Call {
                 span: call.span,
                 callee: call.callee,
                 symbol,
                 inside: call.inside,
-                signature: share(signature),
+                signature,
                 instantiated: call.instantiated.clone().map(&mut share),
                 arguments: call.arguments.clone(),
             });
@@ -945,70 +945,53 @@ type Occurrences = BTreeMap<FileId, Vec<Occurrence>>;
 impl SymbolIndex<'_> {
     fn occurrences(&self, all: &[&Facts]) -> (Occurrences, Occurrences) {
         let id = |key: &SymbolKey| self.id(key);
-        let mut found = collect_column(all, |facts| &facts.occurrences);
-        last_of_each(&mut found, |occurrence| occurrence.span);
+        // Both columns are ordered by span. Keep further occurrences
+        // beside their primary so a later primary replaces the entire
+        // answer at this span, even when it has no further occurrences.
+        let mut found = Vec::with_capacity(all.iter().map(|facts| facts.occurrences.len()).sum());
+        for facts in all {
+            let mut more = facts.more.as_slice();
+            for occurrence in &facts.occurrences {
+                let count = more
+                    .iter()
+                    .take_while(|other| other.span == occurrence.span)
+                    .count();
+                let (extra, rest) = more.split_at(count);
+                found.push((occurrence, extra));
+                more = rest;
+            }
+            debug_assert!(more.is_empty(), "further occurrences have a primary");
+        }
+        last_of_each(&mut found, |(occurrence, _)| occurrence.span);
         let mut occurrences: BTreeMap<FileId, Vec<Occurrence>> = BTreeMap::new();
-        for group in found.chunk_by(|a, b| a.span.file == b.span.file) {
+        let mut more = Occurrences::new();
+        for group in found.chunk_by(|a, b| a.0.span.file == b.0.span.file) {
             let mut file = Vec::with_capacity(group.len());
             // A part of a dotted declaration whose binding was never made,
             // because it is wrong, names nothing.
-            file.extend(group.iter().filter_map(|occurrence| {
-                Some(Occurrence {
-                    span: occurrence.span,
-                    symbol: id(&occurrence.symbol)?,
-                    access: occurrence.access,
-                })
-            }));
-            if !file.is_empty() {
-                occurrences.insert(group[0].span.file, file);
-            }
-        }
-        drop(found);
-
-        // A further occurrence belongs only to the computation that last
-        // named a symbol at this place. Track provenance only where needed.
-        let mut more = Occurrences::new();
-        let mut latest: HashMap<Span, usize> = all
-            .iter()
-            .flat_map(|facts| &facts.more)
-            .map(|occurrence| (occurrence.span, 0))
-            .collect();
-        if latest.is_empty() {
-            return (occurrences, more);
-        }
-        for (index, facts) in all.iter().enumerate() {
-            for occurrence in &facts.occurrences {
-                if let Some(last) = latest.get_mut(&occurrence.span) {
-                    *last = index;
-                }
-            }
-        }
-        for (index, facts) in all.iter().enumerate() {
-            for occurrence in &facts.more {
-                if latest.get(&occurrence.span) != Some(&index) {
-                    continue;
-                }
-                let Some(symbol) = id(&occurrence.symbol) else {
+            for (occurrence, extras) in group {
+                let Some(primary) = id(&occurrence.symbol) else {
                     continue;
                 };
-                let primary = occurrences.get(&occurrence.span.file).and_then(|found| {
-                    let index = found
-                        .binary_search_by_key(&SpanKey::of(occurrence.span), |primary| {
-                            SpanKey::of(primary.span)
-                        })
-                        .ok()?;
-                    Some(found[index].symbol)
+                file.push(Occurrence {
+                    span: occurrence.span,
+                    symbol: primary,
+                    access: occurrence.access,
                 });
-                if primary.is_none_or(|primary| primary == symbol) {
-                    continue;
+                for other in *extras {
+                    if let Some(symbol) = id(&other.symbol)
+                        && symbol != primary
+                    {
+                        more.entry(other.span.file).or_default().push(Occurrence {
+                            span: other.span,
+                            symbol,
+                            access: other.access,
+                        });
+                    }
                 }
-                more.entry(occurrence.span.file)
-                    .or_default()
-                    .push(Occurrence {
-                        span: occurrence.span,
-                        symbol,
-                        access: occurrence.access,
-                    });
+            }
+            if !file.is_empty() {
+                occurrences.insert(group[0].0.span.file, file);
             }
         }
         for found in more.values_mut() {
@@ -1020,15 +1003,18 @@ impl SymbolIndex<'_> {
 
     fn field_groups(&self, all: &[&Facts]) -> (BTreeMap<SymbolId, usize>, Vec<Vec<SymbolId>>) {
         let id = |key: &SymbolKey| self.id(key);
-        // Fields linked to each other, in groups.
-        let mut parent: HashMap<SymbolId, SymbolId> = HashMap::new();
-        fn root(parent: &mut HashMap<SymbolId, SymbolId>, mut at: SymbolId) -> SymbolId {
-            while let Some(&up) = parent.get(&at) {
+        // Symbol numbers are dense. A missing parent marks a symbol with
+        // no links. Avoid the temporary table entirely for unlinked programs.
+        if all.iter().all(|facts| facts.links.is_empty()) {
+            return Default::default();
+        }
+        let mut parent = vec![None; self.keys.len()];
+        fn root(parent: &mut [Option<SymbolId>], mut at: SymbolId) -> SymbolId {
+            while let Some(up) = parent[at.0 as usize] {
                 if up == at {
                     break;
                 }
-                let grand = parent.get(&up).copied().unwrap_or(up);
-                parent.insert(at, grand);
+                parent[at.0 as usize] = parent[up.0 as usize];
                 at = up;
             }
             at
@@ -1040,26 +1026,31 @@ impl SymbolIndex<'_> {
             if a == b {
                 continue;
             }
-            parent.entry(a).or_insert(a);
-            parent.entry(b).or_insert(b);
+            parent[a.0 as usize].get_or_insert(a);
+            parent[b.0 as usize].get_or_insert(b);
             let (a, b) = (root(&mut parent, a), root(&mut parent, b));
             if a != b {
                 // The smaller identity is the root, whatever the order.
                 let (low, high) = if a < b { (a, b) } else { (b, a) };
-                parent.insert(high, low);
+                parent[high.0 as usize] = Some(low);
             }
         }
-        let mut members: Vec<SymbolId> = parent.keys().copied().collect();
-        members.sort();
         let mut groups: Vec<Vec<SymbolId>> = Vec::new();
-        let mut group_of: HashMap<SymbolId, usize> = HashMap::new();
         let mut linked: BTreeMap<SymbolId, usize> = BTreeMap::new();
-        for member in members {
+        // Walking in symbol order visits the smallest member (the root)
+        // of each group before the other members need its group number.
+        for i in 0..parent.len() {
+            if parent[i].is_none() {
+                continue;
+            }
+            let member = SymbolId(u32::try_from(i).expect("valid symbol number"));
             let top = root(&mut parent, member);
-            let group = *group_of.entry(top).or_insert_with(|| {
+            let group = if member == top {
                 groups.push(Vec::new());
                 groups.len() - 1
-            });
+            } else {
+                linked[&top]
+            };
             groups[group].push(member);
             linked.insert(member, group);
         }
@@ -1242,6 +1233,38 @@ mod tests {
         assert_eq!(index.id(&b.key), Some(SymbolId(1)));
         assert_eq!(index.id(&c.key), Some(SymbolId(2)));
         assert_eq!(index.id(&named(first, "C").key), None);
+    }
+
+    #[test]
+    fn the_last_primary_replaces_further_occurrences_even_if_it_names_the_same_symbol() {
+        use gcsl2_check::facts::OccurrenceFact;
+        let mut sources = SourceMap::new();
+        let file = sources.add("module", "x");
+        let primary = named(file, "a");
+        let old = named(file, "b");
+        let new = named(file, "c");
+        let at = |symbol: &SymbolFact| OccurrenceFact {
+            span: symbol.declared[0],
+            access: Access::Read,
+            symbol: symbol.key.clone(),
+        };
+        let facts = Facts {
+            symbols: vec![primary.clone(), old.clone(), new.clone()],
+            occurrences: vec![at(&primary)],
+            more: vec![at(&old)],
+            ..Facts::default()
+        };
+        let mut answer = Facts {
+            occurrences: vec![at(&primary)],
+            ..Facts::default()
+        };
+        let (index, _) = SymbolIndex::resolve(&[&facts], &Places::new(&[file]), &sources);
+        let (_, further) = index.occurrences(&[&facts, &answer]);
+        assert!(further.is_empty());
+        answer.more = vec![at(&new), at(&new)];
+        let (_, further) = index.occurrences(&[&facts, &answer]);
+        assert_eq!(further[&file].len(), 1);
+        assert_eq!(Some(further[&file][0].symbol), index.id(&new.key));
     }
 
     #[test]
