@@ -266,6 +266,41 @@ fn a_vector_of_handles_keeps_its_items_lazy() {
 }
 
 #[test]
+fn a_typed_list_reports_the_first_failed_item_even_if_its_answer_is_last() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    bindings.function("test:sum", |_: Vec<i64>| -> i64 {
+        panic!("the list failed before the callback")
+    });
+    let p = program(load(
+        bindings,
+        "extern fn read(i: Int): Int throws Error::Message
+         extern fn sum(xs: List<Int>): Int
+         sum([1, read(2), 3, read(4)])",
+    ));
+    let Stop::Waiting(calls) = p.test_request(Want::Look(p.root())).run() else {
+        panic!("both reads are pending")
+    };
+    let mut answers = BTreeMap::new();
+    for pending in calls {
+        let call = pending.deferred_call().unwrap();
+        let arg = drive(p.test_request(Want::Look(call.args()[0].clone()))).unwrap();
+        answers.insert(
+            i64::from_gcsl(&arg).unwrap(),
+            pending.take_fulfil().unwrap(),
+        );
+    }
+    for (i, message) in [(4, "last item"), (2, "first item")] {
+        answers
+            .remove(&i)
+            .unwrap()
+            .error(p.make("prelude:Error::Message", message.into()).unwrap());
+    }
+    let error = drive(p.test_request(Want::Look(p.root()))).unwrap_err();
+    assert_eq!(error.diagnostic.message, "first item");
+}
+
+#[test]
 fn preparing_a_lazy_list_resumes_its_length_without_reading_the_items() {
     struct Count;
     impl Operation for Count {
@@ -720,6 +755,10 @@ fn earlier_typed_cases_agree_across_eight_request_threads() {
         (
             stringify!(a_vector_of_handles_keeps_its_items_lazy),
             a_vector_of_handles_keeps_its_items_lazy,
+        ),
+        (
+            stringify!(a_typed_list_reports_the_first_failed_item_even_if_its_answer_is_last),
+            a_typed_list_reports_the_first_failed_item_even_if_its_answer_is_last,
         ),
         (
             stringify!(preparing_a_lazy_list_resumes_its_length_without_reading_the_items),
