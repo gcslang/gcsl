@@ -511,6 +511,56 @@ impl RtObject {
     }
 }
 
+/// A shared branch can be compared to a scalar, for example when
+/// fitting `Twice<Twice<Int>>` to `Int` with `Twice<T> = T | T`. The
+/// two types kept with each answer keep all allocation keys alive.
+#[derive(Eq, Hash, PartialEq)]
+enum FitKey {
+    Shared(Branch),
+    Builtin(std::mem::Discriminant<RtType>),
+    Int(crate::Int),
+    Bool(bool),
+    String(Arc<str>),
+    Wrapped(std::mem::Discriminant<RtType>, *const RtType),
+    Implicit(*const RtImplicit),
+    Param(u32),
+}
+
+impl FitKey {
+    fn pair(a: &RtType, b: &RtType) -> Option<(Self, Self)> {
+        if a.branch().is_none() && b.branch().is_none() {
+            return None;
+        }
+        Some((Self::of(a)?, Self::of(b)?))
+    }
+
+    fn of(ty: &RtType) -> Option<Self> {
+        use RtType as T;
+        Some(match ty {
+            T::Any
+            | T::Never
+            | T::Int
+            | T::Float
+            | T::Bool
+            | T::String
+            | T::None
+            | T::Range
+            | T::Bytes
+            | T::AnyCallable => Self::Builtin(std::mem::discriminant(ty)),
+            T::Literal(Value::Int(n)) => Self::Int(n.clone()),
+            T::Literal(Value::Bool(b)) => Self::Bool(*b),
+            T::Literal(Value::String(s)) => Self::String(s.clone()),
+            T::Literal(_) => return None,
+            T::List(item) | T::StringMap(item) | T::Type(item) | T::Exact(item) => {
+                Self::Wrapped(std::mem::discriminant(ty), Arc::as_ptr(item))
+            }
+            T::Implicit(member) => Self::Implicit(Arc::as_ptr(member)),
+            T::Param(i) => Self::Param(*i),
+            _ => Self::Shared(ty.branch()?),
+        })
+    }
+}
+
 /// Working out whether one type fits another.
 struct Fitting<'p> {
     program: &'p Program,
@@ -525,7 +575,7 @@ struct Fitting<'p> {
     visits: usize,
     /// Results for this exact set of assumptions. Hold both types alive
     /// since temporarily instantiated payloads can supply the keys.
-    complete: HashMap<(Branch, Branch), (RtType, RtType, bool)>,
+    complete: HashMap<(FitKey, FitKey), (RtType, RtType, bool)>,
 }
 
 impl<'p> Fitting<'p> {
@@ -541,17 +591,25 @@ impl<'p> Fitting<'p> {
 
     fn fits(&mut self, a: &RtType, b: &RtType) -> bool {
         self.visits += 1;
-        if self.visits > 32
-            && let (Some(x), Some(y)) = (a.branch(), b.branch())
-        {
-            if let Some((_, _, result)) = self.complete.get(&(x, y)) {
+        let mut key = None;
+        if self.visits > 32 {
+            let Some(pair) = FitKey::pair(a, b) else {
+                return self.compare(a, b);
+            };
+            if let Some((_, _, result)) = self.complete.get(&pair) {
                 return *result;
             }
-            let result = self.compare(a, b);
-            self.complete.insert((x, y), (a.clone(), b.clone(), result));
-            return result;
+            key = Some(pair);
         }
-        self.compare(a, b)
+        let result = self.compare(a, b);
+        // A long first path can cross the threshold before we return.
+        // Keep its answers too, ready for the next path to the same node.
+        if self.visits > 32
+            && let Some(pair) = key.or_else(|| FitKey::pair(a, b))
+        {
+            self.complete.insert(pair, (a.clone(), b.clone(), result));
+        }
+        result
     }
 
     fn compare(&mut self, a: &RtType, b: &RtType) -> bool {
@@ -836,6 +894,47 @@ mod tests {
         let wide = shared(RtType::Bool, 32);
         assert!(program.type_fits(&narrow, &wide));
         assert!(!program.type_fits(&wide, &narrow));
+    }
+
+    #[test]
+    fn repeated_alias_arguments_can_fit_scalar_and_wrapped_types() {
+        use crate::ir::{NodeKind, ProgramBuilder};
+        use gcsl2_diagnostics::{SourceMap, Span, TextRange};
+
+        let mut builder = ProgramBuilder::new();
+        let def = builder.add_type_def(TypeDef {
+            name: "Twice".into(),
+            kind: TypeDefKind::Alias,
+            target: RtType::Union(Arc::new([RtType::Param(0), RtType::Param(0)])),
+        });
+        let repeated = |mut ty| {
+            for _ in 0..32 {
+                ty = RtType::Named(Arc::new(RtNamed {
+                    def,
+                    name: "Twice".into(),
+                    args: vec![ty],
+                }));
+            }
+            ty
+        };
+        let span = Span::new(SourceMap::new().add("test", ""), TextRange::default());
+        let root = builder.add(NodeKind::Unreachable, span);
+        let program = builder.finish(root);
+        let mut fit = Fitting::new(&program, false);
+        let ints = repeated(RtType::Int);
+        assert!(fit.fits(&ints, &RtType::Int));
+        assert!(!fit.fits(&RtType::Bool, &ints));
+        assert!(!fit.fits(&ints, &RtType::Float));
+        let yes = RtType::Literal(Value::Bool(true));
+        let no = RtType::Literal(Value::Bool(false));
+        let booleans = repeated(yes.clone());
+        assert!(fit.fits(&yes, &booleans));
+        assert!(!fit.fits(&no, &booleans));
+        let element = Arc::new(RtType::Int);
+        let lists = repeated(RtType::List(element.clone()));
+        assert!(fit.fits(&lists, &RtType::List(element.clone())));
+        assert!(!fit.fits(&lists, &RtType::Type(element)));
+        assert!(fit.visits < 1_000, "{} comparisons", fit.visits);
     }
 
     #[test]
