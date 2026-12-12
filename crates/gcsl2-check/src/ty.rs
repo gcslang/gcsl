@@ -2571,6 +2571,7 @@ impl Ty {
             strict,
             convert,
             assumed: Vec::new(),
+            alternatives: 0,
             complete: None,
         }
         .fits(self, other)
@@ -3137,6 +3138,30 @@ impl SharedType {
     }
 }
 
+/// Only repeated fields or union alternatives need an index. The other
+/// side of a union comparison can be anything, including a literal or a
+/// type parameter with a particular bound.
+#[derive(Eq, Hash, PartialEq)]
+enum FitPart {
+    Shared(SharedType),
+    Other(SimpleArgument),
+    Lambda(*const LambdaTy),
+}
+
+impl FitPart {
+    /// This side is fixed while a union is traversed. Its allocation
+    /// already identifies a compound type, without walking any children.
+    fn other(ty: &Ty) -> Option<Self> {
+        if let Some(key) = Branch::of(ty) {
+            return Some(Self::Shared(SharedType::Inferred(key)));
+        }
+        if let Ty::Lambda(lambda) = ty {
+            return Some(Self::Lambda(Arc::as_ptr(lambda)));
+        }
+        SimpleArgument::of(ty, &mut 0).map(Self::Other)
+    }
+}
+
 /// Working out whether one type fits another.
 struct Fitting {
     /// Whether an object only fits an object type with the same fields.
@@ -3147,37 +3172,62 @@ struct Fitting {
     /// are taken to fit while they are: two such types fit if nothing
     /// tells them apart.
     assumed: Vec<(Ty, Ty)>,
+    /// Small written unions are cheaper to check without indexing.
+    alternatives: usize,
     /// The values keep both keys alive, including fields of temporary
     /// types. Nothing survives a change of strictness or conversion mode.
-    complete: Option<HashMap<(SharedType, SharedType), (Ty, Ty)>>,
+    complete: Option<HashMap<(FitPart, FitPart), (Ty, Ty, bool)>>,
 }
 
 impl Fitting {
     /// If a record has the same pair of subtrees under several keys,
-    /// checking every path can take exponential time. Reuse a successful
-    /// comparison only when it began outside any recursive assumption.
+    /// checking every path can take exponential time.
     fn field_fits(&mut self, mine: &Ty, theirs: &Ty) -> bool {
-        let Some(pair) = SharedType::for_comparison(mine).zip(SharedType::for_comparison(theirs))
+        let Some((a, b)) = SharedType::for_comparison(mine).zip(SharedType::for_comparison(theirs))
         else {
             return self.fits(mine, theirs);
         };
+        self.repeated(mine, theirs, (FitPart::Shared(a), FitPart::Shared(b)))
+    }
+
+    /// A union can reach the same alias along many paths. On the left
+    /// we have to prove every alternative fits, on the right we can have
+    /// to reject them all. Keep the direction and remember both answers.
+    fn member_fits(&mut self, a: &Ty, b: &Ty, left: bool) -> bool {
+        self.alternatives += 1;
+        if self.alternatives <= 16 {
+            return self.fits(a, b);
+        }
+        let (member, other) = if left { (a, b) } else { (b, a) };
+        let Some(key) = SharedType::alias(member) else {
+            return self.fits(a, b);
+        };
+        let Some(fixed) = FitPart::other(other) else {
+            return self.fits(a, b);
+        };
+        let choice = FitPart::Shared(key);
+        let pair = if left {
+            (choice, fixed)
+        } else {
+            (fixed, choice)
+        };
+        self.repeated(a, b, pair)
+    }
+
+    /// Only an answer reached outside all recursive assumptions can
+    /// be reused in another part of the comparison.
+    fn repeated(&mut self, mine: &Ty, theirs: &Ty, pair: (FitPart, FitPart)) -> bool {
         if !self.assumed.is_empty() {
             return self.fits(mine, theirs);
         }
-        if self
-            .complete
-            .as_ref()
-            .is_some_and(|done| done.contains_key(&pair))
-        {
-            return true;
+        if let Some((_, _, fits)) = self.complete.as_ref().and_then(|done| done.get(&pair)) {
+            return *fits;
         }
-        if !self.fits(mine, theirs) {
-            return false;
-        }
+        let fits = self.fits(mine, theirs);
         self.complete
             .get_or_insert_default()
-            .insert(pair, (mine.clone(), theirs.clone()));
-        true
+            .insert(pair, (mine.clone(), theirs.clone(), fits));
+        fits
     }
 
     /// Whether an object of type `mine` holds each definition of another
@@ -3308,8 +3358,12 @@ impl Fitting {
                 let payload = named.payload().clone();
                 self.fits(a, &payload)
             }
-            (Ty::Union(members), _) => members.iter().all(|member| self.fits(member, b)),
-            (_, Ty::Union(members)) => members.iter().any(|member| self.fits(a, member)),
+            (Ty::Union(members), _) => members
+                .iter()
+                .all(|member| self.member_fits(member, b, true)),
+            (_, Ty::Union(members)) => members
+                .iter()
+                .any(|member| self.member_fits(a, member, false)),
             // Members of an implicit enum are their names and their
             // fields: one fits another of the same name whose fields its
             // own fit.
@@ -4118,6 +4172,51 @@ mod tests {
     }
 
     #[test]
+    fn union_fits_reuse_successes_and_failures_in_their_own_direction() {
+        let repeated = |mut ty| {
+            for i in 0..24 {
+                let span = Span::new(gcsl2_diagnostics::FileId::from_index(i), Default::default());
+                let def = Arc::new(TypeDef::new(
+                    DeclId::At(span, Role::Type),
+                    "Options".into(),
+                    vec![],
+                    DefKind::Alias,
+                ));
+                def.set_target(ty);
+                let alias = || Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])));
+                ty = Ty::Union(vec![alias(), alias()].into());
+            }
+            ty
+        };
+        let records = repeated(object(&[("n", Ty::Int)]));
+        assert!(!Ty::Int.fits(&records));
+        let wide = object(&[("n", Ty::Int), ("extra", Ty::Bool)]);
+        assert!(wide.fits(&records));
+        assert!(!wide.fits_strictly(&records));
+        let ints = repeated(Ty::Int);
+        assert!(ints.fits_converting(&Ty::Float));
+        assert!(!ints.fits(&Ty::Float));
+        assert!(ints.fits(&Ty::Error));
+        assert!(Ty::Float.fits(&Ty::Union(vec![ints.clone(), Ty::Error].into())));
+        assert!(!Ty::Union(vec![ints.clone(), Ty::String].into()).fits(&Ty::Int));
+        let one = repeated(int(1));
+        let args = Ty::Union(vec![int(1), int(2)].into());
+        assert!(!args.fits(&one));
+        assert!(args.fits(&Ty::Union(vec![one, int(2)].into())));
+        let narrow = function(std::slice::from_ref(&ints), ints.clone(), false);
+        let wide = function(&[Ty::Float], Ty::Float, false);
+        assert!(!narrow.fits_converting(&wide));
+        assert!(!wide.fits_converting(&narrow));
+        assert!(
+            function(&[Ty::Float], ints.clone(), false).fits_converting(&function(
+                &[ints],
+                Ty::Float,
+                false
+            ))
+        );
+    }
+
+    #[test]
     fn fitting_shared_object_fields_keeps_directions_and_modes_separate() {
         let tree = |mut ty: Ty, aliases: bool| {
             for i in 0..14 {
@@ -4139,6 +4238,7 @@ mod tests {
             strict: false,
             convert: true,
             assumed: Vec::new(),
+            alternatives: 0,
             complete: None,
         };
         assert!(fitting.fits(&values, &required));
