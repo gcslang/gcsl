@@ -197,6 +197,7 @@ impl Groups {
             links,
             cold,
             symbols,
+            enum_families,
             types,
             hints,
             impls,
@@ -227,6 +228,9 @@ impl Groups {
         for item in symbols {
             let owner = key(&item.key);
             parts[owner].symbols.push(item);
+        }
+        for item in enum_families {
+            parts[key(&item.0)].enum_families.push(item);
         }
         for item in types {
             parts[group(item.0.file)].types.push(item);

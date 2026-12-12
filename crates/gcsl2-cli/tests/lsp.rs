@@ -1806,6 +1806,52 @@ fn completion_keeps_late_exact_matches_and_counts_only_visible_names() {
 }
 
 #[test]
+fn enum_case_completion_tracks_edits_to_an_imported_family() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let root = dir.join("mod.gcsl");
+    let shapes = dir.join("lib/shapes.gcsl");
+    let source = "import lib as api\ntype Shape = enum\ntype Shape::Local = Int\nfn f(x: api.Shape) { match x { ";
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&root, &format!("{source} }} }}"));
+    server.open(&shapes, "type Shape = enum\ntype Shape::One = Int");
+    let position = json!({"line":3, "character":source.lines().last().unwrap().len()});
+    for (version, member, expected) in [
+        (1, None, vec!["api.Shape::One =>", "else =>"]),
+        (2, Some(""), vec!["else =>"]),
+        (
+            3,
+            Some("type Shape::`if` = Int"),
+            vec!["api.Shape::`if` =>", "else =>"],
+        ),
+    ] {
+        if let Some(member) = member {
+            server.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument":{"uri":uri(&shapes), "version":version},
+                    "contentChanges":[{"text":format!("type Shape = enum\n{member}")}]
+                }),
+            );
+        }
+        let result = server.request(
+            version + 1,
+            "textDocument/completion",
+            json!({"textDocument":{"uri":uri(&root)}, "position":position}),
+        );
+        let labels: Vec<_> = result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels, expected);
+    }
+    server.stop(5);
+}
+
+#[test]
 fn completion_replaces_one_name_and_keeps_existing_separators() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

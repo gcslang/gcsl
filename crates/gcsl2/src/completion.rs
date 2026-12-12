@@ -18,7 +18,7 @@
 //! with no name. So the query answers in code being written, as far as
 //! checking could make sense of the code around the place.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use gcsl2_check::facts::{
@@ -247,6 +247,9 @@ impl NameQuery<'_> {
     }
 }
 
+/// A name in a completion list before copying its signature and docs.
+type VisibleName = (Arc<str>, SymbolId, Origin);
+
 /// A scope inside a file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct BlockScope {
@@ -417,6 +420,9 @@ pub(crate) struct Tables {
     /// What each file's `match`es and `catch`es have not handled, by
     /// where each `match` or `try` is, in order.
     cases: BTreeMap<FileId, Vec<(TextRange, Cases)>>,
+    /// An enum member's identity depends on its family, even if two
+    /// imported enums are spelled the same way.
+    enum_families: BTreeMap<SymbolId, SymbolId>,
     /// Where each import path in each file leads, in order.
     targets: BTreeMap<FileId, Vec<(TextRange, u32)>>,
     /// Only calls with literal suggestions, sorted in call order.
@@ -481,6 +487,11 @@ impl Tables {
                 .entry(fact.block.file)
                 .or_default()
                 .push((fact.block.range, Members::One(list(&fact.fields))));
+        }
+        for (member, family) in all.iter().flat_map(|facts| &facts.enum_families) {
+            if let (Some(member), Some(family)) = (id(member), id(family)) {
+                tables.enum_families.insert(member, family);
+            }
         }
         for fact in all.iter().flat_map(|facts| &facts.cases) {
             let cases = fact
@@ -760,7 +771,7 @@ impl Tables {
         file: FileId,
         offset: TextSize,
         query: NameQuery<'_>,
-    ) -> Vec<(Arc<str>, SymbolId, Origin)> {
+    ) -> Vec<VisibleName> {
         // Ordinary names always consider the prelude and built-ins. A
         // qualified lookup usually needs only a handful of matches.
         let ordinary = self.prelude.len() + self.builtins.len();
@@ -933,6 +944,7 @@ impl Tables {
         text += &per_file("receivers", &self.receivers, by_name);
         text += &per_file("expected", &self.expected, by_name);
         text += &per_file("cases", &self.cases, by_name);
+        text += &format!("enum families {:?}\n", self.enum_families);
         text += &per_file("targets", &self.targets, by_name);
         text += &per_file("strings", &self.strings, by_name);
         text
@@ -1461,7 +1473,6 @@ impl Analysis {
         let name = family.text().to_string();
         let name = name.trim_matches('`');
         let span = Span::new(file, family.text_range());
-        let prefix = format!("{name}::");
         if let Some(dot) = family
             .first_token()?
             .prev_token()
@@ -1470,6 +1481,7 @@ impl Analysis {
             // A qualified type reads the whole member name from that
             // directory. An unrelated local enum may have the same name.
             let unit = self.type_directory(file, offset, &dot)?;
+            let prefix = format!("{name}::");
             let candidates = self
                 .tables
                 .shared(unit, true)
@@ -1481,6 +1493,24 @@ impl Analysis {
                 .collect();
             return Some((Place::EnumMember { family: span }, candidates));
         }
+        let members = self
+            .members_named(file, offset, name, None)?
+            .into_iter()
+            .map(|(name, symbol, origin)| self.candidate(name, symbol, origin))
+            .collect();
+        Some((Place::EnumMember { family: span }, members))
+    }
+
+    /// Resolve an unqualified family and its members just as a type
+    /// reference would. A match arm additionally requires a particular enum.
+    fn members_named(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        name: &str,
+        expected: Option<SymbolId>,
+    ) -> Option<Vec<VisibleName>> {
+        let prefix = format!("{name}::");
         let visible = self.tables.visible(
             self,
             file,
@@ -1494,17 +1524,21 @@ impl Analysis {
             .iter()
             .find(|(found, ..)| **found == *name)
             .map(|(_, symbol, _)| self.definition(*symbol))
-            .filter(|symbol| self.symbol(*symbol).role == Role::Enum)?;
+            .filter(|symbol| self.symbol(*symbol).role == Role::Enum)
+            .filter(|symbol| expected.is_none_or(|wanted| *symbol == wanted))?;
         let mut seen: HashSet<Arc<str>> = HashSet::new();
         let mut candidates = Vec::new();
         let mut add = |written: &Arc<str>, symbol: SymbolId, origin: Origin| {
             let Some(member) = written.strip_prefix(&prefix) else {
                 return;
             };
-            if self.symbol(symbol).role != Role::EnumMember || !seen.insert(member.into()) {
+            if self.tables.enum_families.get(&symbol) != Some(&enum_symbol) {
                 return;
             }
-            candidates.push(self.candidate(member.into(), symbol, origin));
+            let member: Arc<str> = member.into();
+            if seen.insert(member.clone()) {
+                candidates.push((member, symbol, origin));
+            }
         };
         for (written, symbol, origin) in &visible {
             add(written, *symbol, *origin);
@@ -1526,7 +1560,7 @@ impl Analysis {
                 add(&named.name, named.symbol, origin);
             }
         }
-        Some((Place::EnumMember { family: span }, candidates))
+        Some(candidates)
     }
 
     /// The cases the `match`, or the `catch`, `arms` has not handled, at
@@ -1552,37 +1586,47 @@ impl Analysis {
         };
         let open = cases.cases.iter().any(|case| case.open);
         let written = if open {
-            written_patterns(arms)
+            written_members(self, file, arms)
         } else {
             HashSet::new()
         };
         let mut candidates: Vec<Candidate> = Vec::new();
+        let mut closed = HashMap::new();
         for case in &cases.cases {
             if case.open {
                 // An open enum: its members, then `else`.
                 let Some(symbol) = case.symbol else {
                     continue;
                 };
-                // Look up the actual name, then quote each part separately.
-                // The displayed spelling of a family can include backticks.
-                let name = &self.symbol(symbol).name;
-                let family = gcsl2_syntax::name::display(name);
-                for mut member in self.members_named(file, offset, name) {
-                    let part = gcsl2_syntax::name::display(&member.name);
-                    let full = format!("{family}::{part}");
-                    if written.contains(&full) {
-                        continue;
-                    }
-                    member.name = full.into();
-                    member.origin = Origin::Case;
-                    candidates.push(member);
-                }
+                candidates.extend(
+                    self.enum_cases(file, offset, symbol)
+                        .into_iter()
+                        .filter(|(symbol, _)| !written.contains(symbol))
+                        .map(|(symbol, name)| self.candidate(name, symbol, Origin::Case)),
+                );
                 continue;
             }
             let symbol = case.symbol;
             let known = symbol.map(|symbol| self.symbol(symbol));
+            // A closed union of declared members uses the same spellings
+            // as its family. Resolve them once per enum, in case order.
+            let name = if let Some(id) = symbol
+                && let Some(&family) = self.tables.enum_families.get(&id)
+            {
+                let names = closed.entry(family).or_insert_with(|| {
+                    self.enum_cases(file, offset, family)
+                        .into_iter()
+                        .collect::<HashMap<_, _>>()
+                });
+                let Some(name) = names.get(&id) else {
+                    continue;
+                };
+                name.clone()
+            } else {
+                case.written.clone()
+            };
             candidates.push(Candidate {
-                name: case.written.clone(),
+                name,
                 role: known.map(|known| known.role),
                 ty: Some(case.ty.clone()),
                 signature: None,
@@ -1609,45 +1653,63 @@ impl Analysis {
         (place, candidates)
     }
 
-    /// The members of the enum `name`, visible at `offset` in `file`.
-    fn members_named(&self, file: FileId, offset: TextSize, name: &str) -> Vec<Candidate> {
-        // As after `name::`, without the syntax.
-        let prefix = format!("{name}::");
-        let visible = self.tables.visible(
-            self,
-            file,
-            offset,
-            NameQuery::Enum {
-                name,
-                prefix: &prefix,
-            },
-        );
-        let mut seen: HashSet<Arc<str>> = HashSet::new();
-        let mut found = Vec::new();
-        let mut units: Vec<u32> = self.tables.imports_of(file);
-        if let Some((_, symbol, _)) = visible.iter().find(|(found, ..)| **found == *name)
-            && let Some(span) = self.symbol(self.definition(*symbol)).declared.first()
-            && let Some(unit) = self.tables.unit_of.get(&span.file)
-        {
-            units.insert(0, *unit);
+    /// The enum's members as patterns. Prefer an unqualified name when
+    /// it resolves to this enum. Otherwise use a visible directory path.
+    fn enum_cases(
+        &self,
+        file: FileId,
+        offset: TextSize,
+        family: SymbolId,
+    ) -> Vec<(SymbolId, Arc<str>)> {
+        use gcsl2_syntax::name::display;
+
+        let name = &self.symbol(family).name;
+        let shown = display(name);
+        if let Some(members) = self.members_named(file, offset, name, Some(family)) {
+            return members
+                .into_iter()
+                .map(|(name, symbol, _)| (symbol, format!("{shown}::{}", display(&name)).into()))
+                .collect();
         }
-        let all = visible
+
+        // An import can name the directory by an alias and the directory
+        // can itself export others. Visit each unit once, in order of
+        // shortest path first, including when re-exports form a cycle.
+        let mut directories: HashMap<_, _> = self
+            .tables
+            .units
             .iter()
-            .map(|(name, symbol, origin)| (name, *symbol, *origin));
-        let shared = units.into_iter().flat_map(|unit| {
-            self.tables
-                .shared(unit, true)
-                .map(|named| (&named.name, named.symbol, Origin::Imported))
-        });
-        for (written, symbol, origin) in all.chain(shared) {
-            let Some(member) = written.strip_prefix(&prefix) else {
-                continue;
-            };
-            if self.symbol(symbol).role == Role::EnumMember && seen.insert(member.into()) {
-                found.push(self.candidate(member.into(), symbol, origin));
+            .filter_map(|(&unit, scope)| Some((scope.directory?, unit)))
+            .collect();
+        let mut queue = VecDeque::new();
+        for (alias, symbol, _) in self.tables.visible(self, file, offset, NameQuery::Type) {
+            if let Some(unit) = directories.remove(&self.definition(symbol)) {
+                queue.push_back((unit, display(&alias).into_owned()));
             }
         }
-        found
+        let mut members = Vec::new();
+        let mut seen = HashSet::new();
+        let prefix = format!("{name}::");
+        while let Some((unit, path)) = queue.pop_front() {
+            for named in self.tables.shared(unit, true) {
+                let Some(part) = named.name.strip_prefix(&prefix) else {
+                    continue;
+                };
+                let symbol = self.definition(named.symbol);
+                if self.tables.enum_families.get(&symbol) == Some(&family) && seen.insert(symbol) {
+                    let pattern = format!("{path}.{shown}::{}", display(part));
+                    members.push((symbol, pattern.into()));
+                }
+            }
+            if !directories.is_empty() {
+                for named in self.tables.shared(unit, false) {
+                    if let Some(next) = directories.remove(&self.definition(named.symbol)) {
+                        queue.push_back((next, format!("{path}.{}", display(&named.name))));
+                    }
+                }
+            }
+        }
+        members
     }
 
     /// What can be written at `offset` in `file`, in `import`, an `import`
@@ -2018,34 +2080,21 @@ fn written_fields(block: &SyntaxNode, typing: Option<&SyntaxToken>) -> HashSet<A
         .collect()
 }
 
-/// The patterns already written, ignoring trivia and optional backticks,
-/// so `` `Shape`::Square `` also handles `Shape::Square`.
-fn written_patterns(arms: &SyntaxNode) -> HashSet<String> {
+/// The members already handled. An alias or optional backticks may
+/// give the same member a different spelling in another arm.
+fn written_members(analysis: &Analysis, file: FileId, arms: &SyntaxNode) -> HashSet<SymbolId> {
     arms.children()
         .filter(|node| node.kind() == SyntaxKind::MatchArm)
         .filter_map(|arm| {
             let arrow = arm
                 .children_with_tokens()
                 .find(|element| element.kind() == SyntaxKind::FatArrow)?;
-            let pattern = arm
-                .children()
-                .find(|node| node.text_range().end() <= arrow.text_range().start())?;
-            let mut text = String::new();
-            for token in pattern
-                .descendants_with_tokens()
-                .filter_map(|element| element.into_token())
-                .filter(|token| !token.kind().is_trivia())
-            {
-                if token.kind() == SyntaxKind::QuotedIdent
-                    && let Ok(name) = gcsl2_syntax::name::text(token.kind(), token.text())
-                    && gcsl2_syntax::name::is_plain(name)
-                {
-                    text.push_str(name);
-                } else {
-                    text.push_str(token.text());
-                }
-            }
-            Some(text)
+            let pattern = arm.children().find(|node| {
+                node.kind() == SyntaxKind::Path
+                    && node.text_range().end() <= arrow.text_range().start()
+            })?;
+            let span = Span::new(file, pattern.last_token()?.text_range());
+            Some(analysis.definition(analysis.occurrence(span)?.symbol))
         })
         .collect()
 }

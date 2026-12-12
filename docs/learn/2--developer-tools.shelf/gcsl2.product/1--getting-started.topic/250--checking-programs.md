@@ -157,6 +157,9 @@ is inside a name, accepting a suggestion replaces the whole name. An
 existing `=` on a named argument or `=>` on a match arm stays in place.
 In a `match` on an enum, completion lists unhandled members and adds
 backticks where needed, as in `` Shape::`half circle` => ``.
+If the enum is available through a directory, the suggestion includes
+the path when needed, as in `api.Shape::Circle =>`. A local enum also
+named `Shape` keeps its own list of members.
 
 After a dot, completion suggests fields and methods of the value on the
 left. It can also offer named arguments and fields still needed in a

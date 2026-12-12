@@ -1725,6 +1725,51 @@ fn f(s: Shape): Int {
 }
 
 #[test]
+fn imported_enum_cases_are_qualified_and_filtered_by_family() {
+    let complete = |source: &str| {
+        ask(&[
+            (MOD, source),
+            ("/proj/api/lib.gcsl", "export util as `under space`"),
+            (
+                "/proj/util/shape.gcsl",
+                "type Shape = enum\ntype Shape::Circle = Int\ntype Shape::`if` = String",
+            ),
+            (
+                "/proj/other/shape.gcsl",
+                "type Shape = enum\ntype Shape::Unrelated = Int",
+            ),
+        ])
+        .completions()
+    };
+    for (imports, prefix) in [
+        ("import util as lib", "lib."),
+        ("import api", "api.`under space`."),
+        (
+            "import util\ntype Shape = enum\ntype Shape::Other = Int",
+            "util.",
+        ),
+        ("import Shape from util", ""),
+    ] {
+        let circle = format!("{prefix}Shape::Circle");
+        let keyword = format!("{prefix}Shape::`if`");
+        for (ty, expected) in [
+            (format!("{prefix}Shape"), vec![&*circle, &*keyword, "else"]),
+            (format!("{keyword} | {circle}"), vec![&*keyword, &*circle]),
+        ] {
+            let code = format!("{imports}\nimport other\nfn f(x: {ty}) {{ match x {{ ‸ }} }}");
+            let found = complete(&code);
+            assert_eq!(names(&found.candidates), expected, "{code}");
+        }
+    }
+    let found = complete(
+        "import api\nimport util\nfn f(x: util.Shape) { match x { api.`under space`.Shape::Circle => 1; ‸ } }",
+    );
+    assert_eq!(names(&found.candidates), ["util.Shape::`if`", "else"]);
+    let found = complete("import Shape from util\nimport other\nfn f(x: Shape::‸) { x }");
+    assert_eq!(names(&found.candidates), ["Circle", "if"]);
+}
+
+#[test]
 fn enum_cases_look_up_names_and_offer_only_unhandled_spellings() {
     let asked = one("type `if` = enum
 type `if`::`A space` = { side: Int }

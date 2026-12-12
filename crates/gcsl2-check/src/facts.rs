@@ -14,7 +14,8 @@
 //! - **Declarations:** each binding made, as it is made, with what kind of
 //!   symbol it is. A binding is numbered by the computation that made it,
 //!   so a fact names its symbol by where it is declared, a
-//!   [`SymbolKey`], which is the same in every computation.
+//!   [`SymbolKey`], which is the same in every computation. Each declared
+//!   enum member names its family through [`Facts::enum_families`].
 //! - **Uses:** each name read, assigned or called, each field read, each
 //!   method and `static fn` found, each type named and each enum member;
 //!   `this`, as a parameter of each definition it is read in; each name of
@@ -846,6 +847,11 @@ pub struct Facts {
     /// What is known about each symbol named, or declared, in order of
     /// their keys.
     pub symbols: Vec<SymbolFact>,
+    /// Each declared enum member and the enum it extends, as symbol keys.
+    /// Members in other files can extend an imported enum. Two enums with
+    /// the same name can have different members. This is recorded by the
+    /// computation declaring the member, not by each reference to it.
+    pub enum_families: Vec<(SymbolKey, SymbolKey)>,
     /// The type of each expression checked, by its place, in order.
     pub types: Vec<(Span, TypeText)>,
     /// Each type a tool can show where the code does not write it, in
@@ -2535,6 +2541,7 @@ impl Checker<'_> {
         calls.sort_unstable_by_key(|(span, _)| *span);
         drop(records);
         let mut symbols: BTreeMap<SymbolKey, SymbolFact> = BTreeMap::new();
+        let mut enum_families = Vec::new();
         let mut occurrences: BTreeMap<SpanKey, OccurrenceFact> = BTreeMap::new();
         let mut hints: BTreeMap<SpanKey, HintFact> = BTreeMap::new();
         let mut definitions: HashMap<BindingId, Target> = recorder.definitions;
@@ -2553,6 +2560,12 @@ impl Checker<'_> {
                 &mut texts,
             );
             let binding = &self.scopes.bindings[id.0];
+            if fact.role == Role::EnumMember
+                && let Some(TypeBinding::Decl(member)) = &binding.ty_binding
+                && let Some(family) = member.family().and_then(|def| decl_key(def))
+            {
+                enum_families.push((fact.key.clone(), family));
+            }
             if self.declares_name(binding.name_span, &binding.name) {
                 occurrences.insert(
                     SpanKey::of(binding.name_span),
@@ -2885,6 +2898,7 @@ impl Checker<'_> {
             links,
             cold,
             symbols: symbols.into_values().collect(),
+            enum_families,
             types: types
                 .into_iter()
                 .map(|(span, text)| (span.span(), text))

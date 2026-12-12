@@ -518,7 +518,7 @@ impl Analysis {
 
     /// The primary occurrence at exactly this span. A cursor query can
     /// choose between adjacent names, but a recorded name identifies one.
-    fn occurrence(&self, span: Span) -> Option<&Occurrence> {
+    pub(crate) fn occurrence(&self, span: Span) -> Option<&Occurrence> {
         let occurrences = self.occurrences(span.file);
         let index = occurrences
             .binary_search_by_key(&SpanKey::of(span), |occurrence| {
