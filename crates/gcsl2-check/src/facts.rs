@@ -735,6 +735,8 @@ pub struct MemberFact {
 pub enum MemberFrom {
     /// A field of the value's type.
     Field,
+    /// A definition held separately from an object's fields.
+    Definition,
     /// A method of the `impl` at `span`: the type's own, written in the
     /// directory of the type or of the method's trait, or in the prelude,
     /// unless `extension` is set.

@@ -112,6 +112,77 @@ fn offers(completions: &Completions, name: &str) -> bool {
 }
 
 #[test]
+fn a_kind_is_offered_at_a_statement_and_only_its_definitions_after_at() {
+    let code = "defkind test<R>(_name: String, body: () -> R) -> R { body() }\ndefkind build<R>(_name: String, body: () -> R) -> R { body() }\ntest boots(port: Int) { port }\ntest dev.fast() { 1 }\nbuild kernel() { 2 }";
+    let found = one(&format!("{code}\nte‸")).completions();
+    assert_eq!(named(&found, "test").role, Some(Role::Kind));
+    for suffix in ["", "bo", "dev.f"] {
+        let asked = one(&format!("{code}\nresult = test@{suffix}‸"));
+        let found = asked.completions();
+        assert_eq!(found.place, Place::Kinded, "{}", asked.diagnostics());
+        assert_eq!(typed(&asked, &found), suffix);
+        assert_eq!(names(&found.candidates), ["boots", "dev.fast"]);
+        assert_eq!(
+            named(&found, "boots").signature.as_ref().unwrap().params[0]
+                .name
+                .as_deref(),
+            Some("port")
+        );
+    }
+}
+
+#[test]
+fn a_kinded_object_read_completes_the_objects_definitions() {
+    for suffix in ["", "bo"] {
+        let asked = one(&format!(
+            "defkind test<R>(_name: String, body: () -> R) -> R {{ body() }}\ntest top() {{ 1 }}\nlet base = {{ test boots(port: Int) {{ port }} }}\nlet suite = {{ ...base; version = 1 }}\nresult = suite.test@{suffix}‸"
+        ));
+        let found = asked.completions();
+        assert_eq!(found.place, Place::Kinded, "{}", asked.diagnostics());
+        assert_eq!(names(&found.candidates), ["boots"]);
+        let boots = named(&found, "boots");
+        assert_eq!(boots.origin, Origin::Definition);
+        assert!(boots.symbol.is_some());
+        assert!(boots.signature.is_some());
+    }
+}
+
+#[test]
+fn a_kinded_import_or_directory_read_offers_only_its_public_definitions() {
+    for text in [
+        "import lib\nresult = lib.test@‸",
+        "import test@bo‸ots from lib",
+        "import test@boots from lib\nresult = test@‸",
+    ] {
+        let asked = ask(&[
+            (MOD, text),
+            (
+                "/proj/lib/tool.gcsl",
+                "defkind test<R>(_name: String, body: () -> R) -> R { body() }\ntest boots() { 1 }\nlet test hidden() { 0 }",
+            ),
+        ]);
+        let found = asked.completions();
+        assert_eq!(
+            found.place,
+            Place::Kinded,
+            "{text}\n{}",
+            asked.diagnostics()
+        );
+        assert_eq!(names(&found.candidates), ["boots"], "{text}");
+    }
+}
+
+#[test]
+fn enum_member_namespaces_stay_separate_in_completion() {
+    let asked = one(
+        "type Toolchain = enum { [String]: String }\ntype Toolchain::C = { cc: String }\ntype Toolchain::Go = { go: String }\ndefkind Toolchain<T: Toolchain>(name: String, _member: Type<T>, body: Thunk<Int>): String { \"{name}={body()}\" }\nToolchain::C gcc() { 1 }\nToolchain::Go stable() { 2 }\nresult = Toolchain::C@‸",
+    );
+    let found = asked.completions();
+    assert_eq!(found.place, Place::Kinded, "{}", asked.diagnostics());
+    assert_eq!(names(&found.candidates), ["gcc"]);
+}
+
+#[test]
 fn only_properties_are_offered_after_the_open_bracket() {
     for marker in ["#[‸", "#[ti‸] fn run() { 1 }"] {
         let asked = one(&format!(

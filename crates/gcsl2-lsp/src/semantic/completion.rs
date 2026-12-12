@@ -168,6 +168,17 @@ fn candidate_item(
         || receiver
     {
         name.to_owned()
+    } else if let Some((kind, definition)) = name.split_once('@') {
+        // A quoted name cannot contain `@`. Quote each part that needs it
+        // when offering a full key before the separator is written.
+        let kind = kind
+            .split("::")
+            .map(gcsl2_syntax::name::display)
+            .collect::<Vec<_>>()
+            .join("::");
+        format!("{kind}@{}", definition_spelling(definition))
+    } else if *place == Place::Kinded {
+        definition_spelling(name)
     } else {
         gcsl2_syntax::name::display(name).into_owned()
     };
@@ -211,6 +222,14 @@ fn candidate_item(
         documentation: candidate.documentation.clone().map(Documentation::String),
         text_edit: Some(edit(range, insertion)),
         ..Default::default()
+    }
+}
+
+fn definition_spelling(name: &str) -> String {
+    if name.split('.').all(gcsl2_syntax::name::is_plain) {
+        name.to_owned()
+    } else {
+        gcsl2_syntax::name::display(name).into_owned()
     }
 }
 

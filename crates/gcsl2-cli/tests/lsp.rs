@@ -952,6 +952,68 @@ fn a_malformed_buffer_does_not_stop_editor_requests() {
 }
 
 #[test]
+fn a_kinded_call_has_two_targets_and_completes_just_the_definition_name() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    let declarations = concat!(
+        "# Run a test.\n",
+        "defkind test<R>(_name: String, body: () -> R) -> R { body() }\n",
+        "property slow()\n",
+        "# Boot a machine.\n",
+        "#[slow] test boots(port: Int) { port }\n",
+    );
+    let text = format!("{declarations}result = test@boots(42)");
+    std::fs::write(&path, &text).unwrap();
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&path, &text);
+    let at = |column| {
+        json!({
+            "textDocument":{"uri":uri(&path)},
+            "position":{"line":5,"character":column},
+        })
+    };
+    let kind = server.request(2, "textDocument/hover", at(10));
+    let hover = kind["contents"]["value"].as_str().unwrap();
+    assert!(
+        hover.contains("defkind test<R>") && hover.contains("Run a test."),
+        "{hover}"
+    );
+    let function = server.request(3, "textDocument/hover", at(16));
+    let hover = function["contents"]["value"].as_str().unwrap();
+    assert!(
+        hover.contains("#[slow]\ntest boots(port: Int)") && hover.contains("Boot a machine."),
+        "{hover}"
+    );
+    let kind = server.request(4, "textDocument/definition", at(10));
+    assert_eq!(kind[0]["range"]["start"], json!({"line":1,"character":8}));
+    let boots = server.request(5, "textDocument/definition", at(16));
+    assert_eq!(boots[0]["range"]["start"], json!({"line":4,"character":13}));
+    let help = server.request(6, "textDocument/signatureHelp", at(20));
+    assert_eq!(help["activeParameter"], 0);
+    assert_eq!(help["signatures"][0]["parameters"][0]["label"], "port: Int");
+    for (id, suffix, expected) in [(7, "test@bo", "boots"), (8, "tes", "test@boots")] {
+        server.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument":{"uri":uri(&path),"version":id},
+                "contentChanges":[{"text":format!("{declarations}result = {suffix}")}]
+            }),
+        );
+        let complete = server.request(id, "textDocument/completion", at(9 + suffix.len() as i32));
+        let item = complete["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["label"] == expected)
+            .expect("the definition");
+        assert_eq!(item["textEdit"]["newText"], expected);
+    }
+    server.stop(9);
+}
+
+#[test]
 fn property_hover_and_signature_help_use_the_written_declaration() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

@@ -96,6 +96,11 @@ Hover over a function to see any properties written on it, including
 their arguments. In `#[timeout(30)]`, hover over `timeout` to see the
 property declaration or use `gd` to open it.
 
+In `test@boots(42)`, the two names have separate definitions. Hover
+over `test` for the kind's signature and documentation or over `boots`
+for the parameters, result and properties of that definition. Use `gd`
+on either name to follow it, including through an import.
+
 Signature help shows a callable's parameters while you write a call.
 In Clackatoo, type `(` after the callable's name or type a comma between
 arguments to open the signature. The editor highlights the parameter for
@@ -128,6 +133,11 @@ checker knows a name for it.
 Type `#[` for properties in scope or `#[lib.` for properties from an
 imported directory named `lib`. Inside the parentheses, completion and
 signature help work as they do in a function call.
+
+Type `test@` to list definitions of the kind `test` in scope. After
+`suite.test@`, completion lists the definitions of that kind held by
+`suite`. A kind keyed on an enum has a separate list for each member,
+such as `Toolchain::C@`.
 
 When a parameter's type lists strings, completion offers them as you
 write that argument, including inside the quotes. For example,

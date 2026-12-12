@@ -400,6 +400,30 @@ impl Checker<'_> {
                 });
             }
         }
+        // A kinded name reads only definitions held by the object.
+        // For a union use the same intersection as a checked read.
+        if objects
+            && members
+                .iter()
+                .any(|member| matches!(member, Ty::Object(obj) if !obj.definitions().is_empty()))
+            && let Some(object) = ty.as_object()
+        {
+            for (key, definition) in object.definitions() {
+                let signature = match definition {
+                    Ty::Function(function) => Some(Box::new(texts.signature(function, None))),
+                    _ => None,
+                };
+                found.push(MemberFact {
+                    name: key.clone(),
+                    role: Role::Function,
+                    symbols: ty.field_origins(key),
+                    ty: Some(texts.text(definition)),
+                    signature,
+                    from: MemberFrom::Definition,
+                    hides: None,
+                });
+            }
+        }
         // Methods, `static fn`s and members of traits, by name.
         let mut names: Vec<Arc<str>> = self.methods.keys().cloned().collect();
         if let Ty::Exact(_) = ty {

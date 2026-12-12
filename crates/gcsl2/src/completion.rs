@@ -70,6 +70,9 @@ pub enum Place {
     Name,
     /// A property in scope after `#[`, or one an imported directory shares.
     Property,
+    /// After the `@` of a kinded name. Each candidate gives just the
+    /// definition's name, without the kind already written.
+    Kinded,
     /// A name in a type: the types and type parameters visible there.
     TypeName,
     /// Inside a call's parentheses, where an argument can begin: the
@@ -166,6 +169,8 @@ pub enum Origin {
     Keyword,
     /// A field of the value's type.
     Field,
+    /// A definition of a kind held by an object.
+    Definition,
     /// A method from the `impl` at `span`, which is written where the
     /// value's type or the method's trait is, unless `extension` is set.
     Method {
@@ -321,6 +326,7 @@ impl std::fmt::Debug for Members {
 fn member_origin(from: MemberFrom) -> Origin {
     match from {
         MemberFrom::Field => Origin::Field,
+        MemberFrom::Definition => Origin::Definition,
         MemberFrom::Method { span, extension } => Origin::Method { span, extension },
         MemberFrom::TraitMember => Origin::TraitMember,
         MemberFrom::ThroughType { span, extension } => Origin::ThroughType { span, extension },
@@ -590,7 +596,10 @@ impl Tables {
             .get(&unit)
             .into_iter()
             .flat_map(|scope| scope.names.iter())
-            .filter(move |named| named.private.is_none() && named.name.contains("::") == members)
+            .filter(move |named| {
+                let member = named.name.contains("::") && !named.name.contains('@');
+                named.private.is_none() && member == members
+            })
     }
 
     /// The units the file `file` imports, in order of their numbers.
@@ -990,6 +999,9 @@ impl Analysis {
         if at.inert {
             return empty;
         }
+        if let Some(separator) = at.before.as_ref().and_then(kind_separator) {
+            return self.after_kind(file, offset, &separator).unwrap_or(empty);
+        }
         let found = match at.before.as_ref().map(SyntaxToken::kind) {
             Some(SyntaxKind::LBracket) if at.before.as_ref().is_some_and(property_open) => Some((
                 Place::Property,
@@ -1015,6 +1027,76 @@ impl Analysis {
             typed: at.typed,
             candidates,
         }
+    }
+
+    /// Only definitions of this kind can be named after `@`. An import
+    /// and an object look in their own namespaces, even when the current
+    /// scope contains other definitions of a kind with the same name.
+    fn after_kind(&self, file: FileId, offset: TextSize, at: &SyntaxToken) -> Option<Completions> {
+        let parent = at.parent()?;
+        let last = at.prev_token().filter(|token| token.kind().is_name())?;
+        let kind = gcsl2_syntax::name::text(last.kind(), last.text()).ok()?;
+        let prefix = if let Some(sep) = last
+            .prev_token()
+            .filter(|t| t.kind() == SyntaxKind::ColonColon)
+        {
+            let family = sep.prev_token().filter(|t| t.kind().is_name())?;
+            let family = gcsl2_syntax::name::text(family.kind(), family.text()).ok()?;
+            format!("{family}::{kind}@")
+        } else {
+            format!("{kind}@")
+        };
+        let shared = |unit| {
+            self.tables
+                .shared(unit, false)
+                .filter_map(|named| {
+                    let name = named.name.strip_prefix(&prefix)?;
+                    Some(self.candidate(name.into(), named.symbol, Origin::Shared))
+                })
+                .collect::<Vec<_>>()
+        };
+        let candidates = match parent.kind() {
+            SyntaxKind::KindedField => {
+                let object = parent.children().next()?;
+                let read = self.tables.receiver(file, object.text_range())?;
+                match &read.has {
+                    Has::Unit(unit) => shared(*unit),
+                    Has::Members(members) => members
+                        .iter()
+                        .filter_map(|(member, symbols)| {
+                            let name = member.name.strip_prefix(&prefix)?;
+                            let mut candidate = self.member_candidate(member, symbols);
+                            candidate.name = name.into();
+                            Some(candidate)
+                        })
+                        .collect(),
+                }
+            }
+            SyntaxKind::ImportItem => {
+                let import = parent
+                    .ancestors()
+                    .find(|node| node.kind() == SyntaxKind::Import)?;
+                let path = import
+                    .children()
+                    .find(|node| node.kind() == SyntaxKind::ImportPath)?;
+                shared(self.tables.target(file, path.text_range())?)
+            }
+            SyntaxKind::KindedName => self
+                .tables
+                .visible(self, file, offset)
+                .into_iter()
+                .filter_map(|(key, symbol, origin)| {
+                    let name = key.strip_prefix(&prefix)?;
+                    Some(self.candidate(name.into(), symbol, origin))
+                })
+                .collect(),
+            _ => return None,
+        };
+        Some(Completions {
+            place: Place::Kinded,
+            typed: Span::new(file, TextRange::new(at.text_range().end(), offset)),
+            candidates,
+        })
     }
 
     /// Only a direct argument is replaceable. A quote in a nested
@@ -1889,6 +1971,29 @@ struct At {
     /// The token before the name, or before the offset if no name is
     /// being typed, that is not space or a comment.
     before: Option<SyntaxToken>,
+}
+
+/// A dotted definition name is one key. Replace its whole typed suffix,
+/// even when the most recent separator is one of its dots.
+fn kind_separator(before: &SyntaxToken) -> Option<SyntaxToken> {
+    match before.kind() {
+        SyntaxKind::At => Some(before.clone()),
+        SyntaxKind::Dot => {
+            let parent = before.parent()?;
+            if !matches!(
+                parent.kind(),
+                SyntaxKind::KindedName | SyntaxKind::KindedField
+            ) {
+                return None;
+            }
+            parent
+                .children_with_tokens()
+                .take_while(|element| element.text_range().end() <= before.text_range().start())
+                .find(|element| element.kind() == SyntaxKind::At)?
+                .into_token()
+        }
+        _ => None,
+    }
 }
 
 fn property_open(token: &SyntaxToken) -> bool {
