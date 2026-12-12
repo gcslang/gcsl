@@ -74,7 +74,7 @@ impl Document {
                 if start > end {
                     return None;
                 }
-                current.replace(text.to_mut(), start..end, &change.text);
+                current.replace(&mut text, start..end, &change.text);
             } else {
                 text = std::borrow::Cow::Owned(change.text);
                 index = None;
@@ -442,6 +442,52 @@ fn append_message(message: &mut String, part: &str) {
 mod tests {
     use super::*;
     use gcsl2::MemoryHost;
+
+    #[test]
+    fn incremental_edits_use_each_intermediate_text_and_keep_the_previous_snapshot() {
+        use lsp_types::{Position, Range};
+        let edit = |line, from, to, text: &str| TextDocumentContentChangeEvent {
+            range: Some(Range::new(
+                Position::new(line, from),
+                Position::new(line, to),
+            )),
+            range_length: None,
+            text: text.to_owned(),
+        };
+        let original = "a😀z\r\nb\nc\r";
+        let document = Document::new("file:///proj/mod.gcsl".parse().unwrap(), original.into(), 1);
+        let _ = document.lines();
+        let mut changes = vec![
+            edit(0, 1, 3, "ü"),
+            edit(0, 2, 3, "📦"),
+            edit(1, 0, 1, "B"),
+            edit(2, 0, 1, "中"),
+            edit(3, 0, 0, "\nlast"),
+            edit(3, 0, 4, "done"),
+        ];
+        let updated = document
+            .changed(2, changes.clone(), Encoding::Utf16)
+            .unwrap();
+        assert_eq!(&*updated.text, "aü📦\r\nB\n中\r\ndone");
+        let lines = updated.lines();
+        let fresh = Lines::new(&updated.text);
+        for i in 0..=updated.text.len() {
+            for encoding in [Encoding::Utf8, Encoding::Utf16] {
+                assert_eq!(lines.position(i, encoding), fresh.position(i, encoding));
+            }
+        }
+        // A final edit splitting the surrogate pair rejects the batch.
+        changes.push(edit(0, 3, 3, "x"));
+        assert!(document.changed(3, changes, Encoding::Utf16).is_none());
+        assert_eq!(&*document.text, original);
+        assert_eq!(document.version, 1);
+        assert_eq!(
+            document
+                .lines()
+                .offset(Position::new(1, 0), Encoding::Utf16),
+            Some("a😀z\r\n".len())
+        );
+    }
 
     #[test]
     fn many_reports_preserve_distinct_messages_and_combine_matching_fixes() {

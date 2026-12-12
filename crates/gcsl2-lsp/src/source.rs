@@ -1,5 +1,6 @@
 //! File URIs and positions in editor buffers.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::ops::Range as Bytes;
 use std::path::{Path, PathBuf};
@@ -80,18 +81,51 @@ impl LineIndex {
     }
 
     /// The next edit's coordinates refer to the text after this edit.
-    /// Rescan the touched lines, including the previous line since a
-    /// newly inserted LF can turn a preceding CR into a CRLF.
-    pub(crate) fn replace(&mut self, text: &mut String, range: Bytes<usize>, replacement: &str) {
+    /// When line breaks can change, rescan the touched lines, including
+    /// the previous line since a new LF can turn a preceding CR into CRLF.
+    pub(crate) fn replace(
+        &mut self,
+        text: &mut Cow<'_, str>,
+        range: Bytes<usize>,
+        replacement: &str,
+    ) {
+        let shift = |old: usize| old - range.len() + replacement.len();
+        // Without a line break or a possible CRLF join, only the byte
+        // offsets of later lines can change.
+        let plain = !replacement.contains(['\r', '\n'])
+            && !text[range.clone()].contains(['\r', '\n'])
+            && !text[..range.start].ends_with('\r');
+        match text {
+            Cow::Owned(buffer) => buffer.replace_range(range.clone(), replacement),
+            // First edit in the batch. Copy only the retained parts,
+            // straight into a buffer large enough for this insertion.
+            Cow::Borrowed(old) => {
+                let mut buffer = String::with_capacity(shift(old.len()));
+                buffer.push_str(&old[..range.start]);
+                buffer.push_str(replacement);
+                buffer.push_str(&old[range.end..]);
+                *text = Cow::Owned(buffer);
+            }
+        }
+        if plain {
+            if range.len() == replacement.len() {
+                return;
+            }
+            let after = self.0.partition_point(|&pos| pos <= range.end);
+            if after < self.0.len() {
+                for offset in &mut Arc::make_mut(&mut self.0)[after..] {
+                    *offset = shift(*offset);
+                }
+            }
+            return;
+        }
         let starts = Arc::make_mut(&mut self.0);
         let first = starts
             .partition_point(|&pos| pos <= range.start)
             .saturating_sub(2);
         let after = starts.partition_point(|&pos| pos <= range.end);
         let start = starts[first];
-        let shift = |old: usize| old - range.len() + replacement.len();
-        let end = shift(starts.get(after).copied().unwrap_or(text.len()));
-        text.replace_range(range.clone(), replacement);
+        let end = starts.get(after).copied().map_or(text.len(), shift);
         let mut new = Vec::new();
         Self::scan(&mut new, start, &text[start..end]);
         // The scan includes the newline before the first untouched line.
@@ -129,6 +163,10 @@ impl<'a> Lines<'a> {
                 line.is_char_boundary(offset).then_some(start + offset)
             }
             Encoding::Utf16 => {
+                let prefix = &line.as_bytes()[..column.min(line.len())];
+                if prefix.is_ascii() {
+                    return Some(start + prefix.len());
+                }
                 let mut units = 0;
                 for (offset, character) in line.char_indices() {
                     if units == column {
@@ -252,8 +290,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn utf16_offsets_match_character_boundaries_before_and_after_non_ascii_text() {
+        let text = "heading\r\nascii-prefixα📦x\n";
+        let lines = Lines::new(text);
+        let line = "ascii-prefixα📦x";
+        let start = "heading\r\n".len();
+        for column in 0..=line.encode_utf16().count() + 2 {
+            let prefix: Vec<_> = line.encode_utf16().take(column).collect();
+            let expected = String::from_utf16(&prefix).ok().map(|s| start + s.len());
+            assert_eq!(
+                lines.offset(Position::new(1, column as u32), Encoding::Utf16),
+                expected,
+            );
+        }
+    }
+
+    #[test]
     fn utf16_columns_match_full_prefixes_in_any_order() {
-        let mut text = format!("{}\r\nα📦x\n\rend", "aβ😀e\u{301}".repeat(80));
+        let mut text = Cow::Owned(format!("{}\r\nα📦x\n\rend", "aβ😀e\u{301}".repeat(80)));
         let mut index = LineIndex::new(&text);
         for replacement in ["", "🦀"] {
             index.replace(&mut text, 0..0, replacement);
@@ -348,7 +402,7 @@ mod tests {
         for start in boundaries.clone() {
             for end in boundaries.clone().filter(|&end| end >= start) {
                 for inserted in ["", "x", "😀", "\r", "\n", "\r\nz\n"] {
-                    let mut text = original.to_owned();
+                    let mut text = Cow::Borrowed(original);
                     let mut changed = index.clone();
                     changed.replace(&mut text, start..end, inserted);
                     assert_eq!(
