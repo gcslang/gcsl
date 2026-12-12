@@ -347,12 +347,19 @@ impl Checker<'_> {
             thunk: false,
         };
         let mut spreads: HashMap<TextRange, Spreading> = self.spreads(args);
+        let matched = self.match_args(
+            &function.params,
+            &lambda.shown,
+            args,
+            trailing,
+            &spreads,
+            span,
+        );
         if let Some(call) = site {
             let declared = Arc::new(function.clone());
-            self.note_call_site(call, &declared, undecided.clone(), args, &spreads, span);
+            self.note_call_site(call, &declared, undecided.clone(), &matched, span);
         }
-        let shown = lambda.shown.to_string();
-        let Some(given) = self.match_args(&function, &shown, args, trailing, &spreads, span) else {
+        let Some(given) = matched.given() else {
             for arg in args {
                 if !matches!(arg, Arg::Spread(_)) {
                     self.arg_value(arg, None);
@@ -411,7 +418,7 @@ impl Checker<'_> {
                 let diagnostic = Diagnostic::error(
                     format!(
                         "{BODY_OF}{} does not work with these arguments",
-                        lambda_name(&shown)
+                        lambda_name(&lambda.shown)
                     ),
                     span,
                 )

@@ -1439,6 +1439,34 @@ fn signature_help_maps_each_kind_of_argument() {
 }
 
 #[test]
+fn a_wide_call_keeps_the_first_named_parameter_and_the_other_valid_arguments() {
+    let mut names = (0..40).map(|i| format!("p{i}")).collect::<Vec<_>>();
+    names[39] = "p0".into();
+    let parameters = names
+        .iter()
+        .map(|name| format!("{name}: Int"))
+        .collect::<Vec<_>>();
+    let arguments = names
+        .iter()
+        .rev()
+        .map(|name| format!("{name} = 1"))
+        .collect::<Vec<_>>();
+    let text = format!(
+        "fn f({}): Int {{ p0 }}\nx = f({})",
+        parameters.join(", "),
+        arguments.join(", ")
+    );
+    let analyzed = module_with(&[(MOD, &text)], &Sequential);
+    let arguments = &analyzed.analysis.calls(analyzed.file(MOD))[0].arguments;
+    assert_eq!(arguments.len(), 40);
+    assert_eq!(arguments[0].parameters, [0]);
+    for (i, argument) in arguments[1..39].iter().enumerate() {
+        assert_eq!(argument.parameters, [38 - i]);
+    }
+    assert!(arguments[39].parameters.is_empty());
+}
+
+#[test]
 fn arguments_that_are_wrong_fill_nothing() {
     let f = "fn f(a: Int, b: Int = 2, ...rest: Int): Int { a }\n";
     // Given twice; the rest by name; by position after a name; more than

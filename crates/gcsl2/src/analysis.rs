@@ -655,7 +655,7 @@ impl Analysis {
 fn next_parameter(call: &Call, offset: TextSize) -> Option<usize> {
     let params = &call.signature.params;
     let mut fill = (0..params.len()).filter(|&index| params[index].allows_position(index));
-    // As in fill_params, reserve the last positional parameter for the block.
+    // As in match_args, reserve the last positional parameter for the block.
     if call
         .arguments
         .last()

@@ -51,6 +51,9 @@
 //! since a generic definition's body cannot: see [`crate::infer`].
 
 mod answers;
+mod arguments;
+
+pub(crate) use arguments::Matched;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -3485,11 +3488,11 @@ impl Checker<'_> {
         };
 
         let mut spreads = self.spreads(args);
+        let matched = self.match_args(&function.params, &function, args, trailing, &spreads, span);
         if let Some(call) = &site {
-            self.note_call_site(call, &function, Vec::new(), args, &spreads, span);
+            self.note_call_site(call, &function, Vec::new(), &matched, span);
         }
-        let shown = function.to_string();
-        let Some(given) = self.match_args(&function, &shown, args, trailing, &spreads, span) else {
+        let Some(given) = matched.given() else {
             for arg in args {
                 if !matches!(arg, Arg::Spread(_)) {
                     self.arg_value(arg, None);
@@ -3843,239 +3846,6 @@ impl Checker<'_> {
             (Some(expr), None) => self.expr(&expr),
             (None, _) => Typed::ERROR,
         }
-    }
-
-    /// Matches a call's arguments to `function`'s parameters: positional
-    /// ones in order to the parameters that allow them, named ones by
-    /// name, the trailing block to the last positional parameter,
-    /// and those left to a rest parameter. `None`, having reported it, if
-    /// they do not match. Diagnostics show the callable as `shown`.
-    pub(crate) fn match_args(
-        &mut self,
-        function: &FnTy,
-        shown: &str,
-        args: &[Arg],
-        trailing: Option<&BlockExpr>,
-        spreads: &HashMap<TextRange, Spreading>,
-        span: Span,
-    ) -> Option<Vec<Given>> {
-        let params = &function.params;
-        let mut given: Vec<Option<Given>> = params.iter().map(|_| None).collect();
-        let positional: Vec<usize> = (0..params.len())
-            .filter(|&index| params[index].allows_position(index))
-            .collect();
-        let rest = params.iter().position(|param| param.rest);
-        let mut ok = true;
-        let mut next = 0;
-        // The trailing block fills the last positional parameter.
-        let block_param = trailing.and_then(|_| positional.last().copied());
-        if let (Some(block), None) = (trailing, block_param) {
-            self.report(
-                Diagnostic::error(
-                    "this function has no parameter for a block after its arguments",
-                    self.span(block.syntax()),
-                )
-                .with_note(format!("it is `{shown}`")),
-            );
-            ok = false;
-        }
-        let fill = positional
-            .iter()
-            .copied()
-            .filter(|index| Some(*index) != block_param)
-            .collect::<Vec<_>>();
-        let mut rest_args: Vec<Arg> = Vec::new();
-        let mut named_seen = false;
-        for arg in args {
-            match arg {
-                Arg::Named(named) => {
-                    named_seen = true;
-                    let Some(name_node) = named.name() else {
-                        ok = false;
-                        continue;
-                    };
-                    let Some(name) = name_node.text() else {
-                        ok = false;
-                        continue;
-                    };
-                    let name_span = self.span(name_node.syntax());
-                    let index = params
-                        .iter()
-                        .position(|param| param.name.as_deref() == Some(name.as_str()));
-                    match index {
-                        Some(index) if params[index].rest => {
-                            self.report(Diagnostic::error(
-                                format!(
-                                    "{} takes the arguments left, so it cannot be given by name",
-                                    quoted(&name)
-                                ),
-                                name_span,
-                            ));
-                            ok = false;
-                        }
-                        Some(index) if given[index].is_some() => {
-                            self.report(Diagnostic::error(
-                                format!("{} is given twice", quoted(&name)),
-                                name_span,
-                            ));
-                            ok = false;
-                        }
-                        Some(index) => given[index] = Some(Given::One(arg.clone())),
-                        None => {
-                            let names = params.iter().filter_map(|param| param.name.as_deref());
-                            let mut diagnostic = Diagnostic::error(
-                                format!("this function has no parameter {}", quoted(&name)),
-                                name_span,
-                            )
-                            .with_note(format!("it is `{shown}`"));
-                            if let Some(similar) = similar(&name, names) {
-                                diagnostic = diagnostic.with_possible_suggestion(
-                                    format!(
-                                        "a parameter with a similar name exists: {}",
-                                        quoted(similar)
-                                    ),
-                                    name_span,
-                                    name::display(similar),
-                                );
-                            }
-                            self.report(diagnostic);
-                            ok = false;
-                        }
-                    }
-                }
-                Arg::Positional(_) | Arg::Spread(_) => {
-                    let arg_span = self.span(arg.syntax());
-                    if named_seen {
-                        self.report(Diagnostic::error(
-                            "an argument given by position must come before those given by name",
-                            arg_span,
-                        ));
-                        ok = false;
-                        continue;
-                    }
-                    if let Arg::Spread(spread) = arg {
-                        // A list whose length is known fills parameters
-                        // one by one; another can only fill a rest.
-                        let length = match spreads.get(&spread.syntax().text_range()) {
-                            Some(Spreading {
-                                ty: Ty::Tuple(items),
-                                ..
-                            }) => Some(items.len()),
-                            Some(Spreading { ty: Ty::Error, .. }) => {
-                                ok = false;
-                                continue;
-                            }
-                            _ => None,
-                        };
-                        match length {
-                            Some(length) if next + length <= fill.len() => {
-                                for _ in 0..length {
-                                    given[fill[next]] = Some(Given::One(arg.clone()));
-                                    next += 1;
-                                }
-                                continue;
-                            }
-                            _ if next < fill.len() => {
-                                self.report(
-                                    Diagnostic::error(
-                                        "this list's length is not known before the program runs, so it can only give the arguments a `...rest` parameter takes",
-                                        arg_span,
-                                    )
-                                    .with_note(format!("it is given to `{shown}`")),
-                                );
-                                ok = false;
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if next < fill.len() {
-                        given[fill[next]] = Some(Given::One(arg.clone()));
-                        next += 1;
-                    } else if rest.is_some() {
-                        rest_args.push(arg.clone());
-                    } else if let Some(block_param) = block_param {
-                        self.report(
-                            Diagnostic::error(
-                                format!(
-                                    "the block after the arguments gives {}, so this argument has no parameter left",
-                                    param_name(&params[block_param], block_param)
-                                ),
-                                arg_span,
-                            )
-                            .with_note(format!("it is `{shown}`")),
-                        );
-                        ok = false;
-                    } else {
-                        let mut diagnostic = Diagnostic::error(
-                            format!(
-                                "this function takes {} by position",
-                                match fill.len() {
-                                    0 => "no arguments".to_owned(),
-                                    1 => "1 argument".to_owned(),
-                                    n => format!("{n} arguments"),
-                                }
-                            ),
-                            arg_span,
-                        )
-                        .with_note(format!("it is `{shown}`"));
-                        if params.iter().skip(1).any(|param| param.default) {
-                            diagnostic = diagnostic
-                                .with_note("a parameter with a default can only be given by name");
-                        }
-                        self.report(diagnostic);
-                        ok = false;
-                    }
-                }
-            }
-        }
-        if let (Some(index), Some(block)) = (block_param, trailing) {
-            if given[index].is_some() {
-                self.report(Diagnostic::error(
-                    format!(
-                        "the block after the arguments gives {}, which is given already",
-                        param_name(&params[index], index)
-                    ),
-                    self.span(block.syntax()),
-                ));
-                ok = false;
-            } else {
-                given[index] = Some(Given::Block(block.clone()));
-            }
-        }
-        if let Some(index) = rest {
-            given[index] = Some(Given::Rest(rest_args));
-        }
-        let missing: Vec<(usize, &ParamTy)> = params
-            .iter()
-            .enumerate()
-            .filter(|(index, param)| given[*index].is_none() && !param.default)
-            .collect();
-        // A call that is wrong already can lack arguments only because of
-        // that.
-        if ok && !missing.is_empty() {
-            let message = match &missing[..] {
-                [(index, one)] => format!("this call is missing {}", param_name(one, *index)),
-                several => {
-                    let names: Vec<String> = several
-                        .iter()
-                        .map(|(index, param)| match &param.name {
-                            Some(name) => quoted(name),
-                            None => format!("parameter {}", index + 1),
-                        })
-                        .collect();
-                    format!("this call is missing the parameters {}", join_names(&names))
-                }
-            };
-            self.report(Diagnostic::error(message, span).with_note(format!("it calls `{shown}`")));
-            ok = false;
-        }
-        ok.then(|| {
-            given
-                .into_iter()
-                .map(|given| given.unwrap_or(Given::Nothing))
-                .collect()
-        })
     }
 
     /// Checks what a call gives parameter `param`, and puts it in a slot.
@@ -4986,14 +4756,5 @@ fn param_name(param: &ParamTy, index: usize) -> String {
     match &param.name {
         Some(name) => format!("the parameter {}", quoted(name)),
         None => format!("parameter {}", index + 1),
-    }
-}
-
-/// `names` joined as a list in a sentence: "a, b and c".
-fn join_names(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [only] => only.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }

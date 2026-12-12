@@ -1136,8 +1136,8 @@ impl Checker<'_> {
         self.recorder.as_deref_mut()?.calling.take()
     }
 
-    /// Notes that `call`, at `span`, with the arguments `args`, among which
-    /// the lists spread are `spreads`, calls `function`. For a lambda
+    /// Notes that `call`, at `span`, calls `function` with the arguments
+    /// matched to their parameters by `matched`. For a lambda
     /// checked at each call, `undecided` says which of its parameters each
     /// call decides the type of; it is empty for anything else.
     #[inline(never)]
@@ -1146,19 +1146,15 @@ impl Checker<'_> {
         call: &CallExpr,
         function: &Arc<FnTy>,
         undecided: Vec<bool>,
-        args: &[Arg],
-        spreads: &HashMap<gcsl2_diagnostics::TextRange, crate::function::Spreading>,
+        matched: &crate::function::Matched<'_>,
         span: Span,
     ) {
         if self.recording().is_none() {
             return;
         }
         let trailing = call.trailing();
-        let (filled, block) = fill_params(&function.params, args, trailing.is_some(), |spread| {
-            spreads
-                .get(&spread.syntax().text_range())
-                .map(|spreading| &spreading.ty)
-        });
+        let args = matched.args;
+        let (filled, block) = matched.by_argument();
         // A block given for a parameter has to fit its type.
         for (arg, parameters) in args.iter().zip(&filled) {
             let value = match arg {
@@ -2881,91 +2877,6 @@ impl Checker<'_> {
                 .strip_suffix(written)
                 .is_some_and(|head| head.ends_with('.') || head.ends_with("::"))
     }
-}
-
-/// Which of `params` each of a call's arguments, `args`, fills, and which
-/// the block after them fills, if the call has one, `trailing`: by the
-/// rules [`Checker::match_args`] matches them by, which reports what is
-/// wrong and keeps only a call that is right. Here an argument that is
-/// wrong fills nothing, and the others fill what they would, so that a
-/// call being written is mapped as far as it goes. `spread` gives the type
-/// of a spread list, if it was checked.
-///
-/// Positional arguments fill the parameters that allow them,
-/// in order, except the last, which the block fills if there
-/// is one; a spread list of known length fills one for each item; those
-/// left go to the rest parameter. Named ones fill the parameter of their
-/// name, unless it is filled already or is the rest parameter, and come
-/// after those given by position.
-pub(crate) fn fill_params<'a>(
-    params: &[crate::ty::ParamTy],
-    args: &'a [Arg],
-    trailing: bool,
-    spread: impl Fn(&'a gcsl2_syntax::ast::Spread) -> Option<&'a Ty>,
-) -> (Vec<Vec<usize>>, Option<usize>) {
-    let mut fill: Vec<usize> = (0..params.len())
-        .filter(|&index| params[index].allows_position(index))
-        .collect();
-    let rest = params.iter().position(|param| param.rest);
-    let block = if trailing { fill.pop() } else { None };
-    let mut given = vec![false; params.len()];
-    let mut next = 0;
-    let mut named_seen = false;
-    let mut filled = Vec::with_capacity(args.len());
-    for arg in args {
-        let mut fills = Vec::new();
-        match arg {
-            Arg::Named(named) => {
-                named_seen = true;
-                let name = named.name().and_then(|name| name.text());
-                let index = name.and_then(|name| {
-                    params
-                        .iter()
-                        .position(|param| param.name.as_deref() == Some(name.as_str()))
-                });
-                if let Some(index) = index
-                    && !params[index].rest
-                    && !given[index]
-                {
-                    given[index] = true;
-                    fills.push(index);
-                }
-            }
-            // By position after a name is wrong.
-            Arg::Positional(_) | Arg::Spread(_) if named_seen => {}
-            Arg::Positional(_) | Arg::Spread(_) => 'fill: {
-                if let Arg::Spread(list) = arg {
-                    let length = match spread(list) {
-                        Some(Ty::Tuple(items)) => Some(items.len()),
-                        Some(Ty::Error) => break 'fill,
-                        _ => None,
-                    };
-                    match length {
-                        Some(length) if next + length <= fill.len() => {
-                            for index in &fill[next..next + length] {
-                                given[*index] = true;
-                                fills.push(*index);
-                            }
-                            next += length;
-                            break 'fill;
-                        }
-                        // One of unknown length can only fill the rest.
-                        _ if next < fill.len() => break 'fill,
-                        _ => {}
-                    }
-                }
-                if next < fill.len() {
-                    given[fill[next]] = true;
-                    fills.push(fill[next]);
-                    next += 1;
-                } else if let Some(rest) = rest {
-                    fills.push(rest);
-                }
-            }
-        }
-        filled.push(fills);
-    }
-    (filled, block.filter(|index| !given[*index]))
 }
 
 /// `names`, each symbol once, where it can be used from first, in the
