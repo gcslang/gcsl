@@ -846,6 +846,14 @@ fn first<T: Index<Int, String>>(xs: T): String { xs[0] }
             "type Words = distinct List<String>\nWords{ [\"a\", \"b\"] }[1]",
             "\"b\"",
         ),
+        // The built-in field lookup also waits for a distinct object's
+        // own Index, even when the payload has the literal key.
+        (
+            "type Row = distinct { value: Int }
+impl Index<String, Int> for Row { fn at(key: String): Int { key.len() } }
+Row{ value = 1 }[\"value\"]",
+            "5",
+        ),
         // Through a bound.
         (
             &format!("{path}[first(Path{{ \"q\" }}), first([\"z\"])]"),

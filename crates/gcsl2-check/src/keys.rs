@@ -151,6 +151,62 @@ pub(crate) fn literal_key(ty: &Ty) -> Option<Ty> {
     }
 }
 
+/// A listed field and its position in `ObjectTy::shape`, without making
+/// and indexing that entire shape for each read. A field supplied only
+/// by a spread has no listed position and uses the default hint.
+fn literal_field(object: &ObjectTy, key: &Ty) -> Option<(usize, Ty)> {
+    if let Ty::Literal(Literal::String(name)) = key {
+        if let Some((index, ty)) = object.field(name) {
+            return Some((index, ty.clone()));
+        }
+        return object.lookup(name).map(|ty| (0, ty));
+    }
+    let offset = object.fields().len();
+    object
+        .keyed_fields()
+        .iter()
+        .enumerate()
+        .find_map(|(index, (listed, ty))| (listed == key).then(|| (offset + index, ty.clone())))
+}
+
+#[test]
+fn literal_field_hints_match_runtime_shape_positions() {
+    let name = |s: &str| Ty::Literal(Literal::String(s.into()));
+    let number = Ty::Literal(Literal::Int(42.into()));
+    let flag = Ty::Literal(Literal::Bool(false));
+    for n in [3, 32, 128] {
+        let mut fields: Vec<_> = (0..n)
+            .map(|i| (format!("name-{i}").into(), Ty::Int))
+            .collect();
+        fields.push(("name-1".into(), Ty::String));
+        let spread = ObjectTy::new(vec![("extra".into(), Ty::Bytes)]);
+        let object = ObjectTy::keyed(
+            vec![Ty::Object(Arc::new(spread))],
+            fields,
+            vec![
+                (number.clone(), Ty::Bool),
+                (Ty::None, Ty::Float),
+                (flag.clone(), Ty::Int),
+            ],
+            vec![],
+        );
+        let shape = object.shape();
+        for key in [
+            name("name-1"),
+            name("name-2"),
+            name("extra"),
+            number.clone(),
+            Ty::None,
+            flag.clone(),
+        ] {
+            let at = shape.position(&key_field_name(&key).key).unwrap_or(0);
+            assert_eq!(literal_field(&object, &key).unwrap().0, at);
+        }
+        assert_eq!(literal_field(&object, &name("name-1")), Some((1, Ty::Int)));
+        assert_eq!(literal_field(&object, &name("missing")), None);
+    }
+}
+
 impl Checker<'_> {
     /// `object.name`, read at `span`, if a type for other fields of the
     /// object takes `name`: an optional value, since the object may not
@@ -276,24 +332,17 @@ impl Checker<'_> {
         // A key that is one literal names one field, which every object it
         // can be must have.
         if let Some(literal) = literal_key(&key.ty) {
-            let found: Option<Vec<Ty>> = objects
+            let found: Option<Vec<_>> = objects
                 .iter()
-                .map(|object| match &literal {
-                    Ty::Literal(Literal::String(name)) => object.lookup(name),
-                    other => object.keyed_field(other).cloned(),
-                })
+                .map(|object| literal_field(object, &literal))
                 .collect();
             if let Some(found) = found {
-                let ty = Ty::union(found);
+                let hint = u32::try_from(found[0].0).unwrap_or(0);
+                let ty = Ty::union(found.into_iter().map(|(_, ty)| ty));
                 let key = match &literal {
                     Ty::Literal(Literal::String(name)) => Key::Name(name.clone()),
                     other => key_field_name(other).key,
                 };
-                let hint = objects[0]
-                    .shape()
-                    .position(&key)
-                    .and_then(|at| u32::try_from(at).ok())
-                    .unwrap_or(0);
                 let node = self.add(
                     NodeKind::FieldNamed {
                         object: object.node,

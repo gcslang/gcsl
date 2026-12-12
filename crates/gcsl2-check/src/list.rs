@@ -203,10 +203,13 @@ impl Checker<'_> {
         // before the language's own rules for lists, strings and objects;
         // and a type those rules do not read from is read by its `Index`.
         let fixed = Self::fixed_behavior(&base.ty);
+        // Widening an object visits every field. Its outer type already
+        // tells us that the built-in operation will be a field read.
+        let object = !fixed && base.ty.is_object();
         if !fixed && let Some(node) = index.node {
-            let reads = !base.ty.is_list()
-                && !matches!(base.ty.operational().widen(), Ty::String | Ty::Error)
-                && !base.ty.is_object();
+            let reads = !object
+                && !base.ty.is_list()
+                && !matches!(base.ty.operational().widen(), Ty::String | Ty::Error);
             let through_trait = if reads {
                 self.behavior_applies_with(&base.ty, "Index", "at", true)
             } else {
@@ -231,6 +234,12 @@ impl Checker<'_> {
             {
                 return typed;
             }
+        }
+        if object {
+            let Some(index_expr) = index_expr else {
+                return Typed::ERROR;
+            };
+            return self.index_object(&base, &index, &index_expr, span);
         }
         // After custom Index dispatch a fixed position needs just one item.
         // Joining every record here also loses which field came from where.
@@ -260,12 +269,6 @@ impl Checker<'_> {
             match base.ty.operational().widen() {
                 Ty::String => (Sequence::String, Ty::String),
                 Ty::Error => return Typed::ERROR,
-                _ if base.ty.is_object() => {
-                    let Some(index_expr) = index_expr else {
-                        return Typed::ERROR;
-                    };
-                    return self.index_object(&base, &index, &index_expr, span);
-                }
                 other => {
                     let diagnostic = Diagnostic::error(
                         format!(
