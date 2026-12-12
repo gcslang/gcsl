@@ -137,6 +137,16 @@ impl Run {
     ///
     /// If it has finished already.
     pub fn step(&mut self) -> RunStop {
+        self.drive(None)
+    }
+
+    /// Like [`Self::step`], recording the work this step performs,
+    /// including strands started to discover further demands.
+    pub fn step_profiled(&mut self, profile: &mut crate::EvaluationProfile) -> RunStop {
+        self.drive(Some(profile))
+    }
+
+    fn drive(&mut self, mut profile: Option<&mut crate::EvaluationProfile>) -> RunStop {
         let strand = self
             .strand
             .take()
@@ -145,12 +155,13 @@ impl Run {
         let cutting = self.cutting;
         #[cfg(not(feature = "cut-check"))]
         let cutting = false;
-        let machine = Machine::resume(&self.graph, strand, self.line.clone(), cutting);
+        let machine = Machine::resume(&self.graph, strand, self.line.clone(), cutting)
+            .profiling(profile.as_deref_mut());
         match machine.run_until_stopped() {
             Stopped::Finished(outcome) => RunStop::Finished(outcome),
             Stopped::Waiting(strand, mut demands, needed) => {
                 self.strand = Some(strand);
-                self.help(needed, &mut demands);
+                self.help(needed, &mut demands, profile);
                 RunStop::Waiting(demands)
             }
         }
@@ -175,7 +186,12 @@ impl Run {
     /// need, on a strand of its own, and each value those strands will need
     /// when they stop, adding to `demands` each call one waits for that is
     /// not there already.
-    fn help(&self, mut needed: Vec<Needed>, demands: &mut Vec<RawDemand>) {
+    fn help(
+        &self,
+        mut needed: Vec<Needed>,
+        demands: &mut Vec<RawDemand>,
+        mut profile: Option<&mut crate::EvaluationProfile>,
+    ) {
         let mut begun = HashSet::with_capacity(needed.len());
         let mut demands = Demands::new(demands);
         // One scratch trace for this stop, shared by all simple waits.
@@ -195,7 +211,8 @@ impl Run {
                 demands.add(demand.call, || demand);
                 continue;
             }
-            let machine = Machine::needing(&self.graph, wanted.clone(), self.line.clone());
+            let machine = Machine::needing(&self.graph, wanted.clone(), self.line.clone())
+                .profiling(profile.as_deref_mut());
             // A strand that finishes, or fails, leaves what it computed in
             // the values; one that stops leaves its work in them.
             if let Stopped::Waiting(_, found, more) = machine.run_until_stopped() {

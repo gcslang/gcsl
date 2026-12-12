@@ -19,6 +19,7 @@ pub mod ir;
 mod key;
 mod lazy;
 mod operation;
+mod profile;
 mod purity;
 mod range;
 mod report;
@@ -42,6 +43,7 @@ pub use lazy::count;
 pub use operation::{
     CallId, Fulfil, Issue, LazyValue, LineId, Need, Order, Pending, RawAnswer, RawCall, RawDemand,
 };
+pub use profile::{EvaluationEvent, EvaluationProfile, EvaluationSite};
 pub use range::SteppedRange;
 pub use run::{Run, RunStop, definition_properties};
 pub use value::{FieldName, Function, List, Mark, MarkId, Marked, Object, Range, Shape, Value};

@@ -220,6 +220,9 @@ impl Machine<'_> {
                 .push(Task::Fail(Box::new(EvalError::new(kind, place))));
             return;
         };
+        if self.profile.is_some() {
+            self.observe(place, crate::EvaluationEvent::HostCall, None);
+        }
         let call = CallId::new();
         let line = self.order_line().clone();
         let order = operation.ordered.then(|| line.next(call));
@@ -262,6 +265,9 @@ impl Machine<'_> {
                     pending.settle().watch(Arc::downgrade(&line), order.number);
                 }
                 if !pending.is_settled() {
+                    if self.profile.is_some() {
+                        self.observe(place, crate::EvaluationEvent::Pending, None);
+                    }
                     self.stopping = Some(RawDemand {
                         call,
                         place,

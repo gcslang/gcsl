@@ -133,6 +133,7 @@ use crate::lazy::{
     entered_outside, within,
 };
 use crate::operation::{CallId, Demands, Given, Line, Need, Pending, RawDemand, Settle};
+use crate::profile::{EvaluationEvent, EvaluationProfile};
 use crate::types::RtType;
 use crate::value::{
     Cursor, FieldName, Function, Gathered, List, Marked, Next, Object, Range, Shape, Value,
@@ -1058,6 +1059,7 @@ fn needed(suspended: Vec<Mark>, tasks: &[Task], below: &Below, mut calls: usize)
 
 /// Runs a [`Strand`] of a graph's program, which it borrows while it runs.
 pub(crate) struct Machine<'p> {
+    profile: Option<&'p mut EvaluationProfile>,
     graph: &'p Graph,
     program: &'p Program,
     /// Which run of the evaluator this is, as the values it computes
@@ -1128,6 +1130,26 @@ pub(crate) struct Machine<'p> {
 }
 
 impl<'p> Machine<'p> {
+    pub(crate) fn profiling(mut self, profile: Option<&'p mut EvaluationProfile>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    #[cold]
+    fn observe(&mut self, place: Span, event: EvaluationEvent, need: Option<Span>) {
+        let Some(profile) = self.profile.as_deref_mut() else {
+            return;
+        };
+        profile.record(place, event, || {
+            let cause = need
+                .map(TraceStep::Value)
+                .into_iter()
+                .chain(steps(&self.tasks))
+                .chain(self.below.steps());
+            chain_of(place, cause.take(32))
+        });
+    }
+
     /// A machine that computes the value of `graph`'s program in full,
     /// cutting its strand as `cut` says if `cutting` is set and the
     /// check is built.
@@ -1151,6 +1173,7 @@ impl<'p> Machine<'p> {
         Self {
             graph,
             program: graph.program(),
+            profile: None,
             run: graph.start_run(),
             tasks,
             values,
@@ -2375,6 +2398,19 @@ impl<'p> Machine<'p> {
             .push(Value::Object(Object::new(shape, fields.into_boxed_slice())));
     }
 
+    /// Count only the first transition into running, never a resumption.
+    fn start_value(&mut self, lazy: &Lazy, need: Option<Span>, place: Span) {
+        if self.profile.is_some() {
+            let event = if self.step {
+                EvaluationEvent::Step
+            } else {
+                EvaluationEvent::Started
+            };
+            self.observe(place, event, need);
+        }
+        self.begin_computing(lazy, need);
+    }
+
     /// Arranges for `lazy`, whose computation is starting, to be given the
     /// value computed, and computes it in the context it was made in. The
     /// code at `need`, if given, needed it.
@@ -2424,6 +2460,11 @@ impl<'p> Machine<'p> {
     /// at `need`, if given, needs it, as a failure's trace says.
     fn force_at(&mut self, lazy: &Lazy, need: Option<Span>) {
         if let Some(value) = lazy.computed() {
+            if self.profile.is_some()
+                && let Some(at) = need
+            {
+                self.observe(at, EvaluationEvent::Reused, None);
+            }
             self.values.push(value.clone());
             return;
         }
@@ -2436,7 +2477,7 @@ impl<'p> Machine<'p> {
                 let span = self.program.fragment(fragment).node(root).span;
                 *state = State::running(span, self.run);
                 drop(state);
-                self.begin_computing(lazy, need);
+                self.start_value(lazy, need, span);
                 let entry = Arc::default();
                 self.entry = Arc::downgrade(&entry);
                 self.tasks.push(Task::EndEntry(entry));
@@ -2447,6 +2488,11 @@ impl<'p> Machine<'p> {
             // Computed since it was looked at above.
             State::Done => {
                 drop(state);
+                if self.profile.is_some()
+                    && let Some(at) = need
+                {
+                    self.observe(at, EvaluationEvent::Reused, None);
+                }
                 let value = lazy.computed().expect("a value is set before it is done");
                 self.values.push(value.clone());
             }
@@ -2470,7 +2516,7 @@ impl<'p> Machine<'p> {
                 let (op, args, place) = (*op, std::mem::take(args), *place);
                 *state = State::running(place, self.run);
                 drop(state);
-                self.begin_computing(lazy, need);
+                self.start_value(lazy, need, place);
                 self.perform(op, &args, place);
             }
             State::HostCall {
@@ -2487,7 +2533,7 @@ impl<'p> Machine<'p> {
                 );
                 *state = State::running(span, self.run);
                 drop(state);
-                self.begin_computing(lazy, need);
+                self.start_value(lazy, need, span);
                 self.tasks.push(Task::CallFromHost(args, instance, span));
                 self.force(&callable);
             }
@@ -2497,7 +2543,7 @@ impl<'p> Machine<'p> {
                 let step = state.made().begin_rest(step);
                 *state = State::running(span, self.run);
                 drop(state);
-                self.begin_computing(lazy, need);
+                self.start_value(lazy, need, span);
                 self.tasks.push(Task::Rest(step, span));
             }
             State::Fold { plan, source } => {
@@ -2505,7 +2551,7 @@ impl<'p> Machine<'p> {
                 let plan = plan.clone();
                 *state = State::running(plan.span, self.run);
                 drop(state);
-                self.begin_computing(lazy, need);
+                self.start_value(lazy, need, plan.span);
                 let read = plan.read;
                 self.tasks.push(Task::Fold(plan));
                 self.tasks.push(Task::Resume(initial, Some(read), false));
@@ -2528,7 +2574,7 @@ impl<'p> Machine<'p> {
                 drop(state);
                 #[cfg(test)]
                 self.graph.began();
-                self.begin_computing(lazy, need);
+                self.start_value(lazy, need, node.span);
                 // A parameter often just reads its input. Keep the
                 // slot's own recipe, Fill and failure trace, but skip
                 // the environment and lookup. Schedule the read so long
@@ -2564,7 +2610,7 @@ impl<'p> Machine<'p> {
                 let (coercion, span) = (coercion.clone(), *span);
                 *state = State::running(span, self.run);
                 drop(state);
-                self.begin_computing(lazy, need);
+                self.start_value(lazy, need, span);
                 self.tasks.push(Task::Convert(coercion, span));
                 // As a task, so that a chain of conversions, as a loop that
                 // gives a typed binding a value holding the one before
@@ -2580,7 +2626,7 @@ impl<'p> Machine<'p> {
                 let (object, span) = (object.clone(), *span);
                 *state = State::running(span, self.run);
                 drop(state);
-                self.begin_computing(lazy, need);
+                self.start_value(lazy, need, span);
                 self.tasks.push(Task::Bind(object));
                 self.tasks.push(Task::Force(source));
             }
@@ -2596,7 +2642,7 @@ impl<'p> Machine<'p> {
                 drop(state);
                 #[cfg(any(test, feature = "count-cells"))]
                 crate::lazy::count::call_begun();
-                self.begin_computing(lazy, need);
+                self.start_value(lazy, need, span);
                 if let Err(error) = self.start_call(&function, inputs, span) {
                     self.tasks.push(Task::Fail(Box::new(error)));
                 }

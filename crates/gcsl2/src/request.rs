@@ -121,6 +121,17 @@ impl Request {
     /// Runs until the request waits for a host or finishes. A finished
     /// request gives its result again.
     pub fn run(&mut self) -> Stop {
+        self.drive(None)
+    }
+
+    /// Run as in [`Self::run`], adding observations to `profile`. Pass
+    /// the same profile again after a wait to include the whole request.
+    /// Reading a finished result adds no events.
+    pub fn run_profiled(&mut self, profile: &mut crate::EvaluationProfile) -> Stop {
+        self.drive(Some(profile))
+    }
+
+    fn drive(&mut self, profile: Option<&mut crate::EvaluationProfile>) -> Stop {
         if let Some(result) = &self.finished {
             return Stop::Finished(result.clone());
         }
@@ -144,7 +155,10 @@ impl Request {
             return Stop::Finished(Err(failure));
         }
         let run = self.run.as_mut().expect("an unfinished request has a run");
-        let stop = run.step();
+        let stop = match profile {
+            Some(profile) => run.step_profiled(profile),
+            None => run.step(),
+        };
         self.overtaken.extend(run.overtaken());
         match stop {
             RunStop::Waiting(demands) => Stop::Waiting(

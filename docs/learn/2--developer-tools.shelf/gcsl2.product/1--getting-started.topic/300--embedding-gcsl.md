@@ -177,6 +177,35 @@ that another load gives. A value a host gave is identified by its
 contents, so the contents identity of a source string that a host read
 is portable, even though the read was answered by a host.
 
+## Find out why a value ran
+
+Pass an `EvaluationProfile` to `Request::run_profiled` to see which lazy
+values began computing. You can do this with a request for one field.
+The profile never asks for other fields to explain that one.
+
+```rust
+let mut profile = gcsl2::EvaluationProfile::default();
+let stop = request.run_profiled(&mut profile);
+for site in profile.sites() {
+    let file = program.sources().file(site.place.file);
+    println!("{} {:?} {:?} {}", file.name(), site.place.range, site.event, site.count);
+}
+```
+
+After a wait, pass the same profile when you resume. Each site counts
+one kind of event at one source location. `Started` and `Step` count new
+computations, with guards and ordered steps counted under `Step`.
+`Reused` counts reads that found a computed value at a known source
+location. `HostCall` counts calls sent to the host and `Pending` counts
+answers still pending when received. A repeated wait adds no new call.
+
+Look at `site.chain` for the reads and calls that led to the first
+occurrence, starting with the nearest. A site can have several causes.
+The sample keeps up to 32 steps and holds no values. By default the
+profile keeps 4,096 sites in order of first observation. Use
+`EvaluationProfile::new(limit)` to choose another limit and
+`profile.omitted()` to see how many events fell outside it.
+
 ## Answer an operation
 
 A typed callback can give a value, return a declared error through
