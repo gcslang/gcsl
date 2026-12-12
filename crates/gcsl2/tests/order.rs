@@ -674,6 +674,83 @@ fn a_parallel_failure_cancels_a_pending_sibling_without_waiting_for_it() {
 }
 
 #[test]
+fn an_abort_waiting_for_cleanup_cannot_be_replaced_by_a_sibling_failure() {
+    for branches in [
+        r#"a = doomed(); b = fails("bad")"#,
+        r#"b = read("slow"); a = doomed()"#,
+    ] {
+        let text = format!(
+            r#"
+            fn doomed() -> Int {{ defer write("closed"); abort "fatal" }}
+            try parallel {{ {branches} }} catch 17
+        "#
+        );
+        let host = Arc::new(Recorder::new(true));
+        let code = program(&text, true);
+        let mut run = Run::new(Arc::new(Graph::with_operations(code, host.clone())));
+        let RunStop::Waiting(pending) = run.step() else {
+            panic!("expected cleanup")
+        };
+        assert_eq!(pending.len(), 1);
+        let (fulfil, RawAnswer::Value(value)) = host.kept.lock().unwrap().pop().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            run.overtaken().len(),
+            usize::from(branches.starts_with('b'))
+        );
+        fulfil.value(value);
+        let RunStop::Finished(Err(failure)) = run.step() else {
+            panic!("lost abort")
+        };
+        assert!(failure.is_abort());
+        assert_eq!(failure.to_diagnostic().message, "fatal");
+    }
+}
+
+#[test]
+fn a_branch_that_can_still_recover_does_not_cancel_siblings() {
+    let text = r#"
+        fn recover() -> Int { try { defer write("closed"); throw "local" } catch 7 }
+        let both = parallel { a = recover(); b = read("bb") }
+        both.a + both.b
+    "#;
+    let (answer, order, stops) = calls(text, true, true);
+    assert_eq!(answer.unwrap().to_string(), "9");
+    assert_eq!(order, ["write(\"closed\") #0", "read(\"bb\") #0"]);
+    assert_eq!(stops, 1);
+}
+
+#[test]
+fn a_loop_return_evaluates_the_outer_value_before_iteration_cleanup() {
+    let text = r#"
+        fn bad(): Int { abort "body" }
+        fn f() -> Int {
+            for _i in [1] {
+                defer throw "cleanup"
+                return bad()
+            }
+            0
+        }
+        try f() catch 17
+    "#;
+    let failure = calls(text, true, true).0.unwrap_err();
+    assert!(failure.is_abort());
+    assert_eq!(failure.to_diagnostic().message, "body");
+    assert_eq!(failure.secondary.unwrap().len(), 1);
+}
+
+#[test]
+fn cleanup_does_not_extend_to_an_unrelated_final_expression() {
+    let text = r#"
+        fn bad(): Int { abort "body" }
+        fn f() -> Int { { defer throw "cleanup"; write("nested") }; bad() }
+        try f() catch 17
+    "#;
+    assert_eq!(calls(text, true, true).0.unwrap().to_string(), "17");
+}
+
+#[test]
 fn a_cancelled_branch_runs_cleanup_even_if_it_was_already_waiting() {
     for started in [false, true] {
         let host = Arc::new(Recorder::new(true));

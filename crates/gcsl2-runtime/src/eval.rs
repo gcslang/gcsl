@@ -1316,11 +1316,7 @@ impl<'p> Machine<'p> {
                 // work in the value; and so are the calls of the steps set
                 // aside that the strand waits for, so that a host's answer
                 // to one, which may be a failure, wakes the run.
-                if let Some(at) = self
-                    .tasks
-                    .iter()
-                    .rposition(|task| matches!(task, Task::Branch(_)))
-                {
+                if let Some(at) = self.suspended_branch() {
                     self.park_branch(at, demand);
                     continue;
                 }
@@ -5222,7 +5218,7 @@ fn waits_for(work: &Strand) -> Option<Wait> {
     if work
         .tasks
         .iter()
-        .any(|task| matches!(task, Task::Branch(_)))
+        .any(|task| matches!(task, Task::Branch(_) | Task::Cleaning(_, Some(_))))
     {
         return None;
     }

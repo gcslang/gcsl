@@ -1019,6 +1019,20 @@ impl Checker<'_> {
             if let Some(files) = files {
                 self.switch_file(files[index]);
             }
+            if control
+                && index != 0
+                && let Some(context) = self.flow.loops.last_mut()
+                && context.callable
+            {
+                use crate::control::PlanItem;
+                let plan = context.plan.last_mut().expect("a sequence is open");
+                if matches!(
+                    plan.last(),
+                    Some(PlanItem::EndDefers(_) | PlanItem::Branch(..))
+                ) {
+                    plan.push(PlanItem::Boundary);
+                }
+            }
             let gathered = self.steps_gathered();
             let file = files.map(|files| files[index]);
             let at = self.span(statement.syntax());

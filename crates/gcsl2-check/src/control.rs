@@ -399,6 +399,9 @@ pub(crate) enum PlanItem {
     Defer(SlotAt),
     /// Close this block before continuing in the outer plan.
     EndDefers(usize),
+    /// A subsequent statement starts here. Even one with no steps
+    /// prevents the preceding block from being the return expression.
+    Boundary,
     /// Choose one of the sequences, then go on with what follows.
     Branch(Selector, Vec<Vec<PlanItem>>),
 }
@@ -423,7 +426,7 @@ impl PlanItem {
         match self {
             Self::Guard(_) | Self::Defer(_) => true,
             Self::Branch(_, branches) => branches.iter().flatten().any(Self::has_guard),
-            Self::Exit(_) | Self::EndDefers(_) => false,
+            Self::Exit(_) | Self::EndDefers(_) | Self::Boundary => false,
         }
     }
 }
@@ -624,6 +627,15 @@ impl Checker<'_> {
         ty: Ty,
         span: Span,
     ) {
+        // A loop passes an explicit return out through an otherwise lazy
+        // slot. Evaluate its outer value before leaving the iteration,
+        // so a failure belongs to the body and precedes cleanup. A
+        // collected item (Next) is still lazy.
+        if kind == ExitKind::Return
+            && let Some(Some(slot)) = value
+        {
+            self.plan_guard(true, slot);
+        }
         let carried = self.snapshot();
         let context = self.flow.loops.last_mut().expect("a loop is being checked");
         let index = context.exits.len();
@@ -1604,6 +1616,7 @@ impl Checker<'_> {
         let mut node = next;
         for item in plan.iter().rev() {
             node = match item {
+                PlanItem::Boundary => node,
                 PlanItem::Defer(slot) => {
                     let cleanup = self.load(*slot, span);
                     self.add(

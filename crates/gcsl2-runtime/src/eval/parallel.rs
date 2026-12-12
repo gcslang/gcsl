@@ -82,6 +82,42 @@ impl Machine<'_> {
             })));
     }
 
+    /// A branch unwinding through a pending cleanup has already failed.
+    /// Do not race it against fresh work or discard the original abort.
+    /// A try inside that branch may still recover, in which case the
+    /// other branches remain runnable.
+    pub(super) fn suspended_branch(&mut self) -> Option<usize> {
+        loop {
+            let at = self
+                .tasks
+                .iter()
+                .rposition(|task| matches!(task, Task::Branch(_)))?;
+            let above = &self.tasks[at + 1..];
+            let escaping = above.iter().enumerate().any(|(i, task)| {
+                let Task::Cleaning(_, Some((error, context))) = task else { return false };
+                if error.is_abort() {
+                    return true;
+                }
+                let target = super::catcher(context);
+                !above[..i].iter().any(|task| {
+                    matches!(task, Task::TryEnd(frame) if target.is_some_and(|t| Arc::ptr_eq(t, &frame.activation)))
+                })
+            });
+            if !escaping {
+                return Some(at);
+            }
+            // Replace the join with the cancelled siblings' cleanups.
+            // The branch's original unwind stays above them on the stack.
+            let Task::Branch(group) = self.tasks.remove(at) else {
+                unreachable!()
+            };
+            let start = self.tasks.len();
+            self.cancel_siblings(*group);
+            let added = self.tasks.len() - start;
+            self.tasks[at..].rotate_right(added);
+        }
+    }
+
     pub(super) fn park_branch(&mut self, at: usize, demand: RawDemand) {
         let mut needs = self.needed();
         self.set_aside(at + 1);
