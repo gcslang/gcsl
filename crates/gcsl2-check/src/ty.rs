@@ -1963,7 +1963,7 @@ impl<'a> Rewriting<'a> {
 /// while the rest of the block's declarations are being resolved.
 #[derive(Default)]
 struct Widening {
-    aliases: HashMap<*const TypeDef, Option<Ty>>,
+    aliases: HashMap<SharedType, Option<Ty>>,
     objects: Option<HashMap<*const ObjectTy, Ty>>,
     references: crate::named::References,
 }
@@ -2380,19 +2380,20 @@ impl Ty {
     /// widening a directory's methods needn't copy every signature and its
     /// parameters when their results already have the required type.
     ///
-    /// Within this walk, remember how each parameterless alias widened.
+    /// Within this walk, remember how each alias application widened.
     /// Two fields can name the same alias at every level, so expanding
     /// each use separately would make a tree of a graph, even when the
     /// only literal that widens is at the bottom.
-    /// The input keeps the declarations alive throughout the walk.
+    /// The input, including the payload each use owns, keeps the
+    /// declarations and argument identities alive throughout the walk.
     fn widened(&self, walk: &mut Widening) -> Option<Ty> {
         Some(match self {
             // An alias keeps its name unless what it names widens. One that
             // refers to itself is kept as it is, and so is a trait, whose
             // meaning holds no literal types worth widening.
             Ty::Named(named) if named.def.is_alias() => {
-                let def = Arc::as_ptr(&named.def);
-                if let Some(widened) = walk.aliases.get(&def) {
+                let key = SharedType::alias(self);
+                if let Some(widened) = key.as_ref().and_then(|key| walk.aliases.get(key)) {
                     return widened.clone();
                 }
                 if named.def.is_trait() || named.def.recursive_when_widening(&mut walk.references) {
@@ -2401,8 +2402,10 @@ impl Ty {
                 let payload = named.payload();
                 let widened = payload.widen_in(walk);
                 let replacement = (widened != *payload).then_some(widened);
-                if named.def.params.is_empty() && !matches!(payload, Ty::Error) {
-                    walk.aliases.insert(def, replacement.clone());
+                if let Some(key) = key
+                    && !matches!(payload, Ty::Error)
+                {
+                    walk.aliases.insert(key, replacement.clone());
                 }
                 return replacement;
             }
@@ -2847,6 +2850,12 @@ pub(crate) enum SharedType {
 }
 
 impl SharedType {
+    fn alias(ty: &Ty) -> Option<Self> {
+        ty.fixed_alias()
+            .map(Self::Alias)
+            .or_else(|| AppliedAlias::of(ty).map(Self::Applied))
+    }
+
     /// Merging retains only the inputs' own records and declarations.
     pub(crate) fn for_merge(ty: &Ty) -> Option<Self> {
         match ty {
@@ -2861,10 +2870,7 @@ impl SharedType {
     }
 
     pub(crate) fn for_conversion(ty: &Ty) -> Option<Self> {
-        ty.fixed_alias()
-            .map(Self::Alias)
-            .or_else(|| AppliedAlias::of(ty).map(Self::Applied))
-            .or_else(|| Branch::shared(ty).map(Self::Inferred))
+        Self::alias(ty).or_else(|| Branch::shared(ty).map(Self::Inferred))
     }
 }
 
@@ -3932,6 +3938,38 @@ mod tests {
             widened,
             object(&[("left", Ty::String), ("right", Ty::String)])
         );
+    }
+
+    #[test]
+    fn widening_reuses_the_same_generic_arguments_and_preserves_unchanged_aliases() {
+        let span = Span::new(gcsl2_diagnostics::FileId::from_index(0), Default::default());
+        let t = Arc::new(TypeVar::new(DeclId::At(span, Role::Param), "T".into()));
+        let def = Arc::new(TypeDef::new(
+            DeclId::At(span, Role::Type),
+            "Box".into(),
+            vec![t.clone()],
+            DefKind::Alias,
+        ));
+        def.set_target(object(&[("value", Ty::Var(t))]));
+        def.check_recursion();
+        let boxed = |arg| Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![arg])));
+        let row = object(&[
+            ("one", boxed(int(1))),
+            ("also", boxed(int(1))),
+            ("text", boxed(string("source"))),
+            ("unchanged", boxed(Ty::Int)),
+        ]);
+        let Ty::Object(widened) = row.widen() else {
+            panic!()
+        };
+        let fields = widened.fields();
+        let (Ty::Object(a), Ty::Object(b)) = (&fields[0].1, &fields[1].1) else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(a, b));
+        assert_eq!(fields[0].1, object(&[("value", Ty::Int)]));
+        assert_eq!(fields[2].1, object(&[("value", Ty::String)]));
+        assert_eq!(fields[3].1, boxed(Ty::Int));
     }
 
     #[test]
