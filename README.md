@@ -154,6 +154,7 @@ The package workload creates independent pairs of library and application
 directories. It edits a library's version in memory and checks that a hover
 in its importer shows the new literal after each edit. Add `--shared`
 to compute releases with a function visible to every package.
+Add `--open-all` to open every recipe as an editor buffer before querying.
 The wide-fields workload checks hover, definitions and completion for
 inferred and annotated objects.
 

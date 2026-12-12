@@ -109,6 +109,13 @@ class Client:
         if method == "packages":
             app = path.parent.with_name(path.parent.name.replace("lib-", "app-")) / path.name
             target = {"uri": app.as_uri()}
+            if args.open_all:
+                for other in sorted(path.parent.parent.glob("*/package.gcsl")):
+                    if other != app and other != path:
+                        self.send(method="textDocument/didOpen", params={"textDocument": {
+                            "uri": other.as_uri(), "languageId": "gcsl2", "version": 1,
+                            "text": other.read_text()
+                        }})
             self.send(method="textDocument/didOpen", params={"textDocument": {
                 **target, "languageId": "gcsl2", "version": 1, "text": app.read_text()
             }})
@@ -236,6 +243,8 @@ async def main():
                          help="edit a package version and hover in its importer")
     parser.add_argument("--shared", action="store_true",
                         help="compute releases with a helper shared by all --packages")
+    parser.add_argument("--open-all", action="store_true",
+                        help="open every package and importer in the editor")
     fixture.add_argument("--grid", type=int, metavar="ROWS",
                         help="measure didOpen to field hover instead of function completion")
     fixture.add_argument("--wide-fields", type=int, metavar="COUNT",
@@ -245,8 +254,8 @@ async def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--queries", type=int, default=5)
     args = parser.parse_args()
-    if args.shared and not args.packages:
-        parser.error("--shared requires --packages")
+    if (args.shared or args.open_all) and not args.packages:
+        parser.error("--shared and --open-all require --packages")
     if any(n is not None and n < 1 for n in
            (args.functions, args.repeat, args.queries, args.grid, args.packages, args.wide_fields)):
         parser.error("counts must be positive")

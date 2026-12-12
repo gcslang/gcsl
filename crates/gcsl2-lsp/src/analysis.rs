@@ -88,7 +88,9 @@ impl Document {
     }
 }
 
-pub(crate) type Documents = BTreeMap<PathBuf, Document>;
+/// One immutable view per revision. Workers can share it across queries
+/// until the server accepts a change to an open document.
+pub(crate) type Documents = Arc<BTreeMap<PathBuf, Document>>;
 
 pub(crate) struct Job {
     pub(crate) revision: u64,
@@ -134,7 +136,7 @@ pub(crate) fn session(disk: Arc<dyn Files>, documents: &Documents) -> Session {
         .map(|(path, document)| (path.clone(), document.uri.clone()))
         .collect();
     let mut session = Session::new(Arc::new(EditorHost { disk, names }), &Options::new());
-    for (path, document) in documents {
+    for (path, document) in documents.iter() {
         session.set_text(path, document.text.clone());
     }
     session

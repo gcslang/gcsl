@@ -216,11 +216,14 @@ struct State {
 
 impl State {
     fn same_names(&self, documents: &Documents) -> bool {
+        if Arc::ptr_eq(&self.documents, documents) {
+            return true;
+        }
         self.documents.len() == documents.len()
             && self
                 .documents
                 .iter()
-                .zip(documents)
+                .zip(documents.iter())
                 .all(|((a, old), (b, new))| a == b && old.uri == new.uri)
     }
 
@@ -231,7 +234,10 @@ impl State {
         if !job.watching || job.disk_revision > self.snapshot.revision {
             self.session.disk_changed(Path::new(""));
         }
-        for (path, updated) in &job.documents {
+        if Arc::ptr_eq(&self.documents, &job.documents) {
+            return;
+        }
+        for (path, updated) in job.documents.iter() {
             if !Arc::ptr_eq(&updated.text, &self.documents[path].text) {
                 self.session.set_text(path, updated.text.clone());
             }
@@ -241,7 +247,7 @@ impl State {
     fn prepare(
         previous: Option<Self>,
         disk: Arc<dyn Files>,
-        job: &mut Job,
+        job: &Job,
         path: &Path,
     ) -> io::Result<Option<Self>> {
         let revision = job.request.revision;
@@ -281,7 +287,7 @@ impl State {
         });
         Ok(Some(Self {
             session: engine,
-            documents: std::mem::take(&mut job.documents),
+            documents: job.documents.clone(),
             snapshot,
         }))
     }
@@ -296,7 +302,7 @@ impl Job {
 fn run(
     cached: &mut Option<State>,
     disk: Arc<dyn Files>,
-    mut job: Job,
+    job: Job,
     encoding: Encoding,
     client_options: ClientOptions,
 ) -> Response {
@@ -307,7 +313,7 @@ fn run(
     if !job.current() {
         return outdated(query.id.clone());
     }
-    *cached = match State::prepare(cached.take(), disk, &mut job, &path) {
+    *cached = match State::prepare(cached.take(), disk, &job, &path) {
         Ok(state) => state,
         Err(error) => return unavailable(job.request.query.id, &error),
     };
@@ -372,7 +378,7 @@ mod tests {
         let mut first: Option<Arc<Snapshot>> = None;
         for (revision, text) in [(1, "result = answer + missing"), (2, "result = answer + 1")] {
             let document = Document::new(uri.parse().unwrap(), text.to_owned(), revision);
-            let documents = Documents::from([(path.to_owned(), document)]);
+            let documents: Documents = Arc::new([(path.to_owned(), document)].into());
             let token = Arc::new(());
             let query = Query::parse(lsp_server::Request::new(
                 revision.into(),

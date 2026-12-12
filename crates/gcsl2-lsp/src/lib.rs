@@ -177,7 +177,7 @@ fn serve_connection(connection: &Connection, disk: Arc<dyn Files>) -> Result<(),
         hierarchical_symbols,
         folding,
         versioned_edits,
-        documents: Documents::new(),
+        documents: Documents::default(),
         paths: BTreeSet::new(),
         published: BTreeMap::new(),
         reports: Reports::new(),
@@ -412,7 +412,7 @@ impl Server<'_> {
                 let opened = opened.text_document;
                 if let Some(path) = file_path(&opened.uri).filter(|path| is_gcsl_file(path)) {
                     self.paths.insert(path.clone());
-                    self.documents
+                    Arc::make_mut(&mut self.documents)
                         .insert(path, Document::new(opened.uri, opened.text, opened.version));
                     self.schedule();
                 }
@@ -421,20 +421,22 @@ impl Server<'_> {
                 let change: DidChangeTextDocumentParams = serde_json::from_value(params)?;
                 let document = change.text_document;
                 if let Some(path) = file_path(&document.uri)
-                    && let Some(open) = self.documents.get_mut(&path)
+                    && let Some(open) = self.documents.get(&path)
                     && document.version > open.version
                 {
-                    *open = open
+                    let updated = open
                         .changed(document.version, change.content_changes, self.encoding)
                         .ok_or("document change falls outside the open text")?;
+                    Arc::make_mut(&mut self.documents).insert(path, updated);
                     self.schedule();
                 }
             }
             "textDocument/didClose" => {
                 let close: DidCloseTextDocumentParams = serde_json::from_value(params)?;
                 if let Some(path) = file_path(&close.text_document.uri)
-                    && self.documents.remove(&path).is_some()
+                    && self.documents.contains_key(&path)
                 {
+                    Arc::make_mut(&mut self.documents).remove(&path);
                     self.schedule();
                 }
             }
