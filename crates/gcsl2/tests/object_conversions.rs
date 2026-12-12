@@ -15,6 +15,33 @@ fn check(source: &str, expected: &str) {
 }
 
 #[test]
+fn generic_alias_projections_keep_distinct_arguments_and_leave_extra_fields_lazy() {
+    check(
+        r#"type Box<T> = { value: T }
+type Pair<T, U> = { a: Box<T>; b: Box<U> }
+fn take(x: Pair<Int, Float>) { x }
+let item = { value = 1; extra = 1 / 0 }
+take({ a = item; b = item })"#,
+        "{ a = { value = 1 }; b = { value = 1.0 } }",
+    );
+    check(
+        r#"type Choice<T> = { value: T } | { other: T }
+fn take(x: { a: Choice<Int>; b: Choice<Float>; c: Choice<Int> }) { x }
+let item = { value = 1; extra = 1 / 0 }
+take({ a = item; b = item; c = { other = 3 } })"#,
+        "{ a = { value = 1 }; b = { value = 1.0 }; c = { other = 3 } }",
+    );
+    check(
+        r#"type Key = distinct Int
+type Box<T> = { value: T }
+fn take(x: { a: Box<Key>; b: Box<Int> }) { x }
+let item = { value = Key{ 7 }; extra = 1 / 0 }
+take({ a = item; b = item })"#,
+        "{ a = { value = Key{ 7 } }; b = { value = 7 } }",
+    );
+}
+
+#[test]
 fn an_inferred_union_keeps_the_fallback_object() {
     check(
         r#"fn read<P>(_p: List<P>, fallback: P): P { fallback }

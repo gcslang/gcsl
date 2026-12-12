@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use gcsl2_runtime::ir::Coercion;
 
-use crate::ty::Branch;
+use crate::ty::{AppliedAlias, Branch};
 use crate::{Checker, Ty, TypeDef};
 
 mod branches;
@@ -32,16 +32,16 @@ pub(crate) use branches::BranchSources;
 struct AliasPlans {
     // An inferred type can have the same sharing without any alias.
     // Grouping union members makes temporary types, so retain the keys.
-    inferred: HashMap<Branch, (Ty, Option<Arc<Coercion>>)>,
-    declarations: HashMap<*const TypeDef, Option<Arc<Coercion>>>,
+    cached: HashMap<PlanKey, (Ty, Option<Arc<Coercion>>)>,
     // Two fields can share a whole group of aliases after grouping
     // projections by their keys. Cache that work just like a lone alias.
     groups: HashMap<Vec<*const TypeDef>, Option<Arc<Coercion>>>,
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Eq, Hash, PartialEq)]
 enum PlanKey {
     Alias(*const TypeDef),
+    Applied(AppliedAlias),
     Inferred(Branch),
 }
 
@@ -49,6 +49,7 @@ impl PlanKey {
     fn of(ty: &Ty) -> Option<Self> {
         ty.fixed_alias()
             .map(Self::Alias)
+            .or_else(|| AppliedAlias::of(ty).map(Self::Applied))
             .or_else(|| Branch::shared(ty).map(Self::Inferred))
     }
 }
@@ -408,7 +409,7 @@ impl Checker<'_> {
         let key = PlanKey::of(source)
             .zip(PlanKey::of(target))
             .map(|(a, b)| (a, b, strip));
-        if let Some(saved) = key.and_then(|pair| plans.cached.get(&pair)) {
+        if let Some(saved) = key.as_ref().and_then(|pair| plans.cached.get(pair)) {
             return saved.plan.clone();
         }
         let plan = self.coerce_with(source, target, strip, plans).map(Arc::new);
@@ -848,14 +849,14 @@ impl Checker<'_> {
     }
 
     fn full_plan(&mut self, ty: &Ty, aliases: &mut AliasPlans) -> Option<Arc<Coercion>> {
-        let Some(branch) = Branch::shared(ty) else {
+        let Some(branch) = PlanKey::of(ty) else {
             return self.build_full_plan(ty, aliases);
         };
-        if let Some((_, plan)) = aliases.inferred.get(&branch) {
+        if let Some((_, plan)) = aliases.cached.get(&branch) {
             return plan.clone();
         }
         let plan = self.build_full_plan(ty, aliases);
-        aliases.inferred.insert(branch, (ty.clone(), plan.clone()));
+        aliases.cached.insert(branch, (ty.clone(), plan.clone()));
         plan
     }
 
@@ -867,18 +868,7 @@ impl Checker<'_> {
                 Some(Coercion::Recursive(self.recursive_coercion(ty)))
             }
             Ty::Named(named) if named.def.is_alias() => {
-                // Each use has its own expansion, even when several
-                // fields name the same declaration. Only share when the
-                // declaration alone determines that expansion.
-                let Some(declaration) = ty.fixed_alias() else {
-                    return self.full_plan(named.payload(), aliases);
-                };
-                if let Some(plan) = aliases.declarations.get(&declaration) {
-                    return plan.clone();
-                }
-                let plan = self.full_plan(named.payload(), aliases);
-                aliases.declarations.insert(declaration, plan.clone());
-                return plan;
+                return self.full_plan(named.payload(), aliases);
             }
             Ty::Float => Some(Coercion::Float),
             Ty::Function(_) | Ty::Callable => Some(Coercion::Method),
@@ -982,6 +972,47 @@ mod tests {
 
     fn alias(def: &Arc<TypeDef>) -> Ty {
         Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])))
+    }
+
+    #[test]
+    fn generic_alias_plans_are_specific_to_the_supplied_types() {
+        let span = Span::new(FileId::from_index(0), TextRange::empty(0.into()));
+        let parameter = || {
+            Arc::new(crate::ty::TypeVar::new(
+                DeclId::At(span, Role::Param),
+                "T".into(),
+            ))
+        };
+        let t = parameter();
+        let def = Arc::new(TypeDef::new(
+            DeclId::At(span, Role::Type),
+            "Identity".into(),
+            vec![t.clone()],
+            DefKind::Alias,
+        ));
+        let applied = |arg| Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![arg])));
+        let mut checker = checker();
+        let mut plans = AliasPlans::default();
+        def.set_target(Ty::Var(t));
+        // An unvalidated declaration can still change.
+        assert!(AppliedAlias::of(&applied(Ty::Int)).is_none());
+        def.check_recursion();
+        let first = checker.full_plan(&applied(Ty::Float), &mut plans).unwrap();
+        assert!(checker.full_plan(&applied(Ty::Int), &mut plans).is_none());
+        let second = checker.full_plan(&applied(Ty::Float), &mut plans).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Separate substitutions can install fresh variables with the
+        // same source location but different bounds.
+        let x = parameter();
+        let y = parameter();
+        x.set_bound(Ty::Int);
+        y.set_bound(Ty::Float);
+        let x = applied(Ty::Var(x));
+        let y = applied(Ty::Var(y));
+        assert!(AppliedAlias::of(&x).is_some());
+        assert!(AppliedAlias::of(&x) != AppliedAlias::of(&y));
+        assert!(AppliedAlias::of(&applied(Ty::empty_object())).is_none());
     }
 
     #[test]

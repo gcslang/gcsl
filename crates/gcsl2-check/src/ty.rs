@@ -1760,6 +1760,70 @@ impl Branch {
     }
 }
 
+/// Separate uses of a generic alias expand to fresh records. Within a
+/// walk, the declaration and simple arguments determine the expansion.
+/// Keep the original type alive for the lifetime of the key. In
+/// particular, two substitutions can give the same parameter different
+/// bounds, so its declaration site alone is not enough.
+#[derive(Eq, Hash, PartialEq)]
+pub(crate) struct AppliedAlias {
+    declaration: *const TypeDef,
+    args: Box<[SimpleArgument]>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+enum SimpleArgument {
+    Builtin(std::mem::Discriminant<Ty>),
+    Literal(Literal),
+    Parameter(*const TypeVar),
+    Declared(*const TypeDef),
+}
+
+impl AppliedAlias {
+    pub(crate) fn of(ty: &Ty) -> Option<Self> {
+        let Ty::Named(named) = ty else { return None };
+        if named.args.is_empty()
+            || !matches!(named.def.kind, DefKind::Alias)
+            || !named.def.recursion_checked()
+            || named.def.is_recursive()
+        {
+            return None;
+        }
+        let args = named
+            .args
+            .iter()
+            .map(|arg| {
+                Some(match arg {
+                    Ty::Int
+                    | Ty::Float
+                    | Ty::Bool
+                    | Ty::String
+                    | Ty::None
+                    | Ty::Bytes
+                    | Ty::Range
+                    | Ty::Callable
+                    | Ty::Any
+                    | Ty::Never => SimpleArgument::Builtin(std::mem::discriminant(arg)),
+                    Ty::Literal(value) => SimpleArgument::Literal(value.clone()),
+                    Ty::Var(var) => SimpleArgument::Parameter(Arc::as_ptr(var)),
+                    Ty::Named(inner)
+                        if inner.args.is_empty()
+                            && !inner.def.is_implicit()
+                            && inner.def.recursion_checked() =>
+                    {
+                        SimpleArgument::Declared(Arc::as_ptr(&inner.def))
+                    }
+                    _ => return None,
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            declaration: Arc::as_ptr(&named.def),
+            args,
+        })
+    }
+}
+
 /// Questions about the syntax of a type, without unfolding aliases.
 enum Part<'a> {
     Var(&'a mut dyn FnMut(&Arc<TypeVar>) -> bool),
