@@ -308,6 +308,9 @@ pub struct Body {
     /// Whether the body is a function in an object, whose first input is
     /// the object it is called on.
     method: bool,
+    /// The bundled prelude's iterator pull helper. Kept on the body so
+    /// it follows the code when fragments are linked into another program.
+    iterator_pull: bool,
     /// Whether the body is a lambda that changes its caller's bindings,
     /// whose last input is their values and whose entry gives an object
     /// of its result and their new values.
@@ -436,6 +439,10 @@ impl Body {
     /// the object it is called on.
     pub fn is_method(&self) -> bool {
         self.method
+    }
+
+    pub(crate) fn is_iterator_pull(&self) -> bool {
+        self.iterator_pull
     }
 
     /// Whether the body is a lambda that changes its caller's bindings:
@@ -3102,6 +3109,12 @@ impl ProgramBuilder {
     /// Records the source location of a definition with this body.
     pub fn set_definition(&mut self, body: BodyId, span: Span) {
         self.bodies[body.index()].definition = Some(span);
+    }
+
+    /// Marks the bundled prelude's private `pullNext` definition.
+    #[doc(hidden)]
+    pub fn set_iterator_pull(&mut self, body: BodyId) {
+        self.bodies[body.index()].iterator_pull = true;
     }
 
     /// Records the properties put on the definition with this body.

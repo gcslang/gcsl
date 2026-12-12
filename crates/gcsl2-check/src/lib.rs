@@ -132,9 +132,18 @@ pub struct PreludeFile {
     pub text: &'static str,
     /// Its tree, as [`gcsl2_syntax::prepared::prepare`] writes it, or
     /// nothing if its text did not parse cleanly.
-    prepared: &'static [u8],
+    prepared: &'static Prepared,
     /// What it declares and reads, found from the same tree.
     pub names: PreludeNames,
+}
+
+/// A clean prepared tree has no file-specific diagnostics. Share its
+/// immutable syntax only when this file still has the bundled text.
+#[derive(Debug)]
+struct Prepared {
+    source: &'static str,
+    tree: &'static [u8],
+    parsed: std::sync::OnceLock<Parse>,
 }
 
 /// What a file of the prelude declares and reads, found when `gcsl2` was
@@ -165,25 +174,43 @@ impl PreludeFile {
     /// was built, or, if its text did not parse cleanly, its text parsed,
     /// with the problems found.
     pub fn parse(&self, file: FileId) -> Parse {
-        if self.prepared.is_empty() {
+        if self.prepared.tree.is_empty() || self.text != self.prepared.source {
             gcsl2_syntax::parse(file, self.text)
         } else {
-            gcsl2_syntax::prepared::rebuild(self.text, self.prepared)
+            self.prepared
+                .parsed
+                .get_or_init(|| gcsl2_syntax::prepared::rebuild(self.text, self.prepared.tree))
+                .clone()
         }
+    }
+
+    /// Whether this exact tree came from the bundled file. A host can
+    /// supply a different prelude under the same name.
+    fn owns(&self, parse: &Parse) -> bool {
+        self.prepared
+            .parsed
+            .get()
+            .is_some_and(|tree| std::ptr::eq(&**tree.green(), &**parse.green()))
     }
 }
 
 /// The file `$name` of the prelude, with its tree and its names, all as the
 /// build script wrote them.
 macro_rules! prelude_file {
-    ($name:literal) => {
+    ($name:literal) => {{
+        const SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/prelude/", $name));
+        static PREPARED: Prepared = Prepared {
+            source: SOURCE,
+            tree: include_bytes!(concat!(env!("OUT_DIR"), "/prelude/", $name, ".tree")),
+            parsed: std::sync::OnceLock::new(),
+        };
         PreludeFile {
             name: $name,
-            text: include_str!(concat!(env!("OUT_DIR"), "/prelude/", $name)),
-            prepared: include_bytes!(concat!(env!("OUT_DIR"), "/prelude/", $name, ".tree")),
+            text: SOURCE,
+            prepared: &PREPARED,
             names: include!(concat!(env!("OUT_DIR"), "/prelude/", $name, ".names.rs")),
         }
-    };
+    }};
 }
 
 /// The language's file of the prelude, `prelude.gcsl`: see [`PRELUDE`].
@@ -215,15 +242,26 @@ pub const PRELUDE_LIBRARY: &[PreludeFile] = &[
 #[test]
 fn each_file_of_the_prelude_is_prepared_as_its_text_parses() {
     for prelude in std::iter::once(&PRELUDE_FILE).chain(PRELUDE_LIBRARY) {
-        assert!(!prelude.prepared.is_empty(), "{} is prepared", prelude.name);
-        let file = FileId::from_index(0);
-        let parsed = gcsl2_syntax::parse(file, prelude.text);
-        assert_eq!(
-            prelude.parse(file).green(),
-            parsed.green(),
-            "{}",
+        assert!(
+            !prelude.prepared.tree.is_empty(),
+            "{} is prepared",
             prelude.name
         );
+        let file = FileId::from_index(0);
+        let parsed = gcsl2_syntax::parse(file, prelude.text);
+        let bundled = prelude.parse(file);
+        assert_eq!(bundled.green(), parsed.green(), "{}", prelude.name);
+        assert!(prelude.owns(&bundled));
+        assert!(!prelude.owns(&parsed));
+        assert!(prelude.owns(&prelude.parse(FileId::from_index(1))));
+        let mut changed = *prelude;
+        changed.text = "let =";
+        for index in [1, 2] {
+            let file = FileId::from_index(index);
+            let parse = changed.parse(file);
+            assert!(!prelude.owns(&parse));
+            assert_eq!(parse.diagnostics()[0].primary.span.file, file);
+        }
     }
     let on_disk = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/prelude.gcsl"));
     assert_eq!(
@@ -3274,6 +3312,28 @@ pub(crate) struct PendingBound {
 }
 
 impl Checker<'_> {
+    /// Only the bundled prelude guarantees that pulling an ordinary
+    /// range means `rangeNext`. A custom prelude can supply a different
+    /// helper or declare another iterator implementation in a second file.
+    fn bundled_iterator_pull(&self, def: function::DefId, file: FileId) -> bool {
+        self.prelude.pull_next == Some(def)
+            && self
+                .files
+                .get(&file)
+                .is_some_and(|parse| PRELUDE_FILE.owns(parse))
+            && self.modules.prelude().is_none_or(|unit| {
+                self.modules.unit(unit).files.iter().all(|part| {
+                    if part.file == file {
+                        PRELUDE_FILE.owns(&part.parse)
+                    } else {
+                        PRELUDE_LIBRARY
+                            .iter()
+                            .any(|source| source.owns(&part.parse))
+                    }
+                })
+            })
+    }
+
     /// Declares the prelude, which `parse` holds, in a scope of its own,
     /// inside the one that is open: its types, and its `impl`s.
     fn load_prelude(&mut self, file: FileId, parse: &Parse) {

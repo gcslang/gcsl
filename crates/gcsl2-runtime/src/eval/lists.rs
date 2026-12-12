@@ -295,10 +295,47 @@ impl Machine<'_> {
             }
             Step::Pull { iterator, pull } => {
                 let fails = self.calling_fails(pull);
+                if let Some(list) = self.pull_range(iterator, pull, span, fails) {
+                    self.values.push(Value::List(list));
+                    return;
+                }
                 let call = self.call_given(pull, iterator.clone(), span, fails);
                 self.rest_waits(Task::Pulled(pull.clone(), span), &call, false);
             }
         }
+    }
+
+    /// Only an already computed, unmarked, bounded range can skip the
+    /// bundled iterator dispatch. Open ranges and calls near the depth
+    /// limit keep their normal errors and traces. Advance just once,
+    /// keeping the same recipe for the rest, including its failure flag
+    /// and identity.
+    fn pull_range(
+        &self,
+        iterator: &Lazy,
+        pull: &Function,
+        span: Span,
+        fails: bool,
+    ) -> Option<List> {
+        let value @ (Value::Range(_) | Value::SteppedRange(_)) = iterator.computed()? else {
+            return None;
+        };
+        if self.calls >= super::MAX_CALL_DEPTH / 2
+            || !self.program.body(pull.body()).is_iterator_pull()
+        {
+            return None;
+        }
+        let mut range = value.clone().into_range();
+        range.ends().ok()?;
+        let Some(first) = range.pop() else {
+            return Some(List::new(Vec::new()));
+        };
+        let step = Step::Pull {
+            iterator: Lazy::done(range.into_value()),
+            pull: pull.clone(),
+        };
+        let rest = self.next_rest(step, span, fails);
+        Some(List::one(Lazy::done(Value::Int(first)), Some(rest)))
     }
 
     pub(super) fn pulled(&mut self, pull: Function, span: Span) {

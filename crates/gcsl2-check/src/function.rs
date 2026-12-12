@@ -2759,10 +2759,11 @@ impl Checker<'_> {
                 self.builder.set_host_coercions(body, coercions);
             }
             if let Some(def) = spec.def {
-                self.builder.set_definition(
-                    body,
-                    self.scopes.bindings[self.defs[def.0].binding().0].name_span,
-                );
+                let name = self.scopes.bindings[self.defs[def.0].binding().0].name_span;
+                self.builder.set_definition(body, name);
+                if self.bundled_iterator_pull(def, name.file) {
+                    self.builder.set_iterator_pull(body);
+                }
             }
         }
         self.pop_scope();
