@@ -984,6 +984,9 @@ fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below, calls: usize) ->
     let mut calls_above = 0;
     for mark in marks {
         match mark {
+            // A step above the first need contributes to no helper's
+            // trace or call depth. Often there is no helper at all.
+            Mark::Step(_) if found.is_empty() => {}
             Mark::Step(step) => {
                 calls_above += usize::from(matches!(
                     step,
@@ -1000,8 +1003,15 @@ fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below, calls: usize) ->
     if found.is_empty() {
         return Vec::new();
     }
-    steps.extend(below.steps());
-    let steps: Arc<[TraceStep]> = steps.into();
+    let shared = if steps.is_empty() {
+        below.clone()
+    } else {
+        steps.extend(below.steps());
+        Below {
+            steps: Some(steps.into()),
+            start: 0,
+        }
+    };
     found
         .into_iter()
         .map(|(lazy, prepare, need, start, above)| Needed {
@@ -1010,8 +1020,8 @@ fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below, calls: usize) ->
             need,
             calls: calls + calls_above - above,
             below: Below {
-                steps: Some(steps.clone()),
-                start,
+                steps: shared.steps.clone(),
+                start: shared.start + start,
             },
         })
         .collect()
@@ -2578,10 +2588,9 @@ impl<'p> Machine<'p> {
                         Err((call, ..)) if self.overtaken_on(call).is_some() => {
                             self.take_up_value(lazy, need);
                         }
-                        Err((call, settle, place, pieces)) => {
+                        Err((call, settle, place, found)) => {
                             self.tasks.push(Task::Resume(lazy.clone(), need, self.step));
-                            // The piece followed last is the top of the work.
-                            self.found = pieces.into_iter().rev().flatten().collect();
+                            self.found = found;
                             let steps = self.found.iter().filter_map(Mark::step);
                             let steps = steps.chain(self::steps(&self.tasks));
                             let chain = chain_of(place, steps.chain(self.below.steps()));
@@ -2648,18 +2657,22 @@ impl<'p> Machine<'p> {
     /// A value not suspended may be one this run is computing: taken up,
     /// the work then needs it, and finds a cycle.
     /// Otherwise the call whose result is not given, what settles it, where
-    /// the call is written, and what each piece followed says of where it
-    /// is ([`marks`]), the first followed first.
+    /// the call is written, and the marks of the work, innermost first.
     fn follow(&self, wait: Wait) -> Result<Vec<Lazy>, FollowedTo> {
-        let mut pieces = Vec::new();
+        let mut found = Vec::new();
         let mut passed = Vec::new();
         let waiting = follow_wait(wait, |lazy, work| {
-            pieces.push(marks(&work.tasks).collect::<Vec<_>>());
+            // The piece followed last is the top of the work. Append
+            // each piece bottom first so one reversal orders them all.
+            found.extend(marks(&work.tasks).rev());
             passed.push(lazy.clone());
             true
         });
         match waiting {
-            Some((call, settle, place, _)) => Err((call, settle, place, pieces)),
+            Some((call, settle, place, _)) => {
+                found.reverse();
+                Err((call, settle, place, found))
+            }
             None => Ok(passed),
         }
     }
@@ -4295,16 +4308,11 @@ impl Machine<'_> {
         }
         let mut demands = Demands::new(demands);
         for (step, need, _) in self.awaited(true) {
-            let Err((call, settle, place, pieces)) = self.follow(Wait::Value(step)) else {
+            let Err((call, settle, place, found)) = self.follow(Wait::Value(step)) else {
                 continue;
             };
             demands.add(call, || {
-                // The piece followed last is the top of the work.
-                let steps = pieces
-                    .into_iter()
-                    .rev()
-                    .flatten()
-                    .filter_map(|mark| mark.step());
+                let steps = found.iter().filter_map(Mark::step);
                 let chain = chain_of(place, steps.chain(need.map(TraceStep::Value)));
                 RawDemand {
                     call,
@@ -4978,7 +4986,7 @@ impl Needed {
 
 /// Where a chain of work waiting ends, when it ends at a result not
 /// given: see [`Machine::follow`].
-type FollowedTo = (CallId, Arc<Settle>, Span, Vec<Vec<Mark>>);
+type FollowedTo = (CallId, Arc<Settle>, Span, Vec<Mark>);
 
 /// What a piece of work cut from a strand waits for.
 enum Wait {
@@ -5356,6 +5364,36 @@ fn compare(op: CmpOp, kind: CmpKind, left: &Value, right: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helpers_trace_and_call_depth_start_below_what_it_needs() {
+        use crate::operation::tests::place;
+        let call = |n| TraceStep::Call(place(n));
+        let value = |n| TraceStep::Value(place(n));
+        let want = || Mark::Needed(Lazy::done(Value::None), Need::Look, None);
+        let below = Below {
+            steps: Some(Arc::from([value(10), call(20), value(30)])),
+            start: 1,
+        };
+        let marks = [
+            Mark::Step(call(1)),
+            want(),
+            Mark::Step(call(2)),
+            Mark::Step(value(3)),
+            want(),
+        ];
+        let helpers = needed(marks, &below, 7);
+        let trace = |h: &Needed| h.below.steps().collect::<Vec<_>>();
+        assert_eq!(helpers[0].calls, 8);
+        assert_eq!(trace(&helpers[0]), [call(2), value(3), call(20), value(30)]);
+        assert_eq!(helpers[1].calls, 7);
+        assert_eq!(trace(&helpers[1]), [call(20), value(30)]);
+
+        // The second helper finds another need with no intervening steps.
+        let nested = needed([Mark::Step(call(4)), want()], &helpers[1].below, 7);
+        assert_eq!(nested[0].calls, 7);
+        assert_eq!(trace(&nested[0]), trace(&helpers[1]));
+    }
 
     #[test]
     fn an_alias_keeps_each_read_in_the_failure_trace() {
