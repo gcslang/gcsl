@@ -876,29 +876,6 @@ pub(super) fn converts_to_tuple(program: &Program, coercion: &Coercion) -> bool 
     }
 }
 
-/// The items `from..to` of `list`, which has been reached as far as `to`,
-/// sharing its slots where they are in one part.
-pub(super) fn items_between(list: &List, from: usize, to: usize) -> List {
-    if from >= to {
-        return List::new(Vec::new());
-    }
-    let mut cursor = list.cursor_near(from);
-    let found = cursor.reach(from);
-    debug_assert!(matches!(found, Ok(true)), "the list was reached");
-    let (part, at) = cursor.part();
-    if at + (to - from) <= part.known_len() {
-        return part.known_range(at, at + (to - from), None);
-    }
-    let mut items = Vec::with_capacity(to - from);
-    while items.len() < to - from {
-        match cursor.next() {
-            Next::Item(item) => items.push(item),
-            Next::End | Next::Need(_) => unreachable!("the list was reached as far as `to`"),
-        }
-    }
-    List::new(items)
-}
-
 /// The items of `list` from `from`, which it has been reached as far as,
 /// with the same rest: no rest is made.
 pub(super) fn items_from(list: &List, from: usize) -> List {

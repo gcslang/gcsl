@@ -798,8 +798,8 @@ struct Rest {
     /// computed, so that reading a finished list costs what reading one
     /// whose length was known does.
     whole: OnceLock<List>,
-    /// Only allocated on long seeks or unfinished length checks. Each
-    /// entry points weakly into the chain already held by `cell`.
+    /// Only allocated on long seeks or unfinished length checks. Holds
+    /// weak positions and, for repeated slices, blocks of reached slots.
     index: OnceLock<Box<list_index::Index>>,
 }
 
@@ -1097,6 +1097,9 @@ impl List {
             }
             List::new(items)
         });
+        if let Some(index) = rest.index.get() {
+            index.forget_range();
+        }
         Some(whole.known())
     }
 

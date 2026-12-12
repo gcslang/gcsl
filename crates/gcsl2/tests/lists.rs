@@ -439,6 +439,20 @@ for i in 3..203 {
 }
 
 #[test]
+fn growing_slices_share_reached_slots_without_computing_the_tail_or_unused_items() {
+    let text = numbers(401)
+        + "
+let ys = xs.filter(x => if x == 400 { throw \"past the prefix\" } else { x % 2 == 0 })
+let zs = ys.map(x => if x == 2 { throw \"unused\" } else { x })
+let mut sum = 0
+for i in 2..200 { sum += zs[1..=i][-1] }
+[sum, zs[1..=150].len(), zs[1..=151][149], zs[..=100][100]]";
+    // The filter sees 399 items. The map sees just the 198 distinct
+    // requested slots, even across changes of slice length and start.
+    assert_eq!(counted(&text), ("[39798, 150, 300, 200]".into(), 597));
+}
+
+#[test]
 fn repeated_short_views_follow_an_advancing_iterator_without_forcing_its_tail() {
     let text = numbers(401)
         + "

@@ -3526,7 +3526,7 @@ impl<'p> Machine<'p> {
                                 .to_i64()
                                 .and_then(|end| usize::try_from(end).ok())
                                 .expect("a bound from the end reaches the end");
-                            lists::items_between(list, start, end + usize::from(range.inclusive))
+                            list.reached_slice(start, end + usize::from(range.inclusive))
                         }
                     }));
                 }
