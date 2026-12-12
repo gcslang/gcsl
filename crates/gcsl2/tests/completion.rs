@@ -891,6 +891,26 @@ fn string_arguments_come_from_the_parameter_type_even_in_open_unions() {
 }
 
 #[test]
+fn string_choices_keep_the_first_spelling_through_shared_aliases() {
+    let mut source = String::from(
+        "type Flavor<T> = \"strict\" | T | String\n\
+         type Left0 = Flavor<\"red\"> | Flavor<\"blue\">\n\
+         type Right0 = Flavor<\"red\"> | Flavor<\"green\">\n",
+    );
+    for i in 1..=14 {
+        let prev = i - 1;
+        source.push_str(&format!(
+            "type Left{i} = Left{prev} | Right{prev}\ntype Right{i} = Right{prev} | Left{prev}\n"
+        ));
+    }
+    source.push_str("fn compile(mode: Left14): Int { 1 }\nresult = compile(\"‸red\")");
+    let asked = one(&source);
+    let found = asked.completions();
+    let literals: Vec<_> = found.candidates.iter().map(|c| &*c.name).collect();
+    assert_eq!(literals, ["\"strict\"", "\"red\"", "\"blue\"", "\"green\""]);
+}
+
+#[test]
 fn accepting_a_string_choice_replaces_the_existing_argument() {
     for (arg, expected) in [
         ("‸\"old\"", "\"test\""),

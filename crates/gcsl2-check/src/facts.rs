@@ -3754,7 +3754,9 @@ impl Texts {
         let mut choices = Vec::new();
         for (index, param) in function.params.iter().enumerate() {
             let mut seen = std::collections::HashSet::new();
-            for member in param.ty.members().iter() {
+            // Only the first occurrence of each string contributes a
+            // choice. A second visit to the same alias cannot add one.
+            for member in param.ty.test_members().iter() {
                 if let Ty::Literal(crate::ty::Literal::String(text)) = member
                     && seen.insert(text)
                 {
