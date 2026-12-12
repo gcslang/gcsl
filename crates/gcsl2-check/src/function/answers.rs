@@ -3,7 +3,6 @@
 //! in completion order only when the program needs them. An answer can
 //! also contain code checked in place, which must be available to callers.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::{DefBody, DefId, DefState, Dependency, MAX_NESTED_DEFINITIONS};
@@ -76,10 +75,8 @@ impl Checker<'_> {
         enum Work {
             Visit(Dependency),
             Finish(DefId, Arc<CheckedDefinition>),
-            Install(DefId, Arc<CheckedDefinition>),
         }
         let caller = self.answering && self.answering_unit.is_none();
-        let mut visited = HashSet::new();
         let mut pending = Vec::new();
         for &other in root.dependencies(caller) {
             if !matches!(self.defs[other.id.0].state, DefState::Unchecked) {
@@ -96,13 +93,6 @@ impl Checker<'_> {
                         self.finish_answer(id, &answer);
                         continue;
                     }
-                    Work::Install(id, answer) => {
-                        if matches!(self.defs[id.0].state, DefState::Unchecked) {
-                            self.install_answer(id, &answer);
-                            self.finish_answer(id, &answer);
-                        }
-                        continue;
-                    }
                 };
                 let id = dep.id;
                 if !matches!(self.defs[id.0].state, DefState::Unchecked) {
@@ -112,23 +102,17 @@ impl Checker<'_> {
                     self.ensure_checked(id, None);
                     continue;
                 }
-                // Custom answer providers can supply a cycle even when
-                // the ordinary engine would answer the group together.
-                if dep.deferred && !visited.insert(id) {
-                    continue;
-                }
                 let Some(answer) = self.answer_for(id) else {
                     if !self.stopped {
                         self.check_definition(id);
                     }
                     continue;
                 };
-                if !caller && dep.deferred && answer.defer {
-                    pending.push(Work::Install(id, answer.clone()));
-                } else {
-                    self.install_answer(id, &answer);
-                    pending.push(Work::Finish(id, answer.clone()));
-                }
+                // Publish before descending. Even a dependency checked
+                // in place can call back into this definition. An explicit
+                // finish step keeps diagnostics and facts in postorder.
+                self.install_answer(id, &answer);
+                pending.push(Work::Finish(id, answer.clone()));
                 pending.extend(
                     answer
                         .dependencies(caller)
@@ -219,6 +203,7 @@ mod tests {
     use crate::{
         Answers, Declared, FileId, Modules, PRELUDE_FILE, ProgramAnswers, Unit, UnitFile, UnitId,
     };
+    use std::collections::HashSet;
 
     fn answer_fixture(source: &str) -> (Arc<Declared>, UnitId, FileId) {
         let file = FileId::from_index(0);
@@ -308,10 +293,18 @@ mod tests {
                 .unwrap();
             answers.definitions.insert(id, Arc::new(answer));
         }
-        let provider = OncePerDefinition {
+        let mut provider = OncePerDefinition {
             asked: Default::default(),
             answers,
         };
+        let checked = declared.check_program(unit, file, Some(&provider));
+        assert_eq!(provider.asked.borrow().len(), 3);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        assert!(checked.program.is_some());
+
+        // Checking b in place also reads a, while a's replay is pending.
+        provider.asked.get_mut().clear();
+        provider.answers.definitions.remove(&ids[2]);
         let checked = declared.check_program(unit, file, Some(&provider));
         assert_eq!(provider.asked.borrow().len(), 3);
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
