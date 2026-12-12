@@ -323,12 +323,8 @@ impl Analysis {
                 self.tables.record_strings(call.span, strings.clone());
             }
             let symbol = self
-                .occurrences(call.callee.file)
-                .binary_search_by_key(&SpanKey::of(call.callee), |occurrence| {
-                    SpanKey::of(occurrence.span)
-                })
-                .ok()
-                .map(|index| self.occurrences(call.callee.file)[index].symbol);
+                .occurrence(call.callee)
+                .map(|occurrence| occurrence.symbol);
             // The defaults a call's type does not hold, from the signature
             // of the symbol it calls.
             let signature = match symbol {
@@ -368,6 +364,18 @@ impl Analysis {
     /// starts: for highlighting and semantic colouring.
     pub fn occurrences(&self, file: FileId) -> &[Occurrence] {
         self.occurrences.get(&file).map_or(&[], Vec::as_slice)
+    }
+
+    /// The primary occurrence at exactly this span. A cursor query can
+    /// choose between adjacent names, but a recorded name identifies one.
+    fn occurrence(&self, span: Span) -> Option<&Occurrence> {
+        let occurrences = self.occurrences(span.file);
+        let index = occurrences
+            .binary_search_by_key(&SpanKey::of(span), |occurrence| {
+                SpanKey::of(occurrence.span)
+            })
+            .ok()?;
+        Some(&occurrences[index])
     }
 
     /// The occurrence at `offset` in `file`: the one whose name holds it,
@@ -486,10 +494,7 @@ impl Analysis {
             .find(|(at, _)| at.range == span.range)
             .map(|(_, ty)| ty)
             .or_else(|| {
-                let occurrence = self
-                    .occurrences(span.file)
-                    .iter()
-                    .find(|occurrence| occurrence.span == span)?;
+                let occurrence = self.occurrence(span)?;
                 (occurrence.access == Access::Declaration)
                     .then(|| self.symbol(occurrence.symbol).ty.as_ref())
                     .flatten()
@@ -1135,20 +1140,27 @@ fn documentation(text: &str, span: Span, name: &str) -> Option<String> {
     {
         return None;
     }
-    let start = usize::from(span.range.start()).min(text.len());
-    let line_start = text[..start].rfind('\n').map_or(0, |at| at + 1);
-    let prefix = &text[line_start..start];
-    let words = |text: &str| text.chars().all(|c| c.is_alphabetic() || c.is_whitespace());
-    let provider = prefix.split_once('"').is_some_and(|(before, quoted)| {
-        before.split_whitespace().last() == Some("extern")
-            && words(before)
-            && quoted.split_once('"').is_some_and(|(provider, after)| {
-                matches!(provider, "host" | "builtin") && words(after)
-            })
-    });
-    if !words(prefix) && !provider {
+    // Search back only as far as the first punctuation. A wide object
+    // on a line can have thousands of fields, none of which should scan
+    // all the fields before it to find the start of the line.
+    let prefix = &text[..usize::from(span.range.start())];
+    let before_words =
+        |s: &str| s.rfind(|c: char| c == '\n' || !(c.is_alphabetic() || c.is_whitespace()));
+    let mut boundary = before_words(prefix)?;
+    if prefix.as_bytes()[boundary] == b'"' {
+        // A quoted provider is the one exception to the words-only rule.
+        let before = prefix[..boundary]
+            .strip_suffix("\"host")
+            .or_else(|| prefix[..boundary].strip_suffix("\"builtin"))?;
+        boundary = before_words(before)?;
+        if before[boundary..].split_whitespace().next_back() != Some("extern") {
+            return None;
+        }
+    }
+    if prefix.as_bytes()[boundary] != b'\n' {
         return None;
     }
+    let line_start = boundary + 1;
     let mut lines = Vec::new();
     for line in text[..line_start].lines().rev() {
         let line = line.trim();

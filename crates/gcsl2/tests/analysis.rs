@@ -285,6 +285,36 @@ fn outer(): Int { x + 1 }
 }
 
 #[test]
+fn a_comment_above_a_wide_record_only_documents_the_binding() {
+    let fields = (0..256)
+        .map(|i| format!("field{i} = {i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let a = one(&format!(
+        "# Package metadata.\r\npackage = {{ {fields} }}\r\n"
+    ));
+    let package = a.symbol(MOD, "package =", "package");
+    assert_eq!(
+        a.analysis.symbol(package).documentation.as_deref(),
+        Some("Package metadata.")
+    );
+    for i in 0..256 {
+        let name = format!("field{i}");
+        let span = a.find(MOD, &format!("{name} = {i}"), &name);
+        let field = a
+            .analysis
+            .occurrence_at(span.file, span.range.start())
+            .unwrap();
+        let symbol = a.analysis.symbol(field.symbol);
+        assert_eq!(symbol.documentation, None);
+        assert_eq!(
+            a.analysis.type_at(span).unwrap().full.as_ref(),
+            i.to_string()
+        );
+    }
+}
+
+#[test]
 fn a_primitive_has_the_facts_of_a_function() {
     let a = one(r#"# Counts code points in text.
 extern "builtin" fn stringLength(text: String): Int
