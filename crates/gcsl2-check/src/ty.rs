@@ -884,8 +884,10 @@ pub struct ObjectTy {
 struct NameIndex(Option<Arc<OnceLock<Box<[usize]>>>>);
 
 impl NameIndex {
+    const MIN_FIELDS: usize = 32;
+
     fn new(len: usize) -> Self {
-        Self((len >= 32).then(|| Arc::new(OnceLock::new())))
+        Self((len >= Self::MIN_FIELDS).then(|| Arc::new(OnceLock::new())))
     }
 
     /// The first matching entry, including when an unfinished program
@@ -972,9 +974,24 @@ fn merge_origins<'a>(mut sources: impl Iterator<Item = &'a Origins>) -> Option<O
         .iter()
         .map(|(name, places)| (name, places, None))
         .collect();
+    // These positions grow as new names appear, unlike the index of a
+    // finished object. Keep the first position even for duplicate fields.
+    let mut positions = HashMap::new();
     for source in rest {
         for (name, places) in source.iter() {
-            match merged.iter_mut().find(|(field, ..)| *field == name) {
+            let entry = if merged.len() < NameIndex::MIN_FIELDS {
+                merged.iter_mut().find(|(field, ..)| *field == name)
+            } else {
+                if positions.is_empty() {
+                    positions.reserve(merged.len());
+                    for (i, &(field, ..)) in merged.iter().enumerate() {
+                        positions.entry(field).or_insert(i);
+                    }
+                }
+                let i = *positions.entry(name).or_insert(merged.len());
+                merged.get_mut(i)
+            };
+            match entry {
                 Some((_, known, extra)) => {
                     if !Arc::ptr_eq(known, places) {
                         extra
@@ -3548,6 +3565,35 @@ mod tests {
         assert!(Arc::ptr_eq(&all[0].1, &shared));
         assert_eq!(all[1].1, keys(&["a", "b", "c"]));
         assert_eq!(all[2].1, keys(&["f"]));
+    }
+
+    #[test]
+    fn merging_origins_indexes_new_names_and_keeps_the_first_duplicate() {
+        use crate::facts::SymbolKey;
+        let place =
+            |name: &str| -> Arc<[SymbolKey]> { Arc::from([SymbolKey::BuiltIn(name.into())]) };
+        let first: Origins = Arc::from([
+            ("x".into(), place("first")),
+            ("x".into(), place("shadowed")),
+        ]);
+        let added: Origins = (0..64)
+            .map(|i| (format!("f{i}").into(), place("source")))
+            .collect();
+        let mut later: Vec<_> = added
+            .iter()
+            .rev()
+            .map(|(name, _)| (name.clone(), place("later")))
+            .collect();
+        later.push(("x".into(), place("later")));
+        let later: Origins = later.into();
+        let all = merge_origins([&first, &added, &later].into_iter()).unwrap();
+        assert_eq!(all.len(), 66);
+        assert_eq!(all[0].1.len(), 2);
+        assert!(Arc::ptr_eq(&all[1].1, &first[1].1));
+        for (i, (name, places)) in all[2..].iter().enumerate() {
+            assert_eq!(name, &added[i].0);
+            assert_eq!(places.len(), 2);
+        }
     }
 
     #[test]
