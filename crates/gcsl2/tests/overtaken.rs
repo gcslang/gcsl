@@ -299,6 +299,13 @@ fn a_request_that_takes_up_the_files_work_numbers_its_calls_on_the_files_line() 
     // file's main line, so that `write(0)`'s failure overtakes it, whichever
     // request is told, and whether or not the first is still there.
     let text = "write(0)\nif read() > 0 { write(1) }\n1";
+    take_up_after_read(text);
+    // When the try is part of the suspended work, its pending steps
+    // outlive the first request and still fail into that same handler.
+    take_up_after_read(&format!("try {{ {text} }} catch 7"));
+}
+
+fn take_up_after_read(text: &str) {
     for abandoned in [false, true] {
         let calls = Calls::default();
         let program = load(text, First::Fails, Some(calls.clone()));

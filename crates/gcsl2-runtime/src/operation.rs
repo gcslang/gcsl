@@ -1315,6 +1315,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn leaving_a_try_releases_the_ordered_steps_it_ran_ahead_of() {
+        for abort in [false, true] {
+            let mut builder = ProgramBuilder::new();
+            let write = declare(
+                &mut builder,
+                "write",
+                true,
+                vec![RtType::Int],
+                RtType::Int,
+                vec![],
+            );
+            let root = try_catch(
+                &mut builder,
+                |builder| {
+                    let write = SlotRef { up: 1, slot: write };
+                    let arg = int(builder, 1);
+                    let first = call(builder, write, &[arg], 10);
+                    let step = builder.slot(first);
+                    let load = builder.add(NodeKind::Load(SlotRef::local(step)), place(10));
+                    let tail = if abort {
+                        let stop = string(builder, "stop");
+                        builder.add(NodeKind::Abort(stop), place(20))
+                    } else {
+                        let arg = int(builder, 2);
+                        call(builder, write, &[arg], 20)
+                    };
+                    builder.add(NodeKind::Guarded(vec![load, tail]), place(0))
+                },
+                0,
+            );
+            let activations = Arc::new(Mutex::new(Vec::new()));
+            let called = activations.clone();
+            let host = Host::new(vec![vec![Need::Lazy]], move |call| {
+                let context = call.args()[0].0.context().as_ref().expect("inside a try");
+                called.lock().unwrap().push(Arc::downgrade(context));
+                RawAnswer::Value(Value::from(1))
+            });
+            let graph = Arc::new(Graph::with_operations(
+                builder.finish(root),
+                Deferred::new(host),
+            ));
+            let mut run = Run::new(graph);
+            match run.step() {
+                RunStop::Finished(Err(error)) if abort => assert!(error.is_abort()),
+                RunStop::Waiting(_) if !abort => {}
+                _ => panic!("expected to run ahead of the pending write"),
+            }
+            drop(run);
+            let activations = activations.lock().unwrap();
+            assert_eq!(activations.len(), if abort { 1 } else { 2 });
+            assert!(
+                activations.iter().all(|weak| weak.upgrade().is_none()),
+                "retained try after abort={abort}"
+            );
+        }
+    }
+
+    #[test]
     fn an_unordered_answer_releases_its_arguments() {
         let mut builder = ProgramBuilder::new();
         declare(

@@ -500,6 +500,9 @@ enum Task {
 struct TryFrame {
     /// The run of its body, which code it runs runs in.
     activation: Arc<Activation>,
+    /// Ordered steps to await before finishing. These belong to the
+    /// frame, including when it moves into suspended work.
+    steps: Arc<crate::lazy::Steps>,
     /// The `try` node.
     id: NodeId,
     /// How many values, environments and calls there were when it began,
@@ -732,10 +735,8 @@ impl Strand {
                 | Task::CompleteLazy(value)
                 | Task::Prepare(value, _) => values.push(value.clone()),
                 Task::EndEntry(steps) => steps.dependencies(values),
-                Task::TryEnd(frame) => frame.activation.steps().dependencies(values),
-                Task::Unwinding(unwinding) => {
-                    unwinding.frame.activation.steps().dependencies(values)
-                }
+                Task::TryEnd(frame) => frame.steps.dependencies(values),
+                Task::Unwinding(unwinding) => unwinding.frame.steps.dependencies(values),
                 Task::CallFromHost(args, _) => {
                     values.extend(args.iter().map(|(arg, _)| arg.clone()))
                 }
@@ -1344,7 +1345,7 @@ impl<'p> Machine<'p> {
                     // of them failing is the failure it catches: it waits
                     // for them first. An abort waits for nothing.
                     if !error.is_abort() {
-                        let steps = frame.activation.steps().take();
+                        let steps = frame.steps.take();
                         if !steps.is_empty() {
                             let context = context.clone();
                             let unwinding = Unwinding {
@@ -1414,7 +1415,7 @@ impl<'p> Machine<'p> {
     /// Finishes the `try` of `frame`, whose task has been taken, once it has
     /// no steps set aside to wait for; otherwise waits for those first.
     fn end_try(&mut self, frame: Box<TryFrame>) {
-        let steps = frame.activation.steps().take();
+        let steps = frame.steps.take();
         if steps.is_empty() {
             frame.activation.finish();
             self.context = frame.activation.parent().clone();
@@ -3059,11 +3060,13 @@ impl<'p> Machine<'p> {
         };
         let outer = captured(node.body);
         let catch_outer = node.catch.map(captured).unwrap_or_default();
-        let activation = Activation::start(self.context.clone());
+        let steps = Arc::default();
+        let activation = Activation::start(self.context.clone(), &steps);
         let context = Some(activation.clone());
         let (_, env) = run(program, fragment, node.body, Vec::new(), &outer, &context);
         self.tasks.push(Task::TryEnd(Box::new(TryFrame {
             activation: activation.clone(),
+            steps,
             id,
             values: self.values.len(),
             envs: self.envs.len(),
@@ -4149,8 +4152,8 @@ impl Machine<'_> {
             _ => top,
         };
         self.values.push(Value::None);
-        match catcher(step.context()).cloned() {
-            Some(activation) => activation.steps().push(step, need),
+        match catcher(step.context()).and_then(|activation| activation.steps()) {
+            Some(steps) => steps.push(step, need),
             None => {
                 if let Some(entry) = entry {
                     entry.push(step, need);
@@ -4208,13 +4211,17 @@ impl Machine<'_> {
         let mut awaited = Vec::new();
         for awaiter in awaiters {
             let steps = match &awaiter {
-                Awaiter::Run => self.line.steps(),
-                Awaiter::Entry(steps) => steps,
-                Awaiter::Try(activation) => activation.steps(),
+                Awaiter::Run => self.line.steps().peek(),
+                Awaiter::Entry(steps) => steps.peek(),
+                Awaiter::Try(activation) => {
+                    let Some(steps) = activation.steps() else {
+                        continue;
+                    };
+                    steps.peek()
+                }
             };
             awaited.extend(
                 steps
-                    .peek()
                     .into_iter()
                     .map(|(step, need)| (step, need, awaiter.clone())),
             );
@@ -4339,14 +4346,8 @@ impl Machine<'_> {
                         line.received(number, true);
                     }
                 }
-                Task::TryEnd(frame) => {
-                    frame.activation.finish();
-                    drop(frame.activation.steps().take());
-                }
-                Task::Unwinding(unwinding) => {
-                    unwinding.frame.activation.finish();
-                    drop(unwinding.frame.activation.steps().take());
-                }
+                Task::TryEnd(frame) => frame.activation.finish(),
+                Task::Unwinding(unwinding) => unwinding.frame.activation.finish(),
                 Task::EndEntry(entry) => {
                     drop(entry.take());
                     self.entry = Weak::new();

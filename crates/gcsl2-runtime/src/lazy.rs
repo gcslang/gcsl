@@ -91,9 +91,10 @@ pub(crate) struct Activation {
     parent: Context,
     /// Whether the `try` is still running, so that it can catch.
     active: AtomicBool,
-    /// The steps of ordered code it catches the failures of that were set
-    /// aside, which it waits for before it finishes.
-    steps: Steps,
+    /// The running frame owns its outstanding steps. Each step may keep
+    /// this activation alive, even after an abort or an abandoned run.
+    /// A strong reference here would keep them all alive in a cycle.
+    steps: Weak<Steps>,
     /// The call of the library from the author's code it is a run of, if
     /// it is one.
     entered: Option<TraceStep>,
@@ -152,11 +153,11 @@ pub(crate) type Context = Option<Arc<Activation>>;
 
 impl Activation {
     /// A run of a `try`'s body that the code running in `parent` starts.
-    pub(crate) fn start(parent: Context) -> Arc<Self> {
+    pub(crate) fn start(parent: Context, steps: &Arc<Steps>) -> Arc<Self> {
         Arc::new(Self {
             parent,
             active: AtomicBool::new(true),
-            steps: Steps::default(),
+            steps: Arc::downgrade(steps),
             entered: None,
         })
     }
@@ -171,7 +172,7 @@ impl Activation {
         Arc::new(Self {
             parent,
             active: AtomicBool::new(false),
-            steps: Steps::default(),
+            steps: Weak::new(),
             entered: Some(call),
         })
     }
@@ -181,9 +182,9 @@ impl Activation {
         &self.parent
     }
 
-    /// The steps it waits for before it finishes.
-    pub(crate) fn steps(&self) -> &Steps {
-        &self.steps
+    /// The steps it waits for, while its frame still owns them.
+    pub(crate) fn steps(&self) -> Option<Arc<Steps>> {
+        self.steps.upgrade()
     }
 
     /// Records that the `try` has finished, so that it catches nothing
