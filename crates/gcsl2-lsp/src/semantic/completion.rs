@@ -143,12 +143,25 @@ enum Offer<'a> {
 fn quality(name: &str, query: &str, folded: &str) -> Option<u8> {
     if name == query {
         Some(0)
-    } else if name.starts_with(query) {
+    } else if query.is_empty() || name.starts_with(query) {
         Some(1)
-    } else if name.to_lowercase().starts_with(folded) {
+    } else if starts_with_folded(name, folded) {
         Some(2)
     } else {
         None
+    }
+}
+
+// Avoid allocating a lowercase copy of each rejected ASCII spelling.
+// For Unicode, lowercasing can change the byte length or depend on
+// neighboring letters. Keep using the whole spelling in that case.
+fn starts_with_folded(name: &str, folded: &str) -> bool {
+    if name.is_ascii() {
+        name.as_bytes()
+            .get(..folded.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(folded.as_bytes()))
+    } else {
+        name.to_lowercase().starts_with(folded)
     }
 }
 
@@ -318,3 +331,45 @@ const KEYWORDS: &[Keyword] = &[
     Keyword::word("try"),
     Keyword::word("typeof"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::quality;
+
+    #[test]
+    fn prefix_ranks_match_whole_name_lowercasing() {
+        for name in [
+            "", "lib", "Lib-ssl", "LIB", "kernel", "München", "İzmir", "ΟΣ", "🙂",
+        ] {
+            for query in [
+                "",
+                "L",
+                "lib",
+                "LIB",
+                "lib-ssl64",
+                "K",
+                "MÜ",
+                "i",
+                "İ",
+                "ος",
+                "🙂",
+            ] {
+                let folded = query.to_lowercase();
+                let expected = if name == query {
+                    Some(0)
+                } else if name.starts_with(query) {
+                    Some(1)
+                } else if name.to_lowercase().starts_with(&folded) {
+                    Some(2)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    quality(name, query, &folded),
+                    expected,
+                    "{name:?} {query:?}"
+                );
+            }
+        }
+    }
+}
