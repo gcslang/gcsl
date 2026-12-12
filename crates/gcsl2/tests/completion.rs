@@ -1175,6 +1175,39 @@ v = o.‸",
 }
 
 #[test]
+fn a_record_union_distinguishes_fields_hidden_methods_and_partial_fields() {
+    let rows = (0..32)
+        .map(|n| {
+            let extra = if n % 2 == 0 { "; mixed = 9" } else { "" };
+            format!(
+                "{{ size = {}; tag = {}; metadata = i{extra} }}",
+                n / 8,
+                n % 8
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let found = one(&format!(
+        "impl {{ [Any]: Any }} {{
+            fn size(): Int {{ 1 }}
+            fn mixed(): Int {{ 2 }}
+            fn label(): Int {{ 3 }}
+        }}
+        let i: Int = 0
+        let rows = [{rows}]
+        value = rows[i].‸"
+    ))
+    .completions();
+    let size = named(&found, "size");
+    assert_eq!(size.role, Some(Role::Field));
+    assert_eq!(size.hides.as_deref(), Some("Object.size"));
+    assert_eq!(size.ty.as_ref().map(|ty| &*ty.full), Some("0 | 1 | 2 | 3"));
+    assert_eq!(named(&found, "label").role, Some(Role::Method));
+    assert_eq!(named(&found, "metadata").role, Some(Role::Field));
+    assert!(!offers(&found, "mixed"));
+}
+
+#[test]
 fn static_functions_after_a_type() {
     let asked = one("type Version = distinct String
 impl Version {

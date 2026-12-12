@@ -56,6 +56,8 @@
 //! union, so the call checks that the argument is of the type of the
 //! method it found, and fails if it is not.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -452,15 +454,55 @@ fn is_every_object(object: &crate::ty::ObjectTy) -> bool {
         && matches!(object.rests(), [(Ty::Any, Ty::Any)])
 }
 
-/// Which of the types a value of type `ty` can be name the field `name`:
-/// list it, or spread a type parameter whose bound does. A type for other
+/// The facts shared by all method lookups on one type. A plain field
+/// read that doesn't collide with a method needs neither. The search
+/// lives only as long as one lookup or listing in the current scope.
+pub(crate) struct MethodReceiver<'a> {
+    ty: &'a Ty,
+    members: OnceCell<Vec<Ty>>,
+    restrict: OnceCell<bool>,
+}
+
+impl<'a> MethodReceiver<'a> {
+    pub(crate) fn new(ty: &'a Ty) -> Self {
+        Self {
+            ty,
+            members: OnceCell::new(),
+            restrict: OnceCell::new(),
+        }
+    }
+
+    fn members(&self) -> &[Ty] {
+        self.members.get_or_init(|| receiver_members(self.ty))
+    }
+
+    fn restrict_visibility(&self) -> bool {
+        *self.restrict.get_or_init(|| !found_by_value(self.ty))
+    }
+}
+
+/// Which receiver types name the field `name`, either directly or by
+/// spreading a type parameter whose bound does. A type for other
 /// fields, as in `{ [String]: Int }`, names none. A distinct type or an
 /// enum's member names what its payload names, and a type parameter what
 /// its bound names.
-fn naming(ty: &Ty, name: &str) -> Naming {
+fn naming(receiver: &MethodReceiver<'_>, name: &str) -> Naming {
+    let members = receiver.members();
+    // A union of ordinary records usually has this field everywhere or
+    // nowhere. Avoid constructing both halves unless a field is mixed.
+    if let Some(Ty::Object(first)) = members.first()
+        && first.spreads().is_empty()
+    {
+        let present = first.field(name).is_some();
+        if members[1..].iter().all(|member| {
+            matches!(member, Ty::Object(row) if row.spreads().is_empty() && row.field(name).is_some() == present)
+        }) {
+            return if present { Naming::All } else { Naming::None };
+        }
+    }
     let mut named: Vec<Ty> = Vec::new();
     let mut lacking: Vec<Ty> = Vec::new();
-    for member in receiver_members(ty) {
+    for member in members {
         let operational = member.operational();
         let names = |each: &Ty| matches!(each, Ty::Object(object) if object.lookup(name).is_some());
         let members = operational.members();
@@ -472,7 +514,7 @@ fn naming(ty: &Ty, name: &str) -> Naming {
             continue;
         }
         if parts.iter().all(|each| names(each)) {
-            named.push(member);
+            named.push(member.clone());
         } else if parts.iter().any(|each| names(each)) {
             for part in parts {
                 if names(part) {
@@ -482,7 +524,7 @@ fn naming(ty: &Ty, name: &str) -> Naming {
                 }
             }
         } else {
-            lacking.push(member);
+            lacking.push(member.clone());
         }
     }
     match (named.is_empty(), lacking.is_empty()) {
@@ -1474,8 +1516,9 @@ impl Checker<'_> {
             if info.prelude || info.broken || info.trait_def.is_some() || !info.kind.is_written() {
                 continue;
             }
+            let receiver = MethodReceiver::new(&info.bounded);
             for method in info.methods.iter().filter(|method| !method.is_static) {
-                if let Naming::All = naming(&info.bounded, &method.name) {
+                if let Naming::All = naming(&receiver, &method.name) {
                     found.push((method.name.clone(), method.span, info.ty.clone()));
                 }
             }
@@ -1518,8 +1561,9 @@ impl Checker<'_> {
             .map(|member| member.name.clone())
             .collect();
         let family_shown = shown_name(&family.name);
+        let receiver = MethodReceiver::new(payload);
         for name in names {
-            if let Naming::All = naming(payload, &name) {
+            if let Naming::All = naming(&receiver, &name) {
                 self.report(
                     Diagnostic::warning(
                         format!(
@@ -2261,10 +2305,19 @@ impl Checker<'_> {
         name: &str,
         allowed: &dyn Fn(&ImplInfo) -> bool,
     ) -> Lookup {
+        self.find_methods_on(&MethodReceiver::new(ty), name, allowed)
+    }
+
+    pub(crate) fn find_methods_on(
+        &self,
+        receiver: &MethodReceiver<'_>,
+        name: &str,
+        allowed: &dyn Fn(&ImplInfo) -> bool,
+    ) -> Lookup {
         let (Some(all), Some(index)) = (self.methods.get(name), self.method_index.get(name)) else {
             return Lookup::None;
         };
-        let restrict = !found_by_value(ty);
+        let restrict = receiver.restrict_visibility();
         let passes = |place: &usize| {
             let info = &self.impls[all[*place].index];
             !info.broken && (!restrict || self.visible(info)) && allowed(info)
@@ -2272,15 +2325,16 @@ impl Checker<'_> {
         let mut chosen: Vec<Candidate> = Vec::new();
         let mut lacking: Vec<Ty> = Vec::new();
         let mut any = false;
-        for member in receiver_members(ty) {
+        for member in receiver.members() {
             // Only the `impl`s whose types the member can fit, as far as
             // their declarations tell.
-            let places = match reached(&member) {
-                Some(ids) => merged(
+            let places: Cow<'_, [usize]> = match reached(member) {
+                Some(ids) if ids.is_empty() => Cow::Borrowed(&index.others),
+                Some(ids) => Cow::Owned(merged(
                     std::iter::once(&index.others)
                         .chain(ids.iter().filter_map(|id| index.by_declaration.get(id))),
-                ),
-                None => (0..all.len()).collect(),
+                )),
+                None => Cow::Owned((0..all.len()).collect()),
             };
             let covering: Vec<Candidate> = places
                 .iter()
@@ -2288,7 +2342,7 @@ impl Checker<'_> {
                 .map(|place| all[*place])
                 .filter(|candidate| member.fits(&self.impls[candidate.index].bounded))
                 .collect();
-            let inside: Vec<Candidate> = match &member {
+            let inside: Vec<Candidate> = match member {
                 Ty::Named(named) if matches!(named.def.kind, DefKind::Enum { .. }) => merged(
                     std::iter::once(&index.fitting_any).chain(index.fitting.get(named.def.id())),
                 )
@@ -2297,19 +2351,19 @@ impl Checker<'_> {
                 .map(|place| all[*place])
                 .filter(|candidate| {
                     let bounded = &self.impls[candidate.index].bounded;
-                    bounded.fits(&member) && !member.fits(bounded)
+                    bounded.fits(member) && !member.fits(bounded)
                 })
                 .collect(),
                 _ => Vec::new(),
             };
             match self.most_specific(&covering) {
-                Err((a, b)) => return Lookup::Ambiguous(member, a, b),
+                Err((a, b)) => return Lookup::Ambiguous(member.clone(), a, b),
                 Ok(best) if !best.is_empty() => {
                     any = true;
                     chosen.extend(best);
                 }
                 Ok(_) => {
-                    if inside.is_empty() || !self.enum_has_method(&member, name) {
+                    if inside.is_empty() || !self.enum_has_method(member, name) {
                         lacking.push(member.clone());
                     } else {
                         any = true;
@@ -3529,6 +3583,17 @@ impl Checker<'_> {
     /// [`member`](Self::member) acts on it, and listing a type's members
     /// asks it of each name, so that the two agree.
     pub(crate) fn member_kind(&self, ty: &Ty, name: &str, span: Span) -> MemberKind {
+        self.member_kind_on(&MethodReceiver::new(ty), name, span)
+    }
+
+    /// The same lookup, reusing the receiver when listing many names.
+    pub(crate) fn member_kind_on(
+        &self,
+        receiver: &MethodReceiver<'_>,
+        name: &str,
+        span: Span,
+    ) -> MemberKind {
+        let ty = receiver.ty;
         if let Ty::Exact(inner) = ty {
             if let Some(member) = self.find_static(inner, name, span) {
                 return member;
@@ -3550,7 +3615,7 @@ impl Checker<'_> {
         // added to a type never takes a field away. Only a method can
         // share a field's name, so with none, nothing need be asked.
         if self.methods.contains_key(name) && self.receiver_trait(ty).is_none() {
-            match naming(ty, name) {
+            match naming(receiver, name) {
                 Naming::All => return MemberKind::Field,
                 Naming::Some { named, lacking } => {
                     return match self.find_methods(&lacking, name, &|_| true) {
@@ -3561,7 +3626,7 @@ impl Checker<'_> {
                 Naming::None => {}
             }
         }
-        MemberKind::Methods(self.find_methods(ty, name, &|_| true))
+        MemberKind::Methods(self.find_methods_on(receiver, name, &|_| true))
     }
 
     /// The method `name` a value of type `ty` has, as
@@ -5581,8 +5646,7 @@ fn receiver_members(ty: &Ty) -> Vec<Ty> {
     let mut pending = vec![ty.clone()];
     while let Some(ty) = pending.pop() {
         let members = ty.members();
-        // Member completion asks this for each method. Index large
-        // unions once per walk, preserving the first instance
+        // Index large unions once per walk, preserving the first instance
         // and its origins. A later bound can overlap a previous batch
         // and must compare against everything already found.
         let index = found.is_empty() && members.len() >= 16;

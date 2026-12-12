@@ -30,7 +30,7 @@ use crate::facts::{
     CaseFact, CasesFact, MemberFact, MemberFrom, Receiver, Role, SpanKey, SymbolKey, Texts,
 };
 use crate::function::{DefId, Owner};
-use crate::traits::{Lookup, MemberKind};
+use crate::traits::{Lookup, MemberKind, MethodReceiver};
 use crate::ty::{DefKind, FnTy};
 use crate::{Checker, Ty};
 
@@ -299,6 +299,7 @@ impl Checker<'_> {
     /// order its type lists them, then its `static fn`s, if it is a type,
     /// the members of its trait, and its methods, by name.
     pub(crate) fn members_of(&mut self, ty: &Ty, span: Span) -> Vec<MemberFact> {
+        let receiver = MethodReceiver::new(ty);
         let mut found: Vec<MemberFact> = Vec::new();
         // Fields: those of its object types, which a read finds when its
         // type names them, or no method of the name is found.
@@ -324,7 +325,7 @@ impl Checker<'_> {
             .map(|recorder| std::mem::take(&mut recorder.texts))
             .unwrap_or_default();
         for name in &field_names {
-            let hiding = match self.member_kind(ty, name, span) {
+            let hiding = match self.member_kind_on(&receiver, name, span) {
                 MemberKind::Field => true,
                 MemberKind::Methods(Lookup::None) => false,
                 _ => continue,
@@ -337,7 +338,7 @@ impl Checker<'_> {
                 _ => None,
             };
             // The method it hides, as it is reached through a type.
-            let hides = match self.find_methods(ty, name, &|_| true) {
+            let hides = match self.find_methods_on(&receiver, name, &|_| true) {
                 Lookup::Found(candidates) if hiding => {
                     Some(match self.type_reaching(ty, &candidates) {
                         Some(through) => format!("{through}.{}", name::display(name)).into(),
@@ -376,7 +377,7 @@ impl Checker<'_> {
             }
             for (name, types) in optional {
                 if !matches!(
-                    self.member_kind(ty, &name, span),
+                    self.member_kind_on(&receiver, &name, span),
                     MemberKind::Methods(Lookup::None)
                 ) {
                     continue;
@@ -406,7 +407,7 @@ impl Checker<'_> {
         names.sort();
         names.dedup();
         for name in names {
-            let member = match self.member_kind(ty, &name, span) {
+            let member = match self.member_kind_on(&receiver, &name, span) {
                 MemberKind::StaticValue(index, value) => {
                     let info = &self.impls[index];
                     MemberFact {
