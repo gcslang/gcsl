@@ -26,6 +26,9 @@ impl OrderedMethod {
         let param = &mut Arc::make_mut(function).params[self.index];
         if let Ty::Function(f) = &mut param.ty {
             Arc::make_mut(f).ordered = true;
+        } else if let Ty::Function(mut f) = param.ty.subtract(&Ty::None) {
+            Arc::make_mut(&mut f).ordered = true;
+            param.ty = Ty::union([Ty::Function(f), Ty::None]);
         }
     }
 
@@ -34,7 +37,11 @@ impl OrderedMethod {
     pub(super) fn run_in_place(self, function: &mut Arc<FnTy>, states: &mut Vec<StateArg>) {
         let function = Arc::make_mut(function);
         let param = &mut function.params[self.index];
-        if param.escaping {
+        if !param.ty.is_callback() {
+            // first and last also take an explicit none. Optional values
+            // have no callback state, so the helper itself is ordered.
+            function.ordered = true;
+        } else if param.escaping {
             param.escaping = false;
             states.push(StateArg::Unchanged);
         }
@@ -54,20 +61,49 @@ impl Checker<'_> {
         name: &str,
         candidates: impl IntoIterator<Item = DefId>,
     ) {
-        let helper = match name {
+        let mut helper = match name {
             "map" => "mapInOrder",
             "filter" => "filterInOrder",
             "fold" => "foldInOrder",
             "reduce" => "reduceInOrder",
+            "first" => "firstInOrder",
+            "last" => "lastInOrder",
+            "flatMap" => "flatMapInOrder",
+            "takeWhile" => "takeWhileInOrder",
+            "skipWhile" => "skipWhileInOrder",
+            "unique" => "uniqueInOrder",
+            "partition" => "partitionInOrder",
+            "min" => "minInOrder",
+            "max" => "maxInOrder",
+            "sort" => "sortInOrder",
+            "group" => "groupInOrder",
+            "keyed" => "keyedInOrder",
+            "mapValues" => "mapValuesInOrder",
+            "mapKeys" => "mapKeysInOrder",
             _ => return,
         };
         // The name alone gives no guarantee about either the semantics
         // or the calling convention. Never bypass an override.
+        let mut object_filter = None;
         for id in candidates {
             let file = self.defs[id.0].file;
-            if !self.bundled_prelude(file) && !self.bundled_joined(file) {
+            let object = self.bundled_library(file, "objects.gcsl");
+            if name == "filter"
+                && object_filter
+                    .replace(object)
+                    .is_some_and(|prior| prior != object)
+            {
                 return;
             }
+            if !object
+                && !self.bundled_joined(file)
+                && (matches!(name, "min" | "max") || !self.bundled_prelude(file))
+            {
+                return;
+            }
+        }
+        if object_filter == Some(true) {
+            helper = "objectFilterInOrder";
         }
         let index = usize::from(name == "fold");
         self.ordered_methods.insert(
@@ -86,7 +122,9 @@ impl Checker<'_> {
             GivenArg::Param(id) => &self.scopes.bindings[id.0].current.ty,
             GivenArg::Nothing => return false,
         };
-        matches!(ty.unfold(), Ty::Function(f) if f.ordered)
+        ty.members()
+            .iter()
+            .any(|ty| matches!(ty.unfold(), Ty::Function(f) if f.ordered))
     }
 
     pub(super) fn ordered_implementation(

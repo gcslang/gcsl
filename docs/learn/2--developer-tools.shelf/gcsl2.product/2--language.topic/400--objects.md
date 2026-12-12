@@ -456,6 +456,12 @@ types widened.
 `mapValues` checks its function once, with the type of every value, so
 on `{ a: Int; b: String }` it is given an `Int | String`.
 
+An unordered `mapValues` computes each field when you read it. If you
+give `mapValues`, `mapKeys`, or `filter` an ordered callback, the method
+runs it for the visible fields in declaration order, even if you never
+read the result. See
+[How much is computed](~gcsl2/language/iterable-methods#how-much-is-computed).
+
 ### What they see
 
 A value can hold fields its type doesn't list: one narrowed from `Any`,

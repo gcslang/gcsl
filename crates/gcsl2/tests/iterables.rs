@@ -555,6 +555,21 @@ let xs: List<Int> = [1, 2, 3]
         "xs.reduce(add)",
         "(1..4).map(map)",
         "(1..4).filter(test)",
+        "xs.last(test)",
+        "xs.first(n => not test(n) and n == 3)",
+        "xs.takeWhile(n => map(n) > 0)",
+        "xs.skipWhile(n => map(n) > 0)",
+        "xs.flatMap(n => [map(n)])",
+        "xs.unique(map)",
+        "xs.partition(test)",
+        "xs.min(map)",
+        "xs.max(map)",
+        "xs.sort(map)",
+        "xs.group(map)",
+        "xs.keyed(map)",
+        "{ a = 1; b = 3 }.mapValues(map)",
+        "{ [1] = 1; [3] = 3 }.mapKeys(map)",
+        "{ a = 1; b = 3 }.filter((_k, n) => test(n))",
     ] {
         let shown = failure(&format!("{defs}let _unused = {call}\nxs"));
         assert!(shown.starts_with("error: third"), "{call}: {shown}");
@@ -567,6 +582,132 @@ let xs: List<Int> = [1, 2, 3]
         "{defs}let mut seen = []\nlet ys = xs.take(2).map(n => {{ seen += [n]; map(n) }})\n[seen, ys]"
     );
     assert_eq!(value(&text), "[[1, 2], [10, 20]]");
+}
+
+#[test]
+fn ordered_collection_callbacks_keep_the_method_result_and_stopping_point() {
+    let defs = r#"
+fn test(n: Int) -> Bool { if n == 3 { throw "third" }; n == 1 }
+fn small(n: Int) -> Bool { n < 3 }
+fn key(n: Int) -> Int { n % 2 }
+fn twice(n: Int) -> List<Int> { [n, n] }
+let xs: List<Int> = [1, 2, 3]
+"#;
+    for (call, expected) in [
+        ("xs.first(test)", "1"),
+        ("xs.first(n => test(n))", "1"),
+        ("xs.last(small)", "2"),
+        ("xs.takeWhile(test)", "[1]"),
+        ("xs.skipWhile(test)", "[2, 3]"),
+        ("xs.flatMap(twice)", "[1, 1, 2, 2, 3, 3]"),
+        ("xs.unique(key)", "[1, 2]"),
+        ("xs.partition(small)", "[[1, 2], [3]]"),
+        ("xs.min(key)", "2"),
+        ("xs.max(key)", "1"),
+        ("xs.sort(key)", "[2, 1, 3]"),
+        ("xs.sort(by = key, descending = true)", "[1, 3, 2]"),
+        ("xs.group(key).values()", "[[1, 3], [2]]"),
+        ("xs.take(2).keyed(key).values()", "[1, 2]"),
+        (
+            "try xs.keyed(key) catch err { Error::DuplicateKey => err.key }",
+            "\"[1]\"",
+        ),
+    ] {
+        assert_eq!(value(&format!("{defs}{call}")), expected, "{call}");
+    }
+}
+
+#[test]
+fn an_ordered_callback_reaches_the_host_once_per_visited_item_in_source_order() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut bindings = Bindings::new();
+    let recorded = events.clone();
+    bindings.function("test:visit", move |n: i64| {
+        recorded.lock().unwrap().push(n);
+        n
+    });
+    let loaded = Program::load_text(
+        Load {
+            files: Arc::new(MemoryHost::new()),
+            options: Options::new(),
+            module_name: Some("test"),
+            jobs: &Sequential,
+            bindings,
+        },
+        "input.gcsls",
+        r#"
+extern fn visit(n: Int) -> Int
+let xs: List<Int> = [2, 1, 2]
+let mapped = xs.map(visit)
+visit(10)
+let _unused = xs.partition(n => visit(n) > 0)
+visit(20)
+let _first = xs.first(n => visit(n) == 1)
+visit(30)
+let _last = (4..7).last(n => visit(n) > 0)
+visit(40)
+let _sorted = xs.sort(visit)
+visit(50)
+let _object = { a = 3; b = 4 }.mapValues(visit)
+[mapped, mapped]
+"#,
+    );
+    assert!(
+        loaded.diagnostics.is_empty(),
+        "{}",
+        render(&loaded.diagnostics, &loaded.sources, Color::Never)
+    );
+    let program = loaded.program.unwrap();
+    let finished = program.request(Want::Complete(program.root())).run();
+    assert!(matches!(finished, Stop::Finished(Ok(_))));
+    assert_eq!(
+        &*events.lock().unwrap(),
+        &[
+            2, 1, 2, 10, 2, 1, 2, 20, 2, 1, 30, 4, 5, 6, 40, 2, 1, 2, 50, 3, 4
+        ]
+    );
+}
+
+#[test]
+fn ordered_object_callbacks_see_the_same_keys_and_values() {
+    let defs = r#"
+fn convert(v: Int) -> Int { v * 2 }
+fn key(k: String) -> String { k + "!" }
+fn keep(_k: String, value: Int) -> Bool { value == 3 }
+let source = { a = 1; b = 3 }
+"#;
+    for (call, expected) in [
+        ("source.mapValues(convert).values()", "[2, 6]"),
+        ("source.mapKeys(key).keys()", r#"["a!", "b!"]"#),
+        ("source.filter(keep).values()", "[3]"),
+    ] {
+        assert_eq!(value(&format!("{defs}{call}")), expected, "{call}");
+    }
+}
+
+#[test]
+fn ordered_selection_preserves_pure_overrides_and_lazy_tails() {
+    let defs = r#"
+fn keep(n: Int) -> Bool { n < 2 }
+fn plus(n: Int) -> Int { n + 1 }
+"#;
+    assert_eq!(
+        value(&format!("{NATURALS}{defs}naturals.skipWhile(keep).take(3)")),
+        "[2, 3, 4]"
+    );
+    assert_eq!(value(&format!("{BAG}{defs}bag.map(plus)")), "[4, 2, 3]");
+    assert_eq!(
+        value(&format!(
+            "{defs}[(1..5).last(keep), (1..5).first(keep), [3].first(none), [3].last(none)]"
+        )),
+        "[1, 1, 3, 3]"
+    );
+    let custom = "type Box = {}\nimpl Box { fn map(test: (Int): Int): Int { test(42) } }";
+    let shown = failure(&format!("{defs}{custom}\nBox{{}}.map(plus)"));
+    assert!(
+        shown.contains("the parameter `test` is `(Int): Int`"),
+        "{shown}"
+    );
 }
 
 #[test]

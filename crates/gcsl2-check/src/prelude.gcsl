@@ -1068,3 +1068,18 @@ let fn foldInOrder<T, A>(items: Iterable<T>, start: A, f: (A, T) -> A): A {
     for item in items { value := f(value, item) }
     value
 }
+
+let fn firstInOrder<T>(items: Iterable<T>, test: ((T) -> Bool)?) -> T? {
+    for item in items {
+        if test is None or test(item) { return item }
+    }
+    none
+}
+
+let fn lastInOrder<T>(items: Iterable<T>, test: ((T) -> Bool)?) -> T? {
+    let mut found: T? = none
+    for item in items {
+        if test is None or test(item) { found := item }
+    }
+    found
+}

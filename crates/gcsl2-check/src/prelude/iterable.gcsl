@@ -418,3 +418,51 @@ let fn reduceInOrder<T>(items: Iterable<T>, f: (T, T) -> T): T? {
     for item in rest { value := f(value, item) }
     value
 }
+
+let fn flatMapInOrder<T, U>(items: Iterable<T>, f: (T) -> Iterable<U>): List<U> {
+    let mapped = for item in items { f(item) }
+    mapped.flatten()
+}
+
+let fn takeWhileInOrder<T>(items: Iterable<T>, test: (T) -> Bool): List<T> {
+    for item in items {
+        if not test(item) { break }
+        item
+    }
+}
+
+# Once the predicate fails, the entire remaining tail stays lazy.
+let fn skipWhileInOrder<T>(items: Iterable<T>, test: (T) -> Bool): List<T> {
+    let mut remaining = items.toList()
+    while true {
+        let step = listNext(remaining)
+        if step is None { return [] }
+        let [item, rest] = step
+        if not test(item) { return remaining }
+        remaining := rest
+    }
+    []
+}
+
+let fn uniqueInOrder<T>(items: Iterable<T>, by: (T) -> Any): List<T> {
+    let keyed = for item in items { { key = by(item); value = item } }
+    keyed.unique(row => row.key).map(row => row.value)
+}
+
+let fn partitionInOrder<T>(items: Iterable<T>, test: (T) -> Bool): [List<T>, List<T>] {
+    let list = items.toList()
+    let passed = for item in list { test(item) }
+    [picked(list, passed, true), picked(list, passed, false)]
+}
+
+let fn minInOrder<T>(items: Iterable<T>, by: (T) -> Comparable): T? {
+    extreme(for item in items { { key = by(item); item = item } }, 1)
+}
+
+let fn maxInOrder<T>(items: Iterable<T>, by: (T) -> Comparable): T? {
+    extreme(for item in items { { key = by(item); item = item } }, -1)
+}
+
+let fn sortInOrder<T>(items: Iterable<T>, by: (T) -> Comparable, descending: Bool = false): List<T> {
+    sorted(for item in items { { key = by(item); item = item } }, descending)
+}

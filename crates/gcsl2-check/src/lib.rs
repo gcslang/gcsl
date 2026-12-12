@@ -3352,6 +3352,10 @@ impl Checker<'_> {
     /// Its list operations also depend on the language file and the
     /// other files loaded into its module.
     fn bundled_joined(&self, file: FileId) -> bool {
+        self.bundled_library(file, "iterable.gcsl")
+    }
+
+    fn bundled_library(&self, file: FileId, name: &str) -> bool {
         let Some(unit) = self.modules.prelude() else {
             return false;
         };
@@ -3360,7 +3364,7 @@ impl Checker<'_> {
             part.file == file
                 && PRELUDE_LIBRARY
                     .iter()
-                    .any(|source| source.name == "iterable.gcsl" && source.owns(&part.parse))
+                    .any(|source| source.name == name && source.owns(&part.parse))
         }) && files
             .first()
             .is_some_and(|part| self.bundled_prelude(part.file))

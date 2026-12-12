@@ -127,3 +127,24 @@ impl<T> Iterable<T> {
 # Declared last, so that the lines of the methods above, which traces and
 # diagnostics show, stay where they were.
 let extern "builtin" fn objectPicked(object: Object, wanted: Object): Object
+
+# The checker supplies the same field view as for the unordered methods.
+let fn objectFilterInOrder(object: Object, test: (Any, Any) -> Bool): Object {
+    objectFromPairs(for key, value in objectBound(object) if test(key, value) { [key, value] })
+}
+
+let fn mapValuesInOrder<U>(object: Object, f: (Any) -> U): Object {
+    objectFromPairs(for key, value in objectBound(object) { [key, f(value)] })
+}
+
+let fn mapKeysInOrder<J>(object: Object, f: (Any) -> J): Object {
+    objectFromPairs(for key, value in objectBound(object) { [f(key), value] })
+}
+
+let fn groupInOrder<T, K>(items: Iterable<T>, by: (T) -> K): Object {
+    objectGroup(for item in items { [by(item), item] })
+}
+
+let fn keyedInOrder<T, K>(items: Iterable<T>, by: (T) -> K): Object {
+    objectFromPairs(for item in items { [by(item), item] })
+}

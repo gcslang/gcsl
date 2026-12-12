@@ -110,8 +110,7 @@ costs the same however long the list is.
 
 A list has every method of an iterable, which
 [Iterable Methods](~gcsl2/language/iterable-methods) lists, with `repeat`,
-`without` and `compare` of its own. These give a new list, and compute no
-item to make it.
+`without`, and `compare` of its own.
 
 | Method | Gives | Example | Value |
 |---|---|---|---|
@@ -128,11 +127,13 @@ item to make it.
 `chunk` and `windows` throw `Error::InvalidArgument` for a size below one.
 A `count` below zero counts as zero.
 
-A list keeps the callable given to `map` or `filter`, and calls it as the
-list's items are needed, so the callable can't be ordered, and can't be a
-lambda that changes its caller's bindings.
+A list keeps an unordered callable given to `map` or `filter` and calls it
+as the list's items are needed. The callable can't change its caller's
+bindings. With an ordered callable, the method
+[runs the calls in order](~gcsl2/language/iterable-methods#how-much-is-computed)
+where you write it, even if you only read the first result.
 
-When the test of a `filter` fails part of the way through the list, the
+When an unordered test in `filter` fails part of the way through the list, the
 items found before the failure can still be read. Asking for anything
 after it gives the failure. A `try` around a `filter` whose test can fail
 finds the whole list before choosing a side: see
