@@ -311,24 +311,17 @@ impl Checker<'_> {
         // its arrow.
         let (edit, text) = match (syntax.result(), syntax.body()) {
             (Some(_), _) => {
-                let start = syntax
-                    .params()
-                    .map_or(arrow.text_range().start(), |params| {
-                        params.syntax().text_range().end()
-                    });
-                (
-                    Span::new(self.file, TextRange::new(start, arrow.text_range().end())),
-                    ":",
-                )
+                let mut range = arrow.text_range();
+                if let Some(space) = arrow.prev_token()
+                    && space.kind() == gcsl2_syntax::SyntaxKind::Whitespace
+                    && !space.text().contains(['\n', '\r'])
+                {
+                    range = range.cover(space.text_range());
+                }
+                (Span::new(self.file, range), ":")
             }
-            (None, Some(body)) => (
-                Span::new(
-                    self.file,
-                    TextRange::new(
-                        arrow.text_range().start(),
-                        body.syntax().text_range().start(),
-                    ),
-                ),
+            (None, Some(_)) => (
+                Span::new(self.file, crate::block::with_following_space(arrow)),
                 "",
             ),
             (None, None) => (at, ""),

@@ -3423,9 +3423,11 @@ fn first_token(node: &gcsl2_syntax::SyntaxNode) -> Option<SyntaxToken> {
 
 /// `token`'s range and that of the whitespace after it, if any: what to
 /// remove to remove a keyword cleanly.
-fn with_following_space(token: &SyntaxToken) -> TextRange {
+pub(crate) fn with_following_space(token: &SyntaxToken) -> TextRange {
     match token.next_token() {
-        Some(next) if next.kind() == SyntaxKind::Whitespace && !next.text().contains('\n') => {
+        Some(next)
+            if next.kind() == SyntaxKind::Whitespace && !next.text().contains(['\n', '\r']) =>
+        {
             token.text_range().cover(next.text_range())
         }
         _ => token.text_range(),

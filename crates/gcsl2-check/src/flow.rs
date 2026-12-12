@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 
-use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
+use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::ir::{NodeId, NodeKind, ObjectNode};
 use gcsl2_runtime::{Int, Value};
 use gcsl2_syntax::SyntaxKind;
@@ -832,16 +832,11 @@ impl Checker<'_> {
         };
         let at = Span::new(self.file, token.text_range());
         let mut diagnostic = Diagnostic::error("only a callable parameter can be `escaping`", at);
-        // The fix removes the space after it too.
-        let mut removed = at;
+        let removed = Span::new(self.file, crate::block::with_following_space(&token));
         if let Some(inner) = escaping.inner() {
             diagnostic = diagnostic.with_label(
                 self.span(inner.syntax()),
                 format!("this parameter is `{ty}`"),
-            );
-            removed = Span::new(
-                self.file,
-                TextRange::new(at.range.start(), inner.syntax().text_range().start()),
             );
         }
         self.report(diagnostic.with_suggestion("remove `escaping`", removed, ""));
@@ -950,10 +945,7 @@ impl Checker<'_> {
             TypeExpr::Escaping(escaping) => {
                 if report && let Some(token) = escaping.escaping() {
                     let at = Span::new(self.file, token.text_range());
-                    let end = escaping
-                        .inner()
-                        .map_or(at.range.end(), |inner| inner.syntax().text_range().start());
-                    let removed = Span::new(self.file, TextRange::new(at.range.start(), end));
+                    let removed = Span::new(self.file, crate::block::with_following_space(&token));
                     self.report(
                         Diagnostic::error(
                             "only a parameter of a callable type can be `escaping`",

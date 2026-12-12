@@ -117,6 +117,26 @@ fn applying_a_quick_fix_keeps_the_rest_of_the_source_and_checks() {
             "total = 10 -\r\n  # subtract 🧩\r\n    2",
         ),
         (
+            "static # keep 😀\r\nfn f(): Int { 1 }\nf()",
+            "# keep 😀\r\nfn f(): Int { 1 }\nf()",
+        ),
+        (
+            "type Q = (escaping # keep 😀\r\n Int) -> Int\n1",
+            "type Q = (# keep 😀\r\n Int) -> Int\n1",
+        ),
+        (
+            "type Q = ((escaping # keep 😀\r\n Int)) -> Int\n1",
+            "type Q = ((# keep 😀\r\n Int)) -> Int\n1",
+        ),
+        (
+            "defkind test<R>(_name: String, body: () : R): R { body() }\ntest boots() -> # keep 😀\r\n { 1 }\ntest@boots()",
+            "defkind test<R>(_name: String, body: () : R): R { body() }\ntest boots() # keep 😀\r\n { 1 }\ntest@boots()",
+        ),
+        (
+            "defkind test<R>(_name: String, body: () : R): R { body() }\ntest boots() # keep 😀\r\n -> Int { 1 }\ntest@boots()",
+            "defkind test<R>(_name: String, body: () : R): R { body() }\ntest boots() # keep 😀\r\n : Int { 1 }\ntest@boots()",
+        ),
+        (
             "fn tools.run(): Int { 1 }\nx = fn@tools.run()",
             "fn tools.run(): Int { 1 }\nx = tools.run()",
         ),

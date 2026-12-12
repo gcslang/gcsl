@@ -674,13 +674,7 @@ impl Checker<'_> {
                     .with_note("a `static fn` belongs to a type, as in `impl Version { static fn parse(text: String): Version { … } }`")
                     .with_suggestion(
                         "remove `static`",
-                        Span::new(
-                            self.file,
-                            TextRange::new(
-                                word.text_range().start(),
-                                def.fn_token().map_or(word.text_range().end(), |token| token.text_range().start()),
-                            ),
-                        ),
+                        Span::new(self.file, crate::block::with_following_space(&word)),
                         "",
                     ),
                 );
