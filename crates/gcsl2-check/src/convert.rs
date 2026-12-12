@@ -959,15 +959,16 @@ mod tests {
         Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])))
     }
 
-    #[test]
-    fn generic_alias_plans_are_specific_to_the_supplied_types() {
+    fn parameter() -> Arc<crate::ty::TypeVar> {
         let span = Span::new(FileId::from_index(0), TextRange::empty(0.into()));
-        let parameter = || {
-            Arc::new(crate::ty::TypeVar::new(
-                DeclId::At(span, Role::Param),
-                "T".into(),
-            ))
-        };
+        Arc::new(crate::ty::TypeVar::new(
+            DeclId::At(span, Role::Param),
+            "T".into(),
+        ))
+    }
+
+    fn identity() -> Arc<TypeDef> {
+        let span = Span::new(FileId::from_index(0), TextRange::empty(0.into()));
         let t = parameter();
         let def = Arc::new(TypeDef::new(
             DeclId::At(span, Role::Type),
@@ -975,10 +976,16 @@ mod tests {
             vec![t.clone()],
             DefKind::Alias,
         ));
+        def.set_target(Ty::Var(t));
+        def
+    }
+
+    #[test]
+    fn generic_alias_plans_are_specific_to_the_supplied_types() {
+        let def = identity();
         let applied = |arg| Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![arg])));
         let mut checker = checker();
         let mut plans = AliasPlans::default();
-        def.set_target(Ty::Var(t));
         // An unvalidated declaration can still change.
         assert!(AppliedAlias::of(&applied(Ty::Int)).is_none());
         def.check_recursion();
@@ -1010,6 +1017,38 @@ mod tests {
         let list = applied(Ty::List(item.clone()));
         let ty = applied(Ty::Type(item));
         assert!(AppliedAlias::of(&list) != AppliedAlias::of(&ty));
+    }
+
+    #[test]
+    fn generic_alias_keys_keep_nested_names_order_and_wide_tuples() {
+        let def = identity();
+        def.check_recursion();
+        let applied = |arg| Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![arg])));
+        let one = declaration(Ty::Int);
+        let two = declaration(Ty::Int);
+        one.check_recursion();
+        two.check_recursion();
+        let list = |a, b| applied(Ty::List(Arc::new(applied(Ty::written_union([a, b])))));
+        let original = list(alias(&one), Ty::None);
+        let same = original.with_fresh_uses();
+        let reordered = list(Ty::None, alias(&one));
+        let different = list(alias(&two), Ty::None);
+        let key = AppliedAlias::of(&original);
+        assert!(key.is_some());
+        assert!(key == AppliedAlias::of(&same));
+        assert!(key != AppliedAlias::of(&reordered));
+        assert!(key != AppliedAlias::of(&different));
+
+        // A huge ordered argument uses allocation identity once the
+        // small key budget runs out. It must not get truncated.
+        let wide = |last| {
+            let mut items = vec![Ty::Int; 128];
+            items.push(last);
+            applied(Ty::Tuple(items.into()))
+        };
+        let a = wide(Ty::Float);
+        let b = wide(Ty::String);
+        assert!(AppliedAlias::of(&a) != AppliedAlias::of(&b));
     }
 
     #[test]

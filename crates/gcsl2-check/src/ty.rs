@@ -1761,8 +1761,7 @@ impl Branch {
 }
 
 /// Separate uses of a generic alias expand to fresh records. Within a
-/// walk, the declaration and its arguments determine the expansion. For
-/// compound arguments, only reuse the very same allocation.
+/// walk, the declaration and its arguments determine the expansion.
 /// Keep the original type alive for the lifetime of the key. In
 /// particular, two substitutions can give the same parameter different
 /// bounds, so its declaration site alone is not enough.
@@ -1777,9 +1776,58 @@ enum SimpleArgument {
     Builtin(std::mem::Discriminant<Ty>),
     Literal(Literal),
     Parameter(*const TypeVar),
-    Declared(*const TypeDef),
+    Declared(*const TypeDef, Box<[Self]>),
+    Group(std::mem::Discriminant<Ty>, Box<[Self]>),
     Shared(Branch),
     Wrapped(std::mem::Discriminant<Ty>, *const Ty),
+}
+
+impl SimpleArgument {
+    /// Freshening a name also copies the list, tuple or union enclosing
+    /// it. Compare the declaration and the wrapper's ordered arguments.
+    /// Limit the work spent building a key: even a small program can
+    /// describe a large graph. Fall back to allocation identity beyond
+    /// the budget and for records and callables with source metadata.
+    fn parts(args: &[Ty], remaining: &mut usize) -> Option<Box<[Self]>> {
+        *remaining = remaining.checked_sub(args.len())?;
+        args.iter().map(|arg| Self::of(arg, remaining)).collect()
+    }
+
+    fn of(arg: &Ty, remaining: &mut usize) -> Option<Self> {
+        let kind = std::mem::discriminant(arg);
+        Some(match arg {
+            Ty::Int
+            | Ty::Float
+            | Ty::Bool
+            | Ty::String
+            | Ty::None
+            | Ty::Bytes
+            | Ty::Range
+            | Ty::Callable
+            | Ty::Any
+            | Ty::Never => Self::Builtin(kind),
+            Ty::Literal(value) => Self::Literal(value.clone()),
+            Ty::Var(var) => Self::Parameter(Arc::as_ptr(var)),
+            Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => {
+                match Self::parts(std::slice::from_ref(inner.as_ref()), remaining) {
+                    Some(items) => Self::Group(kind, items),
+                    None => Self::Wrapped(kind, Arc::as_ptr(inner)),
+                }
+            }
+            Ty::Tuple(items) | Ty::Union(items) => match Self::parts(items, remaining) {
+                Some(items) => Self::Group(kind, items),
+                None => Self::Shared(Branch::of(arg)?),
+            },
+            Ty::Object(_) | Ty::Function(_) => Self::Shared(Branch::of(arg)?),
+            Ty::Named(inner) if !inner.def.is_implicit() && inner.def.recursion_checked() => {
+                match Self::parts(&inner.args, remaining) {
+                    Some(items) => Self::Declared(Arc::as_ptr(&inner.def), items),
+                    None => Self::Shared(Branch::of(arg)?),
+                }
+            }
+            _ => return None,
+        })
+    }
 }
 
 impl AppliedAlias {
@@ -1792,40 +1840,8 @@ impl AppliedAlias {
         {
             return None;
         }
-        let args = named
-            .args
-            .iter()
-            .map(|arg| {
-                Some(match arg {
-                    Ty::Int
-                    | Ty::Float
-                    | Ty::Bool
-                    | Ty::String
-                    | Ty::None
-                    | Ty::Bytes
-                    | Ty::Range
-                    | Ty::Callable
-                    | Ty::Any
-                    | Ty::Never => SimpleArgument::Builtin(std::mem::discriminant(arg)),
-                    Ty::Literal(value) => SimpleArgument::Literal(value.clone()),
-                    Ty::Var(var) => SimpleArgument::Parameter(Arc::as_ptr(var)),
-                    Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => {
-                        SimpleArgument::Wrapped(std::mem::discriminant(arg), Arc::as_ptr(inner))
-                    }
-                    Ty::Object(_) | Ty::Tuple(_) | Ty::Union(_) | Ty::Function(_) => {
-                        SimpleArgument::Shared(Branch::of(arg)?)
-                    }
-                    Ty::Named(inner)
-                        if inner.args.is_empty()
-                            && !inner.def.is_implicit()
-                            && inner.def.recursion_checked() =>
-                    {
-                        SimpleArgument::Declared(Arc::as_ptr(&inner.def))
-                    }
-                    _ => return None,
-                })
-            })
-            .collect::<Option<_>>()?;
+        let mut remaining = 32;
+        let args = SimpleArgument::parts(&named.args, &mut remaining)?;
         Some(Self {
             declaration: Arc::as_ptr(&named.def),
             args,
