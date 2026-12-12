@@ -1319,7 +1319,11 @@ pub(crate) fn key_field_name(key: &Ty) -> FieldName {
 
 /// A field's name, as the runtime knows it.
 pub(crate) fn field_name(name: &Arc<str>) -> FieldName {
-    FieldName::named(name.clone(), name::display(name).into())
+    let written = match name::display(name) {
+        Cow::Borrowed(_) => name.clone(),
+        Cow::Owned(quoted) => quoted.into(),
+    };
+    FieldName::named(name.clone(), written)
 }
 
 /// The type of a callable: its parameters, its result, and whether it is
@@ -2099,12 +2103,20 @@ impl Ty {
         self.widen_in(&mut Widening::default())
     }
 
+    fn widen_in(&self, walk: &mut Widening) -> Ty {
+        self.widened(walk).unwrap_or_else(|| self.clone())
+    }
+
+    /// Return no replacement when the original can be shared. In particular,
+    /// widening a directory's methods needn't copy every signature and its
+    /// parameters when their results already have the required type.
+    ///
     /// Within this walk, remember the parameterless aliases that keep
     /// their names. Two fields can name the same alias at every level,
     /// so expanding each use separately would make a tree of a graph.
     /// The input keeps the declarations alive throughout the walk.
-    fn widen_in(&self, walk: &mut Widening) -> Ty {
-        match self {
+    fn widened(&self, walk: &mut Widening) -> Option<Ty> {
+        Some(match self {
             // An alias keeps its name unless what it names widens. One that
             // refers to itself is kept as it is, and so is a trait, whose
             // meaning holds no literal types worth widening.
@@ -2114,7 +2126,7 @@ impl Ty {
                     || walk.unchanged.contains(&def)
                     || named.def.recursive_when_widening(&mut walk.references)
                 {
-                    return self.clone();
+                    return None;
                 }
                 let payload = named.payload();
                 let widened = payload.widen_in(walk);
@@ -2122,14 +2134,14 @@ impl Ty {
                     if named.def.params.is_empty() && !matches!(payload, Ty::Error) {
                         walk.unchanged.push(def);
                     }
-                    self.clone()
+                    return None;
                 } else {
                     widened
                 }
             }
             Ty::Exact(inner) => Ty::Type(inner.clone()),
             Ty::Literal(literal) => literal.base(),
-            Ty::List(element) => Ty::List(Arc::new(element.widen_in(walk))),
+            Ty::List(element) => Ty::List(Arc::new(element.widened(walk)?)),
             Ty::Tuple(items) => Ty::List(Arc::new(Ty::union(
                 items.iter().map(|ty| ty.widen_in(walk)),
             ))),
@@ -2159,11 +2171,11 @@ impl Ty {
             // A callable's result widens too: `() => 1` stands for callables
             // that give an `Int`.
             Ty::Function(function) => Ty::Function(Arc::new(FnTy {
-                result: function.result.widen_in(walk),
+                result: function.result.widened(walk)?,
                 ..(**function).clone()
             })),
-            other => other.clone(),
-        }
+            _ => return None,
+        })
     }
 
     /// The type of every item of a list of this type, if it is a list
@@ -3635,6 +3647,18 @@ mod tests {
             throws: None,
             thunk: false,
         }))
+    }
+
+    #[test]
+    fn widening_shares_unchanged_signatures_and_only_widens_the_result() {
+        let list = |ty| Ty::List(Arc::new(ty));
+        let original = function(&[int(1)], list(Ty::Int), false);
+        let literal = function(&[int(1)], list(int(2)), false);
+        assert_eq!(literal.widen(), original);
+        let (Ty::Function(before), Ty::Function(after)) = (&original, original.widen()) else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(before, &after));
     }
 
     #[test]

@@ -420,8 +420,8 @@ pub(crate) struct FunctionSpec {
     /// to find the types their first uses want, and when a lambda checked
     /// at each call is checked once where it is made.
     pub(crate) probing: bool,
-    /// For a definition in an object block, the scope of the block.
-    pub(crate) method: Option<usize>,
+    /// The definition that takes its block's object as `this`, if any.
+    pub(crate) method: Option<DefId>,
     /// For a method in an `impl` block or a trait, the type of `this`, the
     /// value it is called on, which is its first input.
     pub(crate) receiver: Option<Ty>,
@@ -1232,7 +1232,7 @@ impl Checker<'_> {
                 && owner.is_none()
                 && syntax.prefix().is_none()
                 && self.defs[id.0].provider.is_none())
-            .then_some(scope),
+            .then_some(id),
             receiver: receiver.flatten(),
             static_fn,
             carried: Vec::new(),
@@ -2079,7 +2079,7 @@ impl Checker<'_> {
         let depth = self.builder.depth();
         let this = spec
             .method
-            .map(|scope| self.this_input(scope, depth, spec.span))
+            .map(|id| self.this_input(id, depth, spec.span))
             .or_else(|| {
                 // A method's `this` is always given: it is called on a value.
                 let ty = spec.receiver.clone()?;
@@ -2101,15 +2101,14 @@ impl Checker<'_> {
             self.note_this_in_scope(def, this.as_ref().map(|(this, _)| &this.ty));
         }
         let scope = self.scopes.scopes.len() - 1;
+        let (this, reads) = this.unzip();
         self.callables.push(Callable {
             scope,
-            reads: this
-                .as_ref()
-                .map_or_else(Vec::new, |(_, reads)| reads.clone()),
+            reads: reads.unwrap_or_default(),
             changes: spec.carried.iter().map(|(id, _)| *id).collect(),
             in_place: stateful,
             def: spec.def.is_some(),
-            this: this.map(|(this, _)| this),
+            this,
             static_fn: spec.static_fn,
             barrier: false,
             catches: false,
@@ -2688,28 +2687,63 @@ impl Checker<'_> {
     /// from its own block, is given an object of the fields declared above
     /// it, with their values there. Returns it, with the reads of those
     /// fields, which must still be what they are where it is declared.
-    fn this_input(&mut self, scope: usize, depth: usize, span: Span) -> (This, Vec<OuterRead>) {
+    fn this_input(&mut self, id: DefId, depth: usize, span: Span) -> (This, Vec<OuterRead>) {
+        // A public method starts with no slot. Its statement verifies the
+        // reads before assigning one. If we already have that slot from a
+        // unit answer, the statement won't run again to consume the reads.
+        let def = &self.defs[id.0];
+        let scope = def.scope;
+        let verified = !self.answering
+            && def.is_top_level()
+            && def.in_object
+            && self.scopes.bindings[def.binding.0].current.slot.is_some();
         let fields = self.this_fields(scope);
-        let mut sources = Vec::with_capacity(fields.len());
         let mut reads = Vec::new();
-        for (name, _, place) in &fields {
+        let mut listed = Vec::with_capacity(fields.len());
+        for (name, ty, place) in &fields {
+            if !verified && let crate::block::ThisField::Slot(_, id) = place {
+                reads.push(OuterRead {
+                    name: name.clone(),
+                    binding: *id,
+                    seq: self.scopes.bindings[id.0].current.seq,
+                    span,
+                });
+            }
+            listed.push((name.clone(), ty.clone()));
+        }
+        let origins = self.block_origins(scope, &listed);
+        let ty = ObjectTy::new(listed).with_origins(origins);
+        // Checking a module still needs the type and any unverified reads.
+        // Only a linked body needs the default object's shape and slots.
+        // Retaining all those prefixes in the builder costs quadratic space.
+        if self.entry_file.is_some() || self._declared.as_ref().is_none_or(|d| !d.unlinked) {
+            self.this_default(fields, &ty, span);
+        }
+        let this = This {
+            scope,
+            slot: SlotAt::at(&self.builder, depth, self.builder.input(0)),
+            ty: Ty::Object(Arc::new(ty)),
+        };
+        (this, reads)
+    }
+
+    fn this_default(
+        &mut self,
+        fields: Vec<(Arc<str>, Ty, crate::block::ThisField)>,
+        ty: &ObjectTy,
+        span: Span,
+    ) {
+        let mut sources = Vec::with_capacity(fields.len());
+        for (name, _, place) in fields {
             let slot = match place {
-                crate::block::ThisField::Slot(slot, id) => {
-                    reads.push(OuterRead {
-                        name: name.clone(),
-                        binding: *id,
-                        seq: self.scopes.bindings[id.0].current.seq,
-                        span,
-                    });
-                    *slot
-                }
+                crate::block::ThisField::Slot(slot, _) => slot,
                 crate::block::ThisField::Spread { object, hint } => {
-                    let object = self.load(*object, span);
+                    let object = self.load(object, span);
                     let node = self.add(
                         NodeKind::FieldNamed {
                             object,
-                            name: name.clone().into(),
-                            hint: *hint,
+                            name: name.into(),
+                            hint,
                             bind: false,
                         },
                         span,
@@ -2719,12 +2753,6 @@ impl Checker<'_> {
             };
             sources.push(gcsl2_runtime::ir::FieldSource::Slot(self.slot_ref(slot)));
         }
-        let listed: Vec<(Arc<str>, Ty)> = fields
-            .iter()
-            .map(|(name, ty, _)| (name.clone(), ty.clone()))
-            .collect();
-        let origins = self.block_origins(scope, &listed);
-        let ty = ObjectTy::new(listed).with_origins(origins);
         let node = self.add(
             NodeKind::Object(gcsl2_runtime::ir::ObjectNode {
                 keys: Box::default(),
@@ -2738,12 +2766,6 @@ impl Checker<'_> {
         );
         let default = self.slot(node);
         self.builder.set_default(0, default.slot);
-        let this = This {
-            scope,
-            slot: SlotAt::at(&self.builder, depth, self.builder.input(0)),
-            ty: Ty::Object(Arc::new(ty)),
-        };
-        (this, reads)
     }
 
     /// The object the nearest enclosing definition was called on, if it

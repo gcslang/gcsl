@@ -823,6 +823,22 @@ fn a_wrong_export_is_reported_once_however_often_it_is_read() {
     insta::assert_snapshot!(failure(&files, "/proj/lib/a.gcsl"));
 }
 
+#[test]
+fn checking_a_method_keeps_the_fields_of_its_default_receiver() {
+    let source = "let obj = { ...{ x = 7 }; y = 3; fn total(): Int { this.x + y }; base = total() }
+let copy = { ...obj; x = 11; y = 6 }
+[obj.base, copy.total()]";
+    let files = [("/proj/mod.gcsl", ""), ("/proj/main.gcsl", source)];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "[10, 17]");
+    let wrong = source.replace("total(): Int", "total(): String");
+    let files = [("/proj/mod.gcsl", ""), ("/proj/main.gcsl", wrong.as_str())];
+    let reports = each_request(&files, &["/proj/main.gcsl"]);
+    assert!(reports[0].1.contains("the result is declared as `String`"));
+    for (request, report) in &reports[1..] {
+        assert_eq!(report, &reports[0].1, "{request}");
+    }
+}
+
 /// A definition of a directory above, checked in place from one below,
 /// can read a name the directory above imports from the one below, whose
 /// scope is put aside meanwhile.

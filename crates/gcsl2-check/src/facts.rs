@@ -1396,7 +1396,7 @@ impl Checker<'_> {
     /// its own, a parameter declared at the definition's name.
     pub(crate) fn note_this(&mut self, span: Span, def: DefId, ty: &Ty) {
         let key = self.this_key(def);
-        let fact = self.this_fact(def, ty);
+        let fact = self.this_fact(def, Some(ty));
         let Some((recorder, owner)) = self.recording() else {
             return;
         };
@@ -1429,19 +1429,13 @@ impl Checker<'_> {
         let Some(index) = self.scopes.scopes.last().and_then(|scope| scope.record) else {
             return;
         };
-        let mut fact = ty.map(|ty| self.this_fact(def, ty));
         // A top-level definition's `this` is its directory's object, of the
         // fields made before it, which checking it alone does not know, and
         // checking it in place does: so its type is recorded where `this`
         // is used, which checks the definition in place, and the analysis
         // does not depend on whether the definition was answered.
-        if self.defs[def.0].is_top_level()
-            && self.defs[def.0].owner.is_none()
-            && let Some(fact) = &mut fact
-        {
-            fact.ty = None;
-            fact.type_definition = None;
-        }
+        let directory = self.defs[def.0].is_top_level() && self.defs[def.0].owner.is_none();
+        let fact = ty.map(|ty| self.this_fact(def, (!directory).then_some(ty)));
         if let Some((recorder, owner)) = self.recording() {
             let key = fact.map(|fact| {
                 let key = fact.key.clone();
@@ -1466,22 +1460,25 @@ impl Checker<'_> {
         self.scopes.bindings[self.defs[def.0].binding().0].name_span
     }
 
-    /// What is known of definition `def`'s `this`, of type `ty`.
-    fn this_fact(&self, def: DefId, ty: &Ty) -> SymbolFact {
+    /// What is known of definition `def`'s `this`, including its type when known.
+    fn this_fact(&self, def: DefId, ty: Option<&Ty>) -> SymbolFact {
         let key = self.this_key(def);
         let at = self.this_at(def);
         // An `impl`'s `This` is its type.
-        let mut bound = ty.clone();
-        while let Ty::Var(var) = &bound {
-            bound = var.bound();
-        }
+        let type_definition = ty.and_then(|ty| {
+            let mut bound = ty.clone();
+            while let Ty::Var(var) = &bound {
+                bound = var.bound();
+            }
+            type_definition(&bound)
+        });
         SymbolFact {
             name: "this".into(),
             role: Role::Parameter,
             declared: vec![at],
-            ty: Some(Texts::default().text(ty)),
+            ty: ty.map(|ty| Texts::default().text(ty)),
             signature: None,
-            type_definition: type_definition(&bound),
+            type_definition,
             definition: None,
             owned: true,
             key,
