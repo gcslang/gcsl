@@ -1868,26 +1868,30 @@ impl AliasPair {
 #[derive(Default)]
 struct Equality {
     active: Vec<(Ty, Ty)>,
-    complete: Option<HashSet<AliasPair>>,
+    // A lookup can construct a temporary field type. Retain both inputs
+    // so that their addresses cannot be recycled during the comparison.
+    complete: Option<HashMap<(SharedType, SharedType), (Ty, Ty)>>,
     cutoffs: usize,
 }
 
 impl Equality {
     fn fields(&mut self, left: &Ty, right: &Ty) -> bool {
-        let Some(pair) = AliasPair::of(left, right) else {
+        let Some(pair) = SharedType::of(left).zip(SharedType::of(right)) else {
             return left.may_equal_in(right, self);
         };
         if self
             .complete
             .as_ref()
-            .is_some_and(|set| set.contains(&pair))
+            .is_some_and(|pairs| pairs.contains_key(&pair))
         {
             return true;
         }
         let before = self.cutoffs;
         let may = left.may_equal_in(right, self);
         if may && self.cutoffs == before {
-            self.complete.get_or_insert_default().insert(pair);
+            self.complete
+                .get_or_insert_default()
+                .insert(pair, (left.clone(), right.clone()));
         }
         may
     }
@@ -3588,6 +3592,21 @@ mod tests {
         assert!(!Ty::Int.may_equal(&Ty::Bool));
         assert!(Ty::union([Ty::Int, Ty::None]).may_equal(&Ty::None));
         assert!(Ty::List(Arc::new(Ty::Int)).may_equal(&Ty::List(Arc::new(Ty::String))));
+    }
+
+    #[test]
+    fn equality_can_reuse_an_inferred_record_pair() {
+        fn tree(mut ty: Ty) -> Ty {
+            for _ in 0..24 {
+                ty = object(&[("first", ty.clone()), ("second", ty)]);
+            }
+            ty
+        }
+        let mut equality = Equality::default();
+        let left = tree(Ty::Int);
+        assert!(left.may_equal_in(&tree(Ty::Float), &mut equality));
+        assert_eq!(equality.complete.as_ref().unwrap().len(), 23);
+        assert!(!left.may_equal_in(&tree(Ty::String), &mut equality));
     }
 
     #[test]
