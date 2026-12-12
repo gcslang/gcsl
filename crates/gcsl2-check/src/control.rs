@@ -435,6 +435,7 @@ pub(crate) struct Trials {
     depth: usize,
     pub(crate) units: Vec<crate::module::Logged>,
     pub(crate) defs: Vec<crate::function::DefLogged>,
+    pub(crate) claims: Vec<(crate::function::DefCall, Ty)>,
     pub(crate) statics: Vec<BindingId>,
 }
 
@@ -448,6 +449,7 @@ impl Trials {
         if !self.active() {
             self.units.clear();
             self.defs.clear();
+            self.claims.clear();
             self.statics.clear();
         }
     }

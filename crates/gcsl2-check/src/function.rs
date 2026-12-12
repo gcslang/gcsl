@@ -461,6 +461,8 @@ pub(crate) struct DefsCheckpoint {
     log: usize,
     /// How many calls between them were known.
     calls: usize,
+    /// How many updates to already reported errors were logged.
+    claims: usize,
 }
 
 /// A call that one definition's body makes of another.
@@ -491,6 +493,7 @@ impl Checker<'_> {
             count: self.defs.len(),
             log: self.trials.defs.len(),
             calls: self.def_calls.len(),
+            claims: self.trials.claims.len(),
         }
     }
 
@@ -518,6 +521,13 @@ impl Checker<'_> {
                 def.reads = logged.reads;
                 self.changed_defs.push(logged.id);
             }
+        }
+        // A call between existing definitions survives the trial. The
+        // diagnostic for a broken throws claim does not, so forget that
+        // we reported it before checking the call again.
+        for (call, known) in self.trials.claims.drain(checkpoint.claims..).rev() {
+            self.def_call_set
+                .insert((call.caller, call.callee, call.caught), known);
         }
         // A call of a definition made since was found since.
         for call in self.def_calls.split_off(checkpoint.calls) {
@@ -1458,7 +1468,13 @@ impl Checker<'_> {
                     let found = extra.errors.clone();
                     self.report_in(diagnostic, checked_in);
                     // Each error once.
-                    self.def_call_set.insert(key, found);
+                    let known = self
+                        .def_call_set
+                        .insert(key, found)
+                        .expect("a recorded call");
+                    if self.trials.active() {
+                        self.trials.claims.push((call, known));
+                    }
                 }
             }
             return false;
