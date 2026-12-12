@@ -937,10 +937,23 @@ impl Checker<'_> {
                 if PlainPayload::scalar_identity(ty) {
                     return None;
                 }
-                let takes_ints = Ty::Int.fits(ty);
-                let members = projection_members(members);
+                // An alias can lead back to the same union through every
+                // branch. Avoid materializing every path to a simple row.
+                let members = if members
+                    .iter()
+                    .any(|member| matches!(member.unfold(), Ty::Union(_)))
+                    && let Some(rows) = objects::scalar_rows(members)
+                {
+                    Cow::Owned(rows)
+                } else {
+                    projection_members(members)
+                };
                 let members = list_choices(&members, None);
                 let members = objects::group(&members, None);
+                // Only a float conversion cares about integer alternatives.
+                // Testing the unflattened type can itself revisit every path.
+                let takes_ints =
+                    members.iter().any(|member| member.unfold() == &Ty::Float) && Ty::Int.fits(ty);
                 let mut coercions: Vec<Coercion> = Vec::new();
                 for member in members.iter() {
                     if takes_ints && member.unfold() == &Ty::Float {
@@ -1072,6 +1085,47 @@ mod tests {
         ))));
         assert!(!PlainPayload::scalar_identity(
             &repeated(Ty::empty_object())
+        ));
+    }
+
+    #[test]
+    fn shared_row_projections_keep_the_first_shape_and_all_required_conversions() {
+        let row = |name: &str, ty| Ty::Object(Arc::new(ObjectTy::new(vec![(name.into(), ty)])));
+        let mut rows = Ty::written_union([row("n", Ty::Int), row("n", Ty::String)]);
+        for _ in 0..12 {
+            let def = declaration(rows);
+            rows = Ty::written_union([alias(&def), alias(&def)]);
+        }
+        let Ty::Union(members) = &rows else {
+            panic!("a written union")
+        };
+        assert_eq!(objects::scalar_rows(members).unwrap().len(), 2);
+        let mut checker = checker();
+        let Some(Coercion::Object { fields, .. }) = checker.full_coercion(&rows) else {
+            panic!("one shared shape")
+        };
+        assert!(matches!(fields.as_slice(), [None]));
+
+        // A different shape must survive. The repeated float column
+        // needs both conversions, even through the same alias.
+        let def = declaration(Ty::written_union([
+            row("n", Ty::Float),
+            row("s", Ty::String),
+        ]));
+        let rows = Ty::written_union([alias(&def), alias(&def)]);
+        let Some(Coercion::Union(plans)) = checker.full_coercion(&rows) else {
+            panic!("two different shapes")
+        };
+        assert_eq!(plans.len(), 2);
+        let Coercion::Object { fields, .. } = &plans[0] else {
+            panic!("the first row")
+        };
+        let Some(Coercion::Union(choices)) = fields[0].as_deref() else {
+            panic!("both float conversions")
+        };
+        assert!(matches!(
+            choices.as_slice(),
+            [Coercion::Float, Coercion::Float]
         ));
     }
 

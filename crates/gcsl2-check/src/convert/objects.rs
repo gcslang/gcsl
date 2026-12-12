@@ -45,6 +45,57 @@ fn keys(row: &ObjectTy) -> Option<Vec<Key<'_>>> {
     (!keys.windows(2).any(|pair| pair[0] == pair[1])).then_some(keys)
 }
 
+/// Flatten a union of simple rows for a full projection. Grouping keeps
+/// each shape at its first occurrence, and these fields never convert.
+/// Visiting the very same alias again would therefore add no information.
+/// This does not hold for arbitrary rows: a repeated float field, for
+/// example, can change the conversion plan embedded in a lazy identity.
+pub(super) fn scalar_rows(members: &[Ty]) -> Option<Vec<Ty>> {
+    use crate::ty::SharedType;
+
+    fn add(ty: &Ty, rows: &mut Vec<Ty>, seen: &mut HashSet<SharedType>) -> bool {
+        match ty {
+            Ty::Named(named) if named.def.is_alias() && !named.def.is_recursive() => {
+                if let Some(key) = SharedType::for_conversion(ty)
+                    && !seen.insert(key)
+                {
+                    return true;
+                }
+                add(named.payload(), rows, seen)
+            }
+            Ty::Union(members) => members.iter().all(|member| add(member, rows, seen)),
+            Ty::Object(row)
+                if row.is_plain()
+                    && row.definitions().is_empty()
+                    && row.fields().iter().all(|(_, field)| {
+                        matches!(
+                            field,
+                            Ty::Int
+                                | Ty::Bool
+                                | Ty::String
+                                | Ty::Bytes
+                                | Ty::Range
+                                | Ty::None
+                                | Ty::Literal(_)
+                        )
+                    })
+                    && keys(row).is_some() =>
+            {
+                rows.push(ty.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    members
+        .iter()
+        .all(|member| add(member, &mut rows, &mut seen))
+        .then_some(rows)
+}
+
 /// Comparing target keys alone is ambiguous if two possible inputs have
 /// those keys but only one fits the corresponding field types. An exact
 /// test of the input's own keys can then recover the static choice without
