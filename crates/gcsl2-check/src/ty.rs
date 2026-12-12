@@ -950,12 +950,24 @@ impl TypeVar {
         // A blanket impl can also be reached through another trait's
         // receiver. Follow the already declared receiver types, never
         // a trait use whose payload we may be initialising right now.
-        fn reaches(ty: &Ty, owner: &DeclId, seen: &mut HashSet<DeclId>) -> bool {
+        fn reaches(ty: &Ty, owner: &DeclId, seen: &mut HashSet<SimpleArgument>) -> bool {
             match ty {
+                Ty::Named(named) if named.def.id() == owner => true,
+                // Reading the declaration of Alias<Id<X>> gives a
+                // parameter. Its applied payload gives Id<X>. Two uses
+                // of Alias with different arguments can expose different
+                // traits, including one reached only in a later arm.
+                Ty::Named(named) if !named.def.is_trait() && named.def.recursion_checked() => {
+                    if let Some(key) = SimpleArgument::of(ty, &mut 32)
+                        && !seen.insert(key)
+                    {
+                        return false;
+                    }
+                    reaches(named.payload(), owner, seen)
+                }
                 Ty::Named(named) => {
-                    named.def.id() == owner
-                        || (seen.insert(named.def.id().clone())
-                            && reaches(&named.def.target(), owner, seen))
+                    let key = SimpleArgument::Declared(Arc::as_ptr(&named.def), Box::new([]));
+                    seen.insert(key) && reaches(&named.def.target(), owner, seen)
                 }
                 Ty::Union(members) => members.iter().any(|ty| reaches(ty, owner, seen)),
                 _ => false,

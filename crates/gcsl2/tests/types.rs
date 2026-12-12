@@ -434,6 +434,48 @@ fn self_bounds_through_a_blanket_impl_keep_the_parameter_and_stop_unfolding() {
 }
 
 #[test]
+fn indirect_blanket_bounds_see_the_applied_receiver() {
+    for receiver in [
+        "Alias<Id<X>>",
+        "Alias<String> | Alias<Id<X>>",
+        "Box<Id<X>>",
+        "Many<Id<X>>",
+        "Choice<Int, Id<X>>",
+    ] {
+        let source = format!(
+            "type Alias<T> = T
+type Box<T> = distinct T
+type Many<T> = T | {{ next: Many<T> }}
+type Choice<A, B> = A | B
+type Id<T> = trait {{ fn id(): T }}
+impl<X> Id<X> for X {{ fn id(): X {{ this }} }}
+type Source<T> = trait {{ fn identity(): T }}
+impl<X> Source<X> for {receiver} {{ fn identity(): X {{ abort \"unused\" }} }}
+fn read<T: Source<T>>(x: T) {{ x == 1 }}
+1"
+        );
+        assert_eq!(value(&source), "1");
+    }
+    let source = "type Alias<T> = T
+type Id<T> = trait { fn id(): T }
+impl<X> Id<X> for X { fn id(): X { this } }
+type Source<T> = trait { fn identity(): T }
+impl<X> Source<X> for Alias<Id<X>> { fn identity(): X { this.id() } }
+fn read<T: Source<U>, U: Int>(x: T): Int { x }
+1";
+    assert_eq!(value(source), "1");
+    let guarded = source
+        .replace("Id<X>>", "Id<List<X>>>")
+        .replace("this.id()", "abort \"unused\"")
+        .replace(
+            "T: Source<U>, U: Int>(x: T): Int { x }",
+            "T: Source<T>>(x: T) { x == 1 }",
+        );
+    let error = failure(&guarded);
+    assert!(error.contains("cannot compare `T` with `Int`"), "{error}");
+}
+
+#[test]
 fn checking_a_generic_argument_follows_guarded_bounds_once() {
     for shape in ["List<$>", "{ next: $? }", "Type<$>", "{ [1]: $ }"] {
         let (bound, other) = (shape.replace('$', "T"), shape.replace('$', "U"));
