@@ -853,27 +853,86 @@ fn statement_reuse_preserves_every_fact_across_edits_in_separate_directories() {
 }
 
 #[test]
+fn shared_root_functions_are_checked_with_edited_packages() {
+    let top = Path::new("/proj");
+    let root = Path::new("/proj/mod.gcsl");
+    let recipe = Path::new("/proj/a/lib.gcsl");
+    let mut host = MemoryHost::new()
+        .with_file(root, "fn release(v: String): String { v }")
+        .with_file(recipe, "x = release(\"1\")")
+        .with_file("/proj/app/main.gcsl", "import a\npin = a.x")
+        .with_file("/proj/b/lib.gcsl", "y = release(\"2\")")
+        .with_file(
+            "/proj/c/lib.gcsl",
+            "fn call() { release(\"3\") }\nz = call()",
+        );
+    let mut session = Session::new(Arc::new(host.clone()), &Options::new());
+    for (file, text, skipped) in [
+        (recipe, "x = release(\"1\")", 0),
+        (recipe, "x = release(\"1.1\")", 2),
+        (recipe, "x = 1", 2),
+        (recipe, "x = release(2)", 0),
+        (recipe, "x = release(\"4\")", 2),
+        (root, "fn release(v: String): String { \"v{v}\" }", 0),
+        (recipe, "x = release(\"5\")", 2),
+        (
+            root,
+            "let suffix = \"-1\"\nfn release(v: String): String { v + suffix }",
+            0,
+        ),
+        (recipe, "x = release(\"6\")", 0),
+    ] {
+        session.set_text(file, text.to_owned());
+        host = host.with_file(file, text);
+        let actual = session.analyze_module(&Threads(3), top).unwrap();
+        let counts = session.computations();
+        let mut sources = SourceMap::new();
+        let fresh = crate::analyze_module(
+            &mut sources,
+            Arc::new(host.clone()),
+            &Options::new(),
+            &Sequential,
+            top,
+        )
+        .unwrap();
+        assert_eq!(
+            actual.canonical(&session.sources()),
+            fresh.canonical(&sources),
+            "{text}"
+        );
+        assert_eq!(
+            counts.get("ReusedUnitStatements").copied().unwrap_or(0),
+            skipped,
+            "{text}: {counts:?} {:?}",
+            actual.diagnostics
+        );
+    }
+}
+
+#[test]
 fn editing_every_statement_group_starts_a_new_baseline() {
     let top = Path::new("/proj");
     let a = Path::new("/proj/a/main.gcsl");
     let b = Path::new("/proj/b/main.gcsl");
-    let host = MemoryHost::new()
-        .with_file("/proj/mod.gcsl", "")
-        .with_file(a, "x = 0")
-        .with_file(b, "x = 0");
-    let mut session = Session::new(Arc::new(host), &Options::new());
-    session.analyze_module(&Sequential, top).unwrap();
-    session.computations();
-    for (n, path, reused) in [(1, a, 1), (2, b, 0), (3, b, 1), (4, a, 0), (5, a, 1)] {
-        session.set_text(path, format!("x = {n}"));
-        let result = session.analyze_module(&Sequential, top).unwrap();
-        assert!(result.diagnostics.is_empty());
-        let counts = session.computations();
-        assert_eq!(
-            counts.get("ReusedUnitStatements").copied().unwrap_or(0),
-            reused,
-            "edit {n}"
-        );
+    for root in ["", "fn helper(x: Int): Int { x }"] {
+        let host = MemoryHost::new()
+            .with_file("/proj/mod.gcsl", root)
+            .with_file(a, "x = 0")
+            .with_file(b, "x = 0");
+        let mut session = Session::new(Arc::new(host), &Options::new());
+        session.analyze_module(&Sequential, top).unwrap();
+        session.computations();
+        for (n, path, reused) in [(1, a, 1), (2, b, 0), (3, b, 1), (4, a, 0), (5, a, 1)] {
+            session.set_text(path, format!("x = {n}"));
+            let result = session.analyze_module(&Sequential, top).unwrap();
+            assert!(result.diagnostics.is_empty());
+            let counts = session.computations();
+            assert_eq!(
+                counts.get("ReusedUnitStatements").copied().unwrap_or(0),
+                reused,
+                "edit {n} with root {root:?}"
+            );
+        }
     }
 }
 

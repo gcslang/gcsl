@@ -118,6 +118,7 @@ target/release/examples/session "$PWD/target/m1000" 1 10
 python3 tools/bench_lsp.py --member target/m1000/pkgs/p0500/a.gcsl target/release/gcsl2
 python3 tools/bench_lsp.py --grid 1000 target/release/gcsl2
 python3 tools/bench_lsp.py --packages 250 target/release/gcsl2
+python3 tools/bench_lsp.py --packages 250 --shared target/release/gcsl2
 python3 tools/bench_lsp.py --wide-fields 3200 target/release/gcsl2
 target/release/examples/diagnostics
 target/release/examples/host 8000 1600 3
@@ -151,7 +152,8 @@ the first hover, then checks the definition sites and literal choices
 offered for a field.
 The package workload creates independent pairs of library and application
 directories. It edits a library's version in memory and checks that a hover
-in its importer shows the new literal after each edit.
+in its importer shows the new literal after each edit. Add `--shared`
+to compute releases with a function visible to every package.
 The wide-fields workload checks hover, definitions and completion for
 inferred and annotated objects.
 

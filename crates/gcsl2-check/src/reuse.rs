@@ -155,12 +155,17 @@ impl Declared {
             .statements
             .as_ref()
             .and_then(|s| s.active_groups(&dirty));
-        if active_groups.is_some()
-            || base
+        // Do not keep an exhausted statement baseline alive merely to
+        // reuse a helper function. Definition-only analyses can still
+        // benefit from any unchanged answer.
+        let useful = match &base.statements {
+            Some(_) => active_groups.is_some(),
+            None => base
                 .answers
                 .keys()
-                .any(|d| self.defs[d.0].unit().is_some_and(|u| !dirty.contains(&u)))
-        {
+                .any(|d| self.defs[d.0].unit().is_some_and(|u| !dirty.contains(&u))),
+        };
+        if useful {
             self.reused = Some(Reused {
                 base: base.clone(),
                 dirty,

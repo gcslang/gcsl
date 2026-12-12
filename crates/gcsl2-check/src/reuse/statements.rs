@@ -6,6 +6,8 @@
 //! This is narrower than definition reuse. A read of a unit can affect
 //! its warnings, so imports and nonempty enclosing scopes join groups in
 //! *both* directions. A shared empty directory has no names or statements.
+//! A root containing only public helper functions can instead be rechecked
+//! alongside each group, provided its own facts stay identical.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -40,6 +42,7 @@ struct Groups {
     units: Vec<UnitId>,
     by_unit: Vec<usize>,
     count: usize,
+    helpers: Option<UnitId>,
 }
 
 impl Groups {
@@ -54,6 +57,24 @@ impl Groups {
         {
             return None;
         }
+        // This scope cannot read a child or have a private name whose
+        // use by another file could change an unused-name warning. Keep
+        // ordinary functions only. In particular, no values, methods,
+        // imports, generic instances or effects in the enclosing scope.
+        let helpers = units.iter().copied().find(|&id| {
+            let unit = modules.unit(id);
+            unit.parent.is_none()
+                && !modules.is_library(id)
+                && !declared.units[id.index()].declarations.order.is_empty()
+                && modules.units().any(|(_, child)| child.parent == Some(id))
+                && unit.files.iter().all(|file| {
+                    file.parse.root().statements().all(|stmt| {
+                        matches!(stmt, gcsl2_syntax::ast::Stmt::FnDef(def)
+                            if def.prefix().is_none() && def.let_token().is_none()
+                                && def.extern_token().is_none() && def.type_params().is_none())
+                    })
+                })
+        });
         let mut edges = vec![Vec::new(); declared.units.len()];
         let mut join = |a: UnitId, b: UnitId| {
             edges[a.index()].push(b);
@@ -74,7 +95,9 @@ impl Groups {
             let mut above = unit.parent;
             while let Some(parent) = above {
                 if !declared.units[parent.index()].declarations.order.is_empty() {
-                    join(id, parent);
+                    if Some(parent) != helpers {
+                        join(id, parent);
+                    }
                     break;
                 }
                 above = modules.unit(parent).parent;
@@ -82,6 +105,9 @@ impl Groups {
         }
         for (at, target) in modules.targets() {
             let owner = modules.unit_of(at.file)?;
+            if Some(owner) == helpers || Some(target) == helpers {
+                return None;
+            }
             match (modules.is_library(owner), modules.is_library(target)) {
                 (false, false) => join(owner, target),
                 (true, true) => {}
@@ -100,7 +126,11 @@ impl Groups {
                 if let Some(other) = declared.defs[callee.0].unit()
                     && other != unit
                     && !modules.is_library(other)
+                    && Some(other) != helpers
                 {
+                    if Some(unit) == helpers {
+                        return None;
+                    }
                     join(unit, other);
                 }
             }
@@ -124,10 +154,11 @@ impl Groups {
             }
             count += 1;
         }
-        (count > 2).then(|| Self {
+        (count > 2 + usize::from(helpers.is_some())).then(|| Self {
             units: units.to_vec(),
             by_unit,
             count,
+            helpers,
         })
     }
 
@@ -313,6 +344,12 @@ impl Statements {
         let groups = &self.groups;
         let mut active = vec![false; groups.count];
         active[0] = true;
+        if let Some(root) = groups.helpers {
+            if dirty.contains(&root) {
+                return None;
+            }
+            active[groups.by_unit[root.index()]] = true;
+        }
         for unit in dirty {
             active[groups.by_unit[unit.index()]] = true;
         }
@@ -347,6 +384,12 @@ impl Statements {
         let mut parts = groups.split(declared, &mut facts.program)?;
         if parts[0] != self.parts[0] {
             return None;
+        }
+        if let Some(root) = groups.helpers {
+            let index = groups.by_unit[root.index()];
+            if parts[index] != self.parts[index] {
+                return None;
+            }
         }
         for (index, part) in parts.iter_mut().enumerate() {
             if !active[index] {

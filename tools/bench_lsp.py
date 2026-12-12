@@ -33,9 +33,11 @@ def wide_records(root, count):
         yield case, path
 
 
-def packages(root, count):
-    """Generate pairs of library and application packages with no global helpers."""
-    (root / "mod.gcsl").write_text("")
+def packages(root, count, shared):
+    """Generate pairs of libraries and applications, optionally sharing a helper."""
+    helper = 'fn revision(v: String): String { "{v}-1" }\n'
+    release = "revision(version)" if shared else '"{version}-1"'
+    (root / "mod.gcsl").write_text(helper if shared else "")
     for i in range(count):
         lib = root / f"lib-{i}"
         app = root / f"app-{i}"
@@ -43,7 +45,7 @@ def packages(root, count):
         app.mkdir()
         (lib / "package.gcsl").write_text(
             f'name = "lib-{i}"\nversion = "1.0"\n'
-            'release = "{version}-1"\n'
+            f'release = {release}\n'
             'outputs = for suffix in ["", "-devel", "-debug"] {\n'
             '    { id = "{name}{suffix}"; files = ["usr/lib/{name}.so"] }\n'
             '}\n'
@@ -232,6 +234,8 @@ async def main():
     fixture = parser.add_mutually_exclusive_group()
     fixture.add_argument("--packages", type=int, metavar="PAIRS",
                          help="edit a package version and hover in its importer")
+    parser.add_argument("--shared", action="store_true",
+                        help="compute releases with a helper shared by all --packages")
     fixture.add_argument("--grid", type=int, metavar="ROWS",
                         help="measure didOpen to field hover instead of function completion")
     fixture.add_argument("--wide-fields", type=int, metavar="COUNT",
@@ -241,13 +245,15 @@ async def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--queries", type=int, default=5)
     args = parser.parse_args()
+    if args.shared and not args.packages:
+        parser.error("--shared requires --packages")
     if any(n is not None and n < 1 for n in
            (args.functions, args.repeat, args.queries, args.grid, args.packages, args.wide_fields)):
         parser.error("counts must be positive")
     binaries = [path.resolve(strict=True) for path in args.binaries]
     with tempfile.TemporaryDirectory(dir="target") as directory:
         if args.packages:
-            cases = [("packages", packages(Path(directory).resolve(), args.packages))]
+            cases = [("packages", packages(Path(directory).resolve(), args.packages, args.shared))]
         elif args.wide_fields:
             cases = list(wide_records(Path(directory).resolve(), args.wide_fields))
         elif args.grid:
