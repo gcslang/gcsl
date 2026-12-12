@@ -1466,6 +1466,109 @@ fn disjoint_records(members: &[Ty]) -> bool {
         })
 }
 
+/// Two plain records of literal fields can absorb one another only if
+/// they have exactly the same fields and values, in any order. Keep the
+/// first such row and compare it structurally against every other kind of
+/// member, including records with wider fields.
+#[derive(Default)]
+struct RecordIndex {
+    first: Vec<Option<usize>>,
+    other: Vec<usize>,
+}
+
+impl RecordIndex {
+    fn new(members: &[(usize, Ty)]) -> Self {
+        if members.len() < 16 || !members.iter().any(|(_, ty)| matches!(ty, Ty::Object(_))) {
+            return Self::default();
+        }
+        let mut rows = HashMap::new();
+        let mut first = Vec::with_capacity(members.len());
+        let mut other = Vec::new();
+        for (i, (_, ty)) in members.iter().enumerate() {
+            if let Some(key) = Self::key(ty) {
+                first.push(Some(*rows.entry(key).or_insert(i)));
+            } else {
+                first.push(None);
+                other.push(i);
+            }
+        }
+        Self { first, other }
+    }
+
+    fn key(ty: &Ty) -> Option<Vec<(&str, Option<&Literal>)>> {
+        let Ty::Object(row) = ty else { return None };
+        if !row.is_plain() || !row.definitions.is_empty() {
+            return None;
+        }
+        let mut key = Vec::with_capacity(row.fields.len());
+        for (name, ty) in &row.fields {
+            let value = match ty {
+                Ty::Literal(value) => Some(value),
+                Ty::None => None,
+                _ => return None,
+            };
+            key.push((&**name, value));
+        }
+        key.sort_unstable_by_key(|&(name, _)| name);
+        if key.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return None;
+        }
+        Some(key)
+    }
+
+    /// A later identical row cannot absorb the first and will itself
+    /// be dropped. When placing origins, a surviving first row must also
+    /// precede every other possible holder, or it too would have dropped.
+    fn find(&self, index: usize, len: usize, matches: impl Fn(usize) -> bool) -> Option<usize> {
+        if let Some(&Some(first)) = self.first.get(index) {
+            std::iter::once(first)
+                .chain(self.other.iter().copied())
+                .find(|&i| matches(i))
+        } else {
+            (0..len).find(|&i| matches(i))
+        }
+    }
+
+    /// Simplifies the nonliteral members in place. Keep original indices
+    /// until every dropped row has contributed its field origins.
+    fn simplify(&self, members: &mut Vec<(usize, Ty)>) {
+        let mut absorbed = Vec::with_capacity(members.len());
+        for (position, (_, member)) in members.iter().enumerate() {
+            // Drop a member that fits inside another, keeping the first of
+            // two equal ones.
+            let holder = self.find(position, members.len(), |i| {
+                let other = &members[i].1;
+                i != position
+                    && member.fits_strictly(other)
+                    && (!other.fits_strictly(member) || i < position)
+            });
+            absorbed.push(holder.is_some());
+        }
+        // Where a dropped object's fields were written is where those of
+        // the object that holds it could have been.
+        for (position, &dropped) in absorbed.iter().enumerate() {
+            let member = &members[position].1;
+            let Ty::Object(object) = member else { continue };
+            if !dropped || object.origins.is_none() {
+                continue;
+            }
+            let index = self.find(position, members.len(), |i| {
+                !absorbed[i]
+                    && matches!(members[i].1, Ty::Object(_))
+                    && member.fits_strictly(&members[i].1)
+            });
+            let Some(i) = index else { continue };
+            let Ty::Object(holder) = &members[i].1 else {
+                unreachable!()
+            };
+            let origins = merge_origins(holder.origins.as_ref(), object.origins.as_ref());
+            members[i].1 = Ty::Object(Arc::new((**holder).clone().with_origins(origins)));
+        }
+        let mut absorbed = absorbed.into_iter();
+        members.retain(|_| !absorbed.next().expect("each member was considered"));
+    }
+}
+
 impl Ty {
     /// The empty object's type, `{}`.
     pub fn empty_object() -> Self {
@@ -1515,41 +1618,10 @@ impl Ty {
                 .map_or(0, |(index, _)| *index);
             others.push((at, Ty::Bool));
         }
-        let mut kept: Vec<(usize, Ty)> = Vec::with_capacity(others.len() + literals.len());
-        // Objects dropped that say where their fields were written.
-        let mut placed: Vec<Arc<ObjectTy>> = Vec::new();
-        for (position, (index, member)) in others.iter().enumerate() {
-            // Drop a member that fits inside another, keeping the first of
-            // two equal ones.
-            let absorbed = others
-                .iter()
-                .enumerate()
-                .any(|(other_position, (_, other))| {
-                    other_position != position
-                        && member.fits_strictly(other)
-                        && (!other.fits_strictly(member) || other_position < position)
-                });
-            if !absorbed {
-                kept.push((*index, member.clone()));
-            } else if let Ty::Object(object) = member
-                && object.origins.is_some()
-            {
-                placed.push(object.clone());
-            }
-        }
+        RecordIndex::new(&others).simplify(&mut others);
+        let mut kept = others;
+        kept.reserve(literals.len());
         let others_kept = kept.len();
-        // Where a dropped object's fields were written is where those of
-        // the object that holds it could have been.
-        for object in placed {
-            let member = Ty::Object(object.clone());
-            if let Some((_, Ty::Object(holder))) = kept[..others_kept]
-                .iter_mut()
-                .find(|(_, other)| matches!(other, Ty::Object(_)) && member.fits_strictly(other))
-            {
-                let origins = merge_origins(holder.origins.as_ref(), object.origins.as_ref());
-                *holder = Arc::new((**holder).clone().with_origins(origins));
-            }
-        }
         for (index, literal) in literals {
             if !kept[..others_kept]
                 .iter()
@@ -3518,6 +3590,58 @@ mod tests {
             Ty::union(rows.iter().chain(&rows).cloned()).members().len(),
             rows.len()
         );
+    }
+
+    #[test]
+    fn repeated_values_in_every_column_keep_distinct_rows_in_source_order() {
+        let rows: Vec<_> = (0..64)
+            .map(|n| object(&[("kind", int(n % 8)), ("id", int(n / 8))]))
+            .collect();
+        let duplicates = (0..64).map(|n| object(&[("id", int(n / 8)), ("kind", int(n % 8))]));
+        let actual = Ty::union(rows.iter().cloned().chain(duplicates));
+        assert_eq!(&*actual.members(), rows);
+    }
+
+    #[test]
+    fn indexed_and_exhaustive_record_fitting_keep_the_same_field_origins() {
+        use crate::facts::SymbolKey;
+
+        // A dropped row can fit several wider rows. Rotate both those
+        // holders and the exact duplicates through every position.
+        let mut rows: Vec<_> = (0..32)
+            .map(|n| {
+                let mut fields = vec![("kind", int(n % 4)), ("id", int((n / 4) % 4))];
+                if n >= 16 {
+                    fields.reverse();
+                }
+                object(&fields)
+            })
+            .collect();
+        rows.extend([
+            object(&[("kind", int(1)), ("id", Ty::Int)]),
+            object(&[("kind", Ty::Int), ("id", int(2))]),
+            object(&[("kind", Ty::None), ("id", Ty::None)]),
+            object(&[("kind", int(2))]),
+            object(&[("id", int(2)), ("kind", int(1))]),
+        ]);
+        for (i, ty) in rows.iter_mut().enumerate() {
+            let Ty::Object(row) = ty else { unreachable!() };
+            let key = SymbolKey::BuiltIn(format!("row-{i}").into());
+            let origins: Origins = vec![("kind".into(), Arc::from([key]))].into();
+            Arc::make_mut(row).origins = Some(origins);
+        }
+        rows.push(Ty::String);
+        for _ in 0..rows.len() {
+            let mut actual: Vec<_> = rows.iter().cloned().enumerate().collect();
+            let mut expected = actual.clone();
+            RecordIndex::default().simplify(&mut expected);
+            RecordIndex::new(&actual).simplify(&mut actual);
+            assert_eq!(actual, expected);
+            for ((_, a), (_, b)) in actual.iter().zip(&expected) {
+                assert_eq!(a.field_origins("kind"), b.field_origins("kind"));
+            }
+            rows.rotate_left(1);
+        }
     }
 
     #[test]

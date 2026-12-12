@@ -22,6 +22,26 @@ def records(n):
     yield "dynamic", f"let xs = {rows}\nlet i: Int = 0\nxs[i].a", "0"
 
 
+def unions(n):
+    # No single field identifies a row in the grid. Repeating the grid
+    # adds exact duplicates, reversing fields changes only the layout,
+    # and a nonliteral last row can absorb several earlier ones.
+    def program(rows, prefix=""):
+        return prefix + "let xs = [" + ", ".join(rows) + "]\nlet i: Int = 0\nxs[i].a"
+
+    def row(i, a, reverse=False):
+        kind = f'kind = "k{i % 16}"'
+        return f"{{ a = {a}\n{kind} }}" if reverse else f"{{ {kind}\na = {a} }}"
+
+    yield "unique", program(row(i, i) for i in range(n)), "0"
+    yield "grid", program(row(i, i // 16) for i in range(n)), "0"
+    yield "repeats", program(row(i, i // 32) for i in range(n)), "0"
+    yield "reordered", program(row(i, i // 16, i % 3 == 0) for i in range(n)), "0"
+    mixed = [row(i, i // 16) for i in range(n - 1)] + [row(n - 1, "j")]
+    yield "broad", program(mixed, "let j: Int = 0\n"), "0"
+    yield "constant", program(row(0, 0) for _ in range(n)), "0"
+
+
 def collections(n):
     append = f"let mut xs: List<Int> = []\nfor i in 0..{n} {{ xs := xs + [i] }}"
     yield "append", append + "\nxs.len()", str(n)
@@ -55,7 +75,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--suite", choices=("records", "collections", "both"), default="both")
+    parser.add_argument("--suite", choices=("records", "collections", "unions", "both"), default="both")
     parser.add_argument("--sizes", nargs="+", type=int)
     args = parser.parse_args()
     if args.repeat < 1 or any(n < 1 for n in args.sizes or []):
@@ -64,8 +84,13 @@ def main():
     print("median ms", *binaries)
     with tempfile.TemporaryDirectory(dir="target") as directory:
         path = Path(directory) / "bench.gcsls"
-        for suite, sizes in [(records, [500, 1000, 2000]), (collections, [2000, 4000, 8000])]:
-            if args.suite not in ("both", suite.__name__):
+        selected = ("records", "collections") if args.suite == "both" else (args.suite,)
+        for suite, sizes in [
+            (records, [500, 1000, 2000]),
+            (collections, [2000, 4000, 8000]),
+            (unions, [500, 1000, 2000]),
+        ]:
+            if suite.__name__ not in selected:
                 continue
             for n in args.sizes or sizes:
                 for name, text, expected in suite(n):
