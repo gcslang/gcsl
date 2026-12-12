@@ -79,6 +79,10 @@ resolves imports from local files and stops after checking.
    object pattern also gets no offer to prefix it with `_`, because
    that would read a different field.
 
+   If a `??` default can never run, the checker warns and offers to
+   remove it. When the edit would delete a comment, the warning stays
+   and you can decide where to keep the comment before editing by hand.
+
 5. Use the editor's project symbol picker to find declarations by name
    across modules you have opened. Search includes unopened files in
    those modules and uses any unsaved edits. It also includes individual

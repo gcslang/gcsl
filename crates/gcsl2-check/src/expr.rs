@@ -620,7 +620,7 @@ impl Checker<'_> {
         if let Some((op, _, _)) = steps.first()
             && matches!(op, BinaryOp::Pow | BinaryOp::Coalesce)
         {
-            return self.right_chain(first, steps);
+            return self.right_chain(binary, first, steps);
         }
         let start = binary.syntax().text_range().start();
         let mut left = match &first {
@@ -706,6 +706,7 @@ impl Checker<'_> {
     /// the chain is.
     fn right_chain(
         &mut self,
+        binary: &BinaryExpr,
         first: Option<Expr>,
         steps: Vec<gcsl2_syntax::ast::BinaryStep>,
     ) -> Typed {
@@ -750,6 +751,17 @@ impl Checker<'_> {
         let (last, end_span) = operands.pop().expect("there are operands");
         let mut right = last;
         let end = end_span.range.end();
+        // Each unused default is a suffix of this same chain. Look for
+        // comments only on a warning, and only once even for a long chain.
+        let last_comment = std::cell::LazyCell::new(|| {
+            binary
+                .syntax()
+                .descendants_with_tokens()
+                .filter(|element| element.kind() == SyntaxKind::Comment)
+                .map(|element| element.text_range().start())
+                .filter(|at| *at < end)
+                .last()
+        });
         while let (Some((left, left_span)), Some(op)) = (operands.pop(), ops.pop()) {
             let span = Span::new(
                 self.file,
@@ -757,7 +769,8 @@ impl Checker<'_> {
             );
             right = match (left, right) {
                 (Some(left), Some(right)) => {
-                    let typed = self.binary_op(op, &Operands { left, right }, span);
+                    let removable = || last_comment.is_none_or(|at| at < left_span.range.end());
+                    let typed = self.apply_binary(op, &Operands { left, right }, span, &removable);
                     typed.node.map(|node| Operand {
                         node,
                         ty: typed.ty,
@@ -791,6 +804,16 @@ impl Checker<'_> {
     /// inferred type never constrains, so the code may be there for what
     /// `x` is later made.
     pub(crate) fn binary_op(&mut self, op: BinaryOp, operands: &Operands, span: Span) -> Typed {
+        self.apply_binary(op, operands, span, &|| true)
+    }
+
+    fn apply_binary(
+        &mut self,
+        op: BinaryOp,
+        operands: &Operands,
+        span: Span,
+        removable_default: &dyn Fn() -> bool,
+    ) -> Typed {
         let (left, right) = (&operands.left, &operands.right);
         // A lambda's parameter with no type yet takes the type the other
         // operand's says.
@@ -834,7 +857,7 @@ impl Checker<'_> {
             BinaryOp::Pow => ArithOp::Pow,
             BinaryOp::And | BinaryOp::Or => return self.logical(op, operands, span),
             BinaryOp::In | BinaryOp::NotIn => return self.contains(op, operands, span),
-            BinaryOp::Coalesce => return self.coalesce(operands, span),
+            BinaryOp::Coalesce => return self.coalesce(operands, span, removable_default),
             BinaryOp::Union => {
                 if let Some(union) = self.type_union(left, right, span) {
                     return union;
@@ -911,7 +934,7 @@ impl Checker<'_> {
 
     /// `a ?? b`: `a`, unless it is `none`, in which case `b`, which is
     /// only computed then.
-    fn coalesce(&mut self, operands: &Operands, span: Span) -> Typed {
+    fn coalesce(&mut self, operands: &Operands, span: Span, removable: &dyn Fn() -> bool) -> Typed {
         let (left, right) = (&operands.left, &operands.right);
         let may_be_none = left
             .ty
@@ -923,17 +946,18 @@ impl Checker<'_> {
                 self.file,
                 gcsl2_diagnostics::TextRange::new(left.span.range.end(), right.span.range.end()),
             );
-            self.report(
-                Diagnostic::warning(
-                    format!(
-                        "`??` gives a default for `none`, but this is never `none`: it is {}",
-                        left.ty.with_article()
-                    ),
-                    left.span,
-                )
-                .with_label(right.span, "so this is never used")
-                .with_suggestion("remove the default", unused, ""),
-            );
+            let mut warning = Diagnostic::warning(
+                format!(
+                    "`??` gives a default for `none`, but this is never `none`: it is {}",
+                    left.ty.with_article()
+                ),
+                left.span,
+            )
+            .with_label(right.span, "so this is never used");
+            if removable() {
+                warning = warning.with_suggestion("remove the default", unused, "");
+            }
+            self.report(warning);
             return Typed::new(left.node, left.ty.clone());
         }
         let slot = self.slot(left.node);

@@ -104,6 +104,33 @@ fn quick_fixes_do_not_rename_fields_read_by_an_object_pattern() {
 }
 
 #[test]
+fn default_fixes_leave_comments_in_standalone_and_chained_defaults() {
+    for (text, warnings, edits) in [
+        ("1 ?? # keep 😀\r\n 2", 1, 0),
+        ("1 ?? ( # keep\n 2)", 1, 0),
+        ("1 ?? 2 ?? # keep\n 3", 2, 0),
+        ("1 ?? # keep\n 2 ?? 3", 2, 1),
+        ("1 ?? \"# string\"", 1, 1),
+        ("1 ?? 2 # outside", 1, 1),
+    ] {
+        let mut sources = SourceMap::new();
+        let outcome = run(&mut sources, "input", text);
+        assert_eq!(outcome.diagnostics.len(), warnings, "{text}");
+        let suggestions: Vec<_> = outcome
+            .diagnostics
+            .iter()
+            .flat_map(|diagnostic| &diagnostic.suggestions)
+            .collect();
+        assert_eq!(suggestions.len(), edits, "{text}");
+        for suggestion in suggestions {
+            assert_eq!(suggestion.message, "remove the default");
+            let range = suggestion.edits[0].span.range;
+            assert!(!text[range].contains("# keep"));
+        }
+    }
+}
+
+#[test]
 fn applying_a_quick_fix_keeps_the_rest_of_the_source_and_checks() {
     for (text, expected) in [
         (
