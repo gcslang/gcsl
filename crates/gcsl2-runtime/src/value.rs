@@ -212,21 +212,19 @@ impl Value {
     }
 
     /// Makes an object. If a key is repeated, its last value wins and the
-    /// field retains its first position.
+    /// field retains its first position and key (even for `1` and `1.0`).
     pub fn object<K: Into<Key>>(fields: impl IntoIterator<Item = (K, Value)>) -> Self {
-        let mut names: Vec<FieldName> = Vec::new();
-        let mut values = Vec::new();
+        let mut made = Gathered::default();
         for (key, value) in fields {
             let key = key.into();
             let value = Lazy::done(value);
-            if let Some(index) = names.iter().position(|field| field.key.same(&key)) {
-                values[index] = value;
+            if let Some(index) = made.position(&key) {
+                made.values[index] = value;
             } else {
-                names.push(FieldName::keyed(key));
-                values.push(value);
+                made.append(FieldName::keyed(key), value);
             }
         }
-        Self::Object(Object::new(Arc::new(Shape::new(names)), values.into()))
+        Self::Object(made.finish())
     }
 
     /// Whether a raw value can cross from a host into a graph. Executable
@@ -525,11 +523,20 @@ impl KeyIndex {
 
     /// Where the field of `fields` whose key is `key` is.
     pub(crate) fn find(&self, fields: &[FieldName], key: &Key) -> Option<usize> {
+        self.find_by(fields, key.hash_value(), |other| other.same(key))
+    }
+
+    fn find_by(
+        &self,
+        fields: &[FieldName],
+        hash: u64,
+        matches: impl Fn(&Key) -> bool,
+    ) -> Option<usize> {
         self.0
-            .get(&key.hash_value())?
+            .get(&hash)?
             .iter()
             .copied()
-            .find(|&position| fields[position].key.same(key))
+            .find(|&position| matches(&fields[position].key))
     }
 }
 
@@ -578,9 +585,20 @@ impl Shape {
         if self.fields.len() <= SEARCHED {
             return self.fields.iter().position(|field| field.key.same(key));
         }
+        self.index().find(&self.fields, key)
+    }
+
+    fn position_named(&self, name: &str) -> Option<usize> {
+        if self.fields.len() <= SEARCHED {
+            return self.fields.iter().position(|field| field.key.is(name));
+        }
+        self.index()
+            .find_by(&self.fields, Key::hash_name(name), |key| key.is(name))
+    }
+
+    fn index(&self) -> &KeyIndex {
         self.index
             .get_or_init(|| Box::new(KeyIndex::of(&self.fields)))
-            .find(&self.fields, key)
     }
 }
 
@@ -611,6 +629,12 @@ impl Gathered {
             self.values[position] = value;
             return Some(position);
         }
+        self.append(name, value);
+        None
+    }
+
+    /// Adds a field known to have a new key.
+    fn append(&mut self, name: FieldName, value: Lazy) {
         let position = self.names.len();
         if let Some(index) = &mut self.index {
             index.insert(&name.key, position);
@@ -620,7 +644,6 @@ impl Gathered {
         if self.index.is_none() && self.names.len() > SEARCHED {
             self.index = Some(KeyIndex::of(&self.names));
         }
-        None
     }
 
     /// The object of the fields' keys, holding `values` in their place.
@@ -1231,11 +1254,7 @@ impl Object {
     /// The value of the field named `name`, if there is one and it has been
     /// computed.
     pub fn get(&self, name: &str) -> Option<Value> {
-        let index = self
-            .shape()
-            .fields()
-            .iter()
-            .position(|field| field.key.is(name))?;
+        let index = self.shape().position_named(name)?;
         self.field(index)
     }
 
@@ -1441,6 +1460,40 @@ mod tests {
         // for definitions: with an `Arc`'s two counts, 56 bytes, which the
         // allocator gives the same chunk as before objects held them.
         assert_eq!(std::mem::size_of::<ObjectData>(), 40);
+    }
+
+    #[test]
+    fn host_objects_keep_the_first_key_and_last_value_across_the_index_threshold() {
+        for count in [1, SEARCHED - 1, SEARCHED, 4 * SEARCHED] {
+            let integer = Key::from_value(Value::from(1_i64));
+            let float = Key::from_value(Value::Float(Float::new(1.0).unwrap()));
+            let named = (0..count).map(|i| (Key::from(format!("n{i}")), Value::from(i as i64)));
+            let fields = [(integer.clone(), Value::None)]
+                .into_iter()
+                .chain(named)
+                .chain([
+                    (float.clone(), Value::from(-1_i64)),
+                    (Key::from("n0"), Value::from(-2_i64)),
+                ]);
+            let Value::Object(object) = Value::object(fields) else {
+                unreachable!()
+            };
+            assert_eq!(object.shape().fields().len(), count + 1);
+            assert!(matches!(
+                object.shape().fields()[0].key.to_value(),
+                Value::Int(_)
+            ));
+            assert_eq!(object.shape().position(&float), Some(0));
+            assert_eq!(object.field(0).unwrap().to_string(), "-1");
+            assert_eq!(object.get("n0").unwrap().to_string(), "-2");
+            assert!(object.get("missing").is_none());
+            for i in 1..count {
+                assert_eq!(
+                    object.get(&format!("n{i}")).unwrap().to_string(),
+                    i.to_string()
+                );
+            }
+        }
     }
 
     #[test]

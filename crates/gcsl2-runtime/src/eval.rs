@@ -5861,7 +5861,7 @@ fn field_index(object: &Object, key: &Key, hint: u32) -> Option<usize> {
     if fields.get(hint).is_some_and(|field| field.key.same(key)) {
         return Some(hint);
     }
-    fields.iter().position(|field| field.key.same(key))
+    object.shape().position(key)
 }
 
 /// The definitions of kinds other than `fn` the object `object` makes

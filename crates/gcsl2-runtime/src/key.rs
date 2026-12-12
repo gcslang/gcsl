@@ -83,16 +83,22 @@ impl Key {
         }
     }
 
+    /// The hash of a name looked up without allocating a key.
+    pub(crate) fn hash_name(name: &str) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::hash::DefaultHasher::new();
+        0u8.hash(&mut hasher);
+        name.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// A hash of the key that agrees with [`same`](Self::same): keys that
     /// are the same hash alike.
     pub fn hash_value(&self) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
         let mut hasher = std::hash::DefaultHasher::new();
         match self {
-            Key::Name(name) => {
-                0u8.hash(&mut hasher);
-                name.hash(&mut hasher);
-            }
+            Key::Name(name) => return Self::hash_name(name),
             Key::Extern(host) => {
                 1u8.hash(&mut hasher);
                 host.mark().id.hash(&mut hasher);
