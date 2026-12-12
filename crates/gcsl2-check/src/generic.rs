@@ -185,7 +185,7 @@ impl Checker<'_> {
         // Checked once with the undecided parameters' types unknown, which
         // finds the mistakes that do not depend on them, and accepts what
         // does.
-        let errors = self.error_count();
+        let errors = self.diagnostics.error_count();
         let spec = FunctionSpec {
             params: params.clone(),
             expected: None,
@@ -204,7 +204,7 @@ impl Checker<'_> {
             span,
         };
         let (checked, _, _) = self.function(spec);
-        let failed = self.error_count() > errors;
+        let failed = self.diagnostics.error_count() > errors;
         let param_tys = match checked {
             Ok((_, ty)) | Err(Some(ty)) => ty.params.clone(),
             Err(None) => return Typed::ERROR,
@@ -264,13 +264,6 @@ impl Checker<'_> {
     pub(crate) fn nesting(&self) -> usize {
         const INSTANCE: usize = crate::function::MAX_NESTED_DEFINITIONS / MAX_NESTED_INSTANCES;
         self.on_demand.len() + INSTANCE * self.instances_checking
-    }
-
-    fn error_count(&self) -> usize {
-        self.diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.is_error())
-            .count()
     }
 
     /// What a lambda made here sees.
@@ -770,7 +763,7 @@ impl Checker<'_> {
         self.instances_checking -= 1;
         let problems: Vec<(Span, String)> = self
             .diagnostics
-            .drain(mark..)
+            .drain_from(mark)
             .filter(|diagnostic| diagnostic.is_error())
             .map(|diagnostic| (diagnostic.primary.span, diagnostic.message))
             .collect();

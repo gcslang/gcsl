@@ -75,6 +75,7 @@ mod named;
 mod object;
 mod operation;
 mod replacement;
+mod reports;
 mod reuse;
 mod shared;
 mod steps;
@@ -1095,9 +1096,7 @@ impl Declared {
         let meanings = Arc::new(std::mem::take(&mut checker.type_defs));
         let mut reported: Vec<Vec<Diagnostic>> = vec![Vec::new(); ids.len()];
         let mut too_deep_at = vec![None; ids.len()];
-        let diagnostics = std::mem::take(&mut checker.diagnostics);
-        let reported_in = std::mem::take(&mut checker.reported_in);
-        for (diagnostic, reported_in) in diagnostics.into_iter().zip(reported_in) {
+        for (diagnostic, reported_in) in checker.diagnostics.take() {
             let Some(at) = ids.iter().position(|id| Some(*id) == reported_in) else {
                 continue;
             };
@@ -1418,26 +1417,18 @@ impl Declared {
         let mut mentions: Vec<((FileId, FileId), Span)> =
             std::mem::take(&mut checker.mentions).into_iter().collect();
         mentions.sort_by_key(|((from, to), _)| (from.index(), to.index()));
-        let reported_in = std::mem::take(&mut checker.reported_in);
         // A definition this computation checked in place, having no answer
         // of its own, and found wrong: the program would check it again
         // where it takes this answer, once the unit's bindings are all
         // made, which can find otherwise, as when a value of the unit needs
         // itself through the definition. So the statements are checked in
         // place, where what is wrong in it is found where it is here.
-        if reported_in
-            .iter()
-            .skip(declared.diagnostics.len())
-            .any(Option::is_some)
-        {
-            return None;
-        }
         let mut diagnostics = Vec::new();
         let mut too_deep_at = None;
-        for diagnostic in std::mem::take(&mut checker.diagnostics)
-            .into_iter()
-            .skip(declared.diagnostics.len())
-        {
+        for (diagnostic, owner) in checker.diagnostics.take() {
+            if owner.is_some() {
+                return None;
+            }
             if too_deep && diagnostic.message == TOO_DEEP {
                 too_deep_at = Some(diagnostics.len());
             }
@@ -1907,16 +1898,15 @@ impl Checker<'_> {
             self.builder.reopen_only(open);
             typed
         };
-        if !self.diagnostics.iter().any(Diagnostic::is_error) {
+        if self.diagnostics.error_count() == 0 {
             self.message_body();
         }
         let facts = self.program_facts();
         let externs = self.extern_uses_of(None);
-        let host_declarations =
-            self.host_declarations(!self.diagnostics.iter().any(Diagnostic::is_error));
+        let host_declarations = self.host_declarations(self.diagnostics.error_count() == 0);
         let mut root_type = gcsl2_runtime::types::RtType::Any;
         let mut operations = Vec::new();
-        let has_errors = self.diagnostics.iter().any(Diagnostic::is_error);
+        let has_errors = self.diagnostics.error_count() != 0;
         let program = match typed.node {
             Some(node) if !has_errors => {
                 // Each definition taken from its answer is a fragment of
@@ -1989,7 +1979,7 @@ impl Checker<'_> {
             ty: typed.ty,
             root_type,
             host_declarations,
-            diagnostics: std::mem::take(&mut self.diagnostics),
+            diagnostics: self.diagnostics.finish(),
             externs,
             operations,
             facts,
@@ -2157,7 +2147,7 @@ impl Checker<'_> {
         self.finish_units();
         self.main_lines(None);
         let facts = self.program_facts();
-        (std::mem::take(&mut self.diagnostics), facts)
+        (self.diagnostics.finish(), facts)
     }
 }
 
@@ -2230,7 +2220,7 @@ impl Checker<'_> {
             sealed: layered::Fixed::default(),
             file_preludes: layered::Fixed::new(file_preludes),
             builder: ProgramBuilder::new(),
-            diagnostics: Vec::new(),
+            diagnostics: reports::Reports::default(),
             scopes: Scopes::default(),
             declaring: None,
             changes: Vec::new(),
@@ -2319,7 +2309,6 @@ impl Checker<'_> {
             file_lines: HashMap::new(),
             body_kinds: Vec::new(),
             body_fails: Vec::new(),
-            reported_in: Vec::new(),
             units_begun_at: Vec::new(),
             answering: false,
             unanswerable: false,
@@ -2360,7 +2349,7 @@ impl Checker<'_> {
 
     /// What this checker, which has declared a program and checked none of
     /// its code, declared: to share with the computations that check it.
-    fn into_declared(self) -> Declared {
+    fn into_declared(mut self) -> Declared {
         debug_assert!(
             self.unit_stack.is_empty()
                 && self.file_values.is_empty()
@@ -2409,7 +2398,7 @@ impl Checker<'_> {
             sealed: self.sealed,
             file_preludes: self.file_preludes,
             builder: self.builder,
-            diagnostics: self.diagnostics,
+            diagnostics: self.diagnostics.finish(),
             scopes: self.scopes.scopes,
             bindings: self.scopes.bindings.into_shared(),
             next_seq: self.next_seq,
@@ -2486,7 +2475,17 @@ impl Checker<'_> {
             } else {
                 declared.builder.clone()
             },
-            diagnostics: declared.diagnostics.clone(),
+            // Only the whole program publishes declaration diagnostics.
+            // Independent answers start with an empty, private log.
+            diagnostics: {
+                let mut reports = reports::Reports::default();
+                if !answering {
+                    for diagnostic in &declared.diagnostics {
+                        reports.push(diagnostic.clone(), None);
+                    }
+                }
+                reports
+            },
             scopes,
             declaring: None,
             changes: Vec::new(),
@@ -2591,7 +2590,6 @@ impl Checker<'_> {
             } else {
                 declared.body_fails.clone()
             },
-            reported_in: vec![None; declared.diagnostics.len()],
             units_begun_at: Vec::new(),
             answering,
             unanswerable: false,
@@ -2840,7 +2838,7 @@ pub(crate) struct Checker<'a> {
     /// The unit of each file's host prelude, if its host gives it one.
     file_preludes: layered::Fixed<HashMap<FileId, UnitId>>,
     builder: ProgramBuilder,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: reports::Reports,
     scopes: Scopes,
     /// The name of the binding whose value is being checked, which is not
     /// defined yet.
@@ -2928,7 +2926,7 @@ pub(crate) struct Checker<'a> {
     /// [`operation`].
     operations: Vec<(Span, gcsl2_runtime::ir::OpId)>,
     /// Each use of an `extern` declaration found, with the top-level
-    /// definition being checked when it was, as for `reported_in`.
+    /// definition being checked when it was, as for diagnostics.
     extern_uses: Vec<(Option<function::DefId>, ExternUse)>,
     /// The arguments of the generic call being checked that were checked
     /// already, to work out its type arguments, by their places in the
@@ -3095,11 +3093,6 @@ pub(crate) struct Checker<'a> {
     /// What is known about whether each body's nodes can fail, by the
     /// body's number.
     body_fails: Vec<failure::BodyFails>,
-    /// The top-level definition being checked when each of `diagnostics`
-    /// was reported, if one was: the innermost, so that what is reported
-    /// in a definition it uses is that one's. See
-    /// [`Declared::check_definition`].
-    reported_in: Vec<Option<function::DefId>>,
     /// How many definitions were being checked when each unit being
     /// checked, or given its object, was begun, innermost last.
     units_begun_at: Vec<usize>,
@@ -3361,16 +3354,14 @@ impl Checker<'_> {
     }
 
     fn report(&mut self, diagnostic: Diagnostic) {
-        self.diagnostics.push(diagnostic);
-        self.reported_in.push(self.checking_definition());
+        self.report_in(diagnostic, self.checking_definition());
     }
 
     /// Reports `diagnostic` as found checking `definition`, the top-level
     /// definition it was checked in, if any: for what is found of it only
     /// after, when another is checked.
     fn report_in(&mut self, diagnostic: Diagnostic, definition: Option<function::DefId>) {
-        self.diagnostics.push(diagnostic);
-        self.reported_in.push(definition);
+        self.diagnostics.push(diagnostic, definition);
     }
 
     /// Notes that checking went deeper than it allows, which is reported.
@@ -3398,8 +3389,7 @@ impl Checker<'_> {
 
     /// Forgets the diagnostics reported after the first `len`.
     fn forget_diagnostics(&mut self, len: usize) {
-        self.diagnostics.truncate(len);
-        self.reported_in.truncate(len);
+        drop(self.diagnostics.drain_from(len));
     }
 
     /// Takes `cost` more of the stack to check `node`, which nests inside

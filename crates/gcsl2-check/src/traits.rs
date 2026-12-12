@@ -4231,7 +4231,7 @@ impl Checker<'_> {
                 // be checked, which is reported once, for the call.
                 let before = self.diagnostics.len();
                 if self.report_indistinct(&given_ty, &wanted, span) {
-                    let why = self.diagnostics.split_off(before);
+                    let why = self.diagnostics.drain_from(before).next();
                     if !reported {
                         reported = true;
                         let mut diagnostic = Diagnostic::error(
@@ -4244,8 +4244,8 @@ impl Checker<'_> {
                         .with_note(format!(
                             "it takes `{param_ty}`, and the method it calls is found while the program runs, so the call must check that this is of the type of the value it is called on"
                         ));
-                        if let Some(why) = why.first() {
-                            diagnostic = diagnostic.with_note(why.message.clone());
+                        if let Some(why) = why {
+                            diagnostic = diagnostic.with_note(why.message);
                         }
                         self.report(diagnostic.with_help(
                             "call it on a value of one type, or give the member a parameter of type `This` alone",
