@@ -8,7 +8,12 @@ mod system;
 use gcsl2::Bindings;
 
 fn check(script: &str) {
+    check_tree(script, |_| {});
+}
+
+fn check_tree(script: &str, prepare: impl FnOnce(&std::path::Path)) {
     let tree = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    prepare(tree.path());
     let bindings = Bindings::system(vec![tree.path().to_str().unwrap().into()]);
     system::check(
         bindings,
@@ -113,6 +118,56 @@ fn reader_and_writer_replacements_are_ordered_and_redirect_without_capturing() {
 }
 
 #[test]
+fn a_writer_can_answer_the_running_child_before_the_next_chunk() {
+    check(
+        r#"
+        type Reply = { path: File }
+        impl io.Writer for Reply {
+            fn write(text: String) -> {} { this.path.append(text) }
+        }
+        let ack = root.file("ack")
+        let result = root.shell(
+            "printf first; while [ ! -e ack ]; do sleep 0.01; done; printf second >&2",
+            stdout = Reply{ path = ack }, output = "capture",
+            timeout = Duration.seconds(5), inheritEnv = false,
+        )
+        assert result.stdout == ""
+        assert result.stderr == "second"
+        assert ack.read() == "first"
+        let other = root.shell("printf out; printf err >&2",
+            stderr = Reply{ path = ack }, output = "capture", inheritEnv = false)
+        assert other.stdout == "out"
+        assert other.stderr == ""
+        assert ack.read() == "firsterr"
+    "#,
+    )
+}
+
+#[test]
+fn timeouts_and_failed_writers_stop_the_pipeline() {
+    check(
+        r#"
+        import sleep from "time"
+        let log = root.file("log").open(mode = "write")
+        log.close()
+        let rejected = try root.shell(
+            "(sleep 0.3; printf late > leaked) & printf now; wait",
+            stdout = log, inheritEnv = false,
+        )
+        assert rejected is Error::Io
+        let failed = try root.shell(
+            "(sleep 0.3; printf late > orphaned) & wait",
+            timeout = Duration.milliseconds(30), inheritEnv = false,
+        )
+        assert failed is Error::Timeout
+        sleep(Duration.milliseconds(380))
+        assert not root.file("leaked").exists()
+        assert not root.file("orphaned").exists()
+    "#,
+    )
+}
+
+#[test]
 fn timeouts_cover_pipes_and_children_that_close_them_early() {
     check(
         r#"
@@ -129,15 +184,16 @@ fn timeouts_cover_pipes_and_children_that_close_them_early() {
 
 #[test]
 fn run_treats_a_bare_file_name_as_relative_to_the_given_directory() {
-    check(
-        r##"
-        import "posix"
-        let tool = root.file("example")
-        tool.write("#!/bin/sh\nprintf '%s' \"$1\"")
-        tool.setMode(0o700)
-        let result = File("example").run(arguments = ["hello world"], `in` = root, output = "capture", inheritEnv = false)
-        assert result.stdout == "hello world"
+    check_tree(
+        r#"
+        let argument = "hello world"
+        let result = File("echo").run(cmd"{argument}", `in` = root,
+            output = "capture", env = { PATH = "./missing" }, inheritEnv = false)
+        assert result.stdout == "hello world\n"
         assert result.dir == root
-    "##,
+    "#,
+        // A concurrent fork can briefly inherit a writable descriptor
+        // of a newly created script, preventing exec with ETXTBSY.
+        |root| std::os::unix::fs::symlink("/bin/echo", root.join("echo")).unwrap(),
     )
 }

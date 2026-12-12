@@ -4,6 +4,38 @@ use std::process::{Command, Stdio};
 
 #[cfg(unix)]
 #[test]
+fn temporary_directories_are_owned_by_the_caller() {
+    let temp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let output = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+        .args([
+            "run",
+            "-e",
+            r#"
+            import Dir from "fs"
+            import "io"
+            let work = Dir.makeTemp(prefix = "gcsl2-test-")
+            assert work.exists()
+            assert work.name().startsWith("gcsl2-test-")
+            work.remove()
+            assert not work.exists()
+            assert (try Dir.makeTemp(prefix = "../")) is Error::Io
+            true
+        "#,
+        ])
+        .env_clear()
+        .env("TMPDIR", temp)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"true\n");
+}
+
+#[cfg(unix)]
+#[test]
 fn command_output_can_be_displayed_captured_or_both() {
     for (mode, show, capture) in [
         ("both", true, true),
