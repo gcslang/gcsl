@@ -1460,6 +1460,17 @@ impl ObjectTy {
         })
     }
 
+    /// As in `Fitting::fits`, only a direct untyped lambda can't be
+    /// held as Any. A known data record can't contain one.
+    fn values_fit_any(&self) -> bool {
+        if self.data_record.get() == Some(&true) {
+            return true;
+        }
+        let listed = self.fields.iter().map(|(_, ty)| ty);
+        let others = self.keyed.iter().chain(&self.rests).map(|(_, ty)| ty);
+        listed.chain(others).all(|ty| !matches!(ty, Ty::Lambda(_)))
+    }
+
     /// The type of the field whose key is the literal type `key`, if it
     /// lists one.
     pub fn keyed_field(&self, key: &Ty) -> Option<&Ty> {
@@ -3321,6 +3332,11 @@ impl Fitting {
             return false;
         }
         for (key, value) in &theirs.rests {
+            // If all values fit, the key can't affect the result. In
+            // particular, Object's [Any]: Any needs no field lookups.
+            if matches!(value, Ty::Any) && mine.values_fit_any() {
+                continue;
+            }
             for (name, ty) in &mine.fields {
                 let literal = Ty::Literal(Literal::String(name.clone()));
                 if theirs.field(name).is_none() && literal.fits(key) && !self.fits(ty, value) {
@@ -4224,6 +4240,54 @@ mod tests {
         Ty::Named(Arc::new(NamedTy::new(def, Vec::new())))
     }
 
+    fn unchecked_lambda() -> Ty {
+        Ty::Lambda(Arc::new(LambdaTy {
+            id: (Default::default(), gcsl2_runtime::ir::BodyId::ROOT),
+            shown: "() => …".into(),
+            shape: Arc::new(CallShape {
+                params: Vec::new(),
+                ordered: false,
+            }),
+        }))
+    }
+
+    #[test]
+    fn any_rest_accepts_values_except_untyped_lambdas_under_covered_keys() {
+        let row = |fields, keyed, rests| {
+            Ty::Object(Arc::new(ObjectTy::keyed(vec![], fields, keyed, rests)))
+        };
+        let rest = |key, ty| row(vec![], vec![], vec![(key, ty)]);
+        let strings = rest(Ty::String, Ty::Any);
+        let numbers = rest(Ty::Int, Ty::Any);
+        for value in [Ty::String, unchecked_lambda()] {
+            let accepts = !matches!(value, Ty::Lambda(_));
+            let named = object(&[("cb", value.clone())]);
+            let keyed = row(vec![], vec![(int(1), value.clone())], vec![]);
+            let open = rest(Ty::String, value);
+            for object in [&named, &keyed, &open] {
+                assert_eq!(object.fits(&every_object()), accepts);
+                assert!(!object.fits(&rest(Ty::Any, Ty::Int)));
+            }
+            assert_eq!(named.fits(&strings), accepts);
+            assert!(named.fits(&numbers));
+            assert_eq!(keyed.fits(&numbers), accepts);
+            assert!(keyed.fits(&strings));
+            assert_eq!(open.fits(&strings), accepts);
+            assert!(open.fits(&numbers));
+        }
+        let listed = row(
+            vec![("cb".into(), Ty::Callable)],
+            vec![(int(1), Ty::Callable)],
+            vec![(Ty::Any, Ty::Any)],
+        );
+        let lambdas = row(
+            vec![("cb".into(), unchecked_lambda())],
+            vec![(int(1), unchecked_lambda())],
+            vec![],
+        );
+        assert!(lambdas.fits(&listed));
+    }
+
     #[test]
     fn lambda_diagnostics_follow_shared_aliases_and_still_check_late_arguments() {
         let span = Span::new(gcsl2_diagnostics::FileId::from_index(0), Default::default());
@@ -4243,15 +4307,7 @@ mod tests {
         let mut search = LambdaSearch::default();
         assert!(!search.visit(&shared));
         assert!(search.visits < 500);
-        let lambda = Ty::Lambda(Arc::new(LambdaTy {
-            id: (Default::default(), gcsl2_runtime::ir::BodyId::ROOT),
-            shown: "() => …".into(),
-            shape: Arc::new(CallShape {
-                params: Vec::new(),
-                ordered: false,
-            }),
-        }));
-        let last = wrap(object(&[("callback", lambda)]));
+        let last = wrap(object(&[("callback", unchecked_lambda())]));
         assert!(has_lambda(&Ty::written_union([shared, last])));
     }
 
