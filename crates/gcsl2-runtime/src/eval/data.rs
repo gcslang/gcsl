@@ -168,21 +168,23 @@ fn decode(
         program,
         allow_extra,
         actions: Vec::new(),
+        active: Vec::new(),
     };
     decoder.convert(value, ty, "$", 0)?;
     Ok(decoder.actions)
 }
 
-struct Decoder<'a> {
-    program: &'a Program,
+struct Decoder<'p, 'v> {
+    program: &'p Program,
     allow_extra: bool,
     actions: Vec<Action>,
+    active: Vec<(&'v Value, RtType)>,
 }
 
-impl Decoder<'_> {
+impl<'v> Decoder<'_, 'v> {
     fn convert(
         &mut self,
-        value: &Value,
+        value: &'v Value,
         ty: &RtType,
         path: &str,
         depth: usize,
@@ -255,35 +257,52 @@ impl Decoder<'_> {
                 Err(best.unwrap_or_else(mismatch))
             }
             (T::Named(named), _) => {
-                if let Some(constructor) = self.program.data_constructor(named.def) {
-                    let DataConstructor::Checked { function, input } = constructor else {
-                        return Err(Mismatch {
-                            found: "no usable document constructor".into(),
-                            ..mismatch()
-                        });
+                // A constructor can itself accept a union containing its
+                // result. Trying N as the input of N(x: N | Int) again
+                // has made no progress. A nested field, or a different
+                // instantiation like the inner Box of Box<Box<Int>>, has.
+                if self
+                    .active
+                    .iter()
+                    .rev()
+                    .take_while(|(parent, _)| std::ptr::eq(*parent, value))
+                    .any(|(_, active)| active.same(ty))
+                {
+                    return Err(mismatch());
+                }
+                let (input, finish) =
+                    if let Some(constructor) = self.program.data_constructor(named.def) {
+                        let DataConstructor::Checked { function, input } = constructor else {
+                            return Err(Mismatch {
+                                found: "no usable document constructor".into(),
+                                ..mismatch()
+                            });
+                        };
+                        (
+                            input.substitute(&named.args),
+                            Some(Action::Construct {
+                                function: *function,
+                                path: path.to_owned(),
+                                expected: ty.to_string(),
+                            }),
+                        )
+                    } else {
+                        let def = self.program.type_def(named.def);
+                        let mark = match &def.kind {
+                            TypeDefKind::Alias => None,
+                            TypeDefKind::Distinct(id) if !def.sealed => Some(Action::Mark(Mark {
+                                id: id.clone(),
+                                shown: def.name.clone(),
+                            })),
+                            _ => return Err(mismatch()),
+                        };
+                        (self.program.payload(named), mark)
                     };
-                    let input = input.substitute(&named.args);
-                    self.convert(value, &input, path, depth + 1)?;
-                    self.actions.push(Action::Construct {
-                        function: *function,
-                        path: path.to_owned(),
-                        expected: ty.to_string(),
-                    });
-                    return Ok(());
-                }
-                let def = self.program.type_def(named.def);
-                let mark = match &def.kind {
-                    TypeDefKind::Alias => None,
-                    TypeDefKind::Distinct(mark) if !def.sealed => Some(mark),
-                    _ => return Err(mismatch()),
-                };
-                self.convert(value, &self.program.payload(named), path, depth + 1)?;
-                if let Some(id) = mark {
-                    self.actions.push(Action::Mark(Mark {
-                        id: id.clone(),
-                        shown: def.name.clone(),
-                    }));
-                }
+                self.active.push((value, ty.clone()));
+                let converted = self.convert(value, &input, path, depth + 1);
+                self.active.pop();
+                converted?;
+                self.actions.extend(finish);
                 Ok(())
             }
             (T::List(_) | T::Tuple(_), Value::List(items)) => {
@@ -315,7 +334,7 @@ impl Decoder<'_> {
     fn object(
         &mut self,
         row: &RtObject,
-        object: &crate::Object,
+        object: &'v crate::Object,
         path: &str,
         depth: usize,
     ) -> Result<(), Mismatch> {

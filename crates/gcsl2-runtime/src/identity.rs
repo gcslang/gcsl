@@ -1328,9 +1328,11 @@ impl CodeIdentities {
                     for (id, constructor) in &program.data_constructors {
                         text(&mut frame.out, &program.type_def(*id).name);
                         match constructor {
-                            crate::types::DataConstructor::Unavailable => frame.out.push(0),
+                            crate::types::DataConstructor::Unavailable => {
+                                flag(&mut frame.out, false)
+                            }
                             crate::types::DataConstructor::Checked { function, input } => {
-                                frame.out.push(1);
+                                flag(&mut frame.out, true);
                                 self.rt_type(frame, input);
                                 let global = program.global(*function);
                                 self.read(frame, global.fragment, BodyId::ROOT, global.slot);

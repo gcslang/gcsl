@@ -18,6 +18,28 @@ fn check(script: &str) {
 }
 
 #[test]
+fn recursive_inputs_only_retry_after_the_data_or_type_arguments_change() {
+    check(
+        r####"
+type N = distinct Int
+fn N(x: N | Int): N { N{ (x: Int) + 1 } }
+type Loop = distinct Int
+fn Loop(x: Loop): Loop { x }
+type Box<T> = distinct { value: T }
+fn Box<T>(v: T): Box<T> { Box<T>{ value = v } }
+type Row = { count: N?; next: Row? }
+assert json.parse("1", into = N) == N{ 2 }
+assert (try json.parse("1", into = Loop)) is Error::Mismatch
+assert json.parse("4", into = Box<Box<Int>>).value.value == 4
+let empty = json.parse(r"""{}""", into = Row)
+assert empty.count == none and empty.next == none
+let row = json.parse(r"""{"count":null,"next":{"count":5}}""", into = Row)
+assert row == { count = none; next = { count = N{ 6 }; next = none } }
+"####,
+    );
+}
+
+#[test]
 fn an_imported_library_constructor_needs_no_explicit_call() {
     check(
         r####"
