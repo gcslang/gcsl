@@ -111,8 +111,9 @@ the signature when you close the call.
   another file. `gD` goes to the declaration, such as the import itself.
   For a field in a plain object, `gd` goes to where it was written. If a
   value can come from several places, Clackatoo lists the possibilities.
-- `gy` goes to the definition of a name's type. `gri` lists
-  implementations of a trait, a trait method, or a declared type.
+- `gy` goes to the definition of a name's type. For an imported value,
+  it follows any re-exports to find the type of the original binding.
+- `gri` lists implementations of a trait, a trait method, or a declared type.
 - Rest the cursor on a name in normal mode to highlight its occurrences
   in the file. Writes and declarations use a brighter highlight.
 - Use `<Space>th` to toggle the hints that show inferred types inline.

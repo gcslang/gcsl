@@ -473,6 +473,13 @@ pub(crate) enum Imported {
     Nothing,
 }
 
+/// A public name after following exports. Statements supply their
+/// bindings later than the declaration pass that records imports.
+pub(crate) enum UnitName {
+    Bound(BindingId),
+    Pending { name: Arc<str>, span: Span },
+}
+
 /// How far checking a unit has got.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Progress {
@@ -2103,6 +2110,7 @@ impl Checker<'_> {
     /// Reports, for each unit checked, the names declared in it that are
     /// never used or never changed.
     pub(crate) fn finish_units(&mut self) {
+        self.record_import_targets();
         for index in 0..self.units.len() {
             if self.units[index].progress != Progress::Checked {
                 continue;
@@ -2308,6 +2316,15 @@ impl Checker<'_> {
         name: &str,
         check: bool,
     ) -> Option<BindingId> {
+        match self.unit_name(id, name, check)? {
+            UnitName::Bound(id) => Some(id),
+            UnitName::Pending { .. } => None,
+        }
+    }
+
+    /// As `unit_binding`, retaining the place of a public statement
+    /// whose binding is still pending when tooling records declarations.
+    pub(crate) fn unit_name(&mut self, id: UnitId, name: &str, check: bool) -> Option<UnitName> {
         /// How many imports of one name a lookup follows, past which they
         /// lead round in a circle.
         const MAX_HOPS: usize = 64;
@@ -2334,13 +2351,20 @@ impl Checker<'_> {
             } else if check {
                 self.check_unit(unit);
             }
-            let found = *self.unit_scope(unit).names.get(&name)?;
+            let Some(&found) = self.unit_scope(unit).names.get(&name) else {
+                let state = &self.units[unit.index()];
+                if check || !state.declared.contains(&name) {
+                    return None;
+                }
+                let span = *state.public.get(&name)?;
+                return Some(UnitName::Pending { name, span });
+            };
             match self.imported.get(&found) {
                 Some(Imported::Name(next, next_name)) => {
                     unit = *next;
                     name = next_name.clone();
                 }
-                _ => return Some(found),
+                _ => return Some(UnitName::Bound(found)),
             }
         }
         None

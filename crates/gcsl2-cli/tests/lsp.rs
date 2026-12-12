@@ -843,6 +843,94 @@ fn semantic_requests_resolve_imports_types_and_uses() {
 }
 
 #[test]
+fn type_definition_tracks_unsaved_and_broken_edits_to_imported_values() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let root = dir.join("mod.gcsl");
+    let api = dir.join("lib/api.gcsl");
+    let original = "type Box = { value: Int }\nitem = Box{ value = 2 }";
+    std::fs::create_dir(api.parent().unwrap()).unwrap();
+    std::fs::write(&api, original).unwrap();
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&root, "import item from relay\nresult = item");
+    server.open(&dir.join("relay/export.gcsl"), "export item from lib");
+    server.open(&api, original);
+    let at = json!({"textDocument":{"uri":uri(&root)},"position":{"line":1,"character":10}});
+    let declaration = server.request(2, "textDocument/declaration", at.clone());
+    assert_eq!(declaration[0]["uri"], uri(&root));
+    let current = server.request(3, "textDocument/typeDefinition", at.clone());
+    assert_eq!(current[0]["uri"], uri(&api));
+    assert_eq!(
+        current[0]["range"]["start"],
+        json!({"line":0,"character":5})
+    );
+    for (version, text) in [
+        (2, "item ="),
+        (
+            3,
+            "# 📦\ntype Parcel = { name: String }\nitem: Parcel | none = none",
+        ),
+    ] {
+        server.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument":{"uri":uri(&api),"version":version},
+                "contentChanges":[{"text":text}]
+            }),
+        );
+        let updated = server.request(version + 2, "textDocument/typeDefinition", at.clone());
+        if version == 2 {
+            assert_eq!(updated, json!([]));
+        } else {
+            assert_eq!(updated[0]["uri"], uri(&api));
+            assert_eq!(
+                updated[0]["range"]["start"],
+                json!({"line":1,"character":5})
+            );
+        }
+    }
+    server.notify(
+        "textDocument/didClose",
+        json!({"textDocument":{"uri":uri(&api)}}),
+    );
+    assert_eq!(
+        server.request(6, "textDocument/typeDefinition", at),
+        current
+    );
+    server.stop(7);
+}
+
+#[test]
+fn a_script_can_follow_an_unused_local_import_during_an_edit() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let script = dir.join("run.gcsls");
+    let api = dir.join("lib/api.gcsl");
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&dir.join("mod.gcsl"), "");
+    server.open(&api, "version = 1\nitem = 2");
+    server.open(
+        &script,
+        "import lib\nlabel = lib.version\nbox = { import item from lib; field = 1 }",
+    );
+    let at = json!({"textDocument":{"uri":uri(&script)},"position":{"line":2,"character":16}});
+    let target = server.request(2, "textDocument/definition", at.clone());
+    assert_eq!(target[0]["uri"], uri(&api));
+    assert_eq!(target[0]["range"]["start"], json!({"line":1,"character":0}));
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri(&script),"version":2},
+            "contentChanges":[{"text":"import lib\nlabel = lib.version\nbox = { import item from lib; field = }"}]
+        }),
+    );
+    assert_eq!(server.request(3, "textDocument/definition", at), target);
+    server.stop(4);
+}
+
+#[test]
 fn semantic_requests_use_the_current_unsaved_script() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

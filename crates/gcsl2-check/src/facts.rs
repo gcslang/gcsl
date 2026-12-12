@@ -2321,9 +2321,57 @@ impl Checker<'_> {
             .collect()
     }
 
+    /// Resolve imports that no read looked up. A program releases unit
+    /// scopes before it assembles most facts, so capture these targets
+    /// while those scopes are still available.
+    pub(crate) fn record_import_targets(&mut self) {
+        let Some(mut recorder) = self.recorder.take() else {
+            return;
+        };
+        let definitions = &mut recorder.definitions;
+        for (id, _, _, owner) in &recorder.bindings {
+            if definitions.contains_key(id) {
+                continue;
+            }
+            match self.imported.get(id).cloned() {
+                Some(crate::module::Imported::Name(unit, name)) => {
+                    // An unused import or re-export may never record a
+                    // read of the field. Use its declaration key, which
+                    // resolves only if checking actually binds that field.
+                    if let Some(target) = self.unit_name(unit, &name, false) {
+                        let target = match target {
+                            crate::module::UnitName::Bound(id) => Target::Binding(id),
+                            crate::module::UnitName::Pending { name, span } => {
+                                Target::Key(SymbolKey::At {
+                                    span: SpanKey::of(span),
+                                    name,
+                                })
+                            }
+                        };
+                        definitions.insert(*id, target);
+                    }
+                }
+                Some(crate::module::Imported::Unit(unit)) => {
+                    if let Some(fact) = self.directory_fact(unit) {
+                        definitions.insert(*id, Target::Key(fact.key.clone()));
+                        recorder
+                            .keyed
+                            .entry(fact.key.clone())
+                            .or_insert((fact, *owner));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.recorder = Some(recorder);
+    }
+
     /// Finish the facts of a computation. A definition answer keeps only
     /// what was recorded while checking its own group.
     pub(crate) fn finish_facts(&mut self, computation: Computation<'_>) -> Option<Facts> {
+        if !matches!(computation, Computation::Program) {
+            self.record_import_targets();
+        }
         let recorder = *self.recorder.take()?;
         let keep = |owner: &Within| match computation {
             Computation::Declarations | Computation::Program => true,
@@ -2392,29 +2440,6 @@ impl Checker<'_> {
         let mut occurrences: BTreeMap<SpanKey, OccurrenceFact> = BTreeMap::new();
         let mut hints: BTreeMap<SpanKey, HintFact> = BTreeMap::new();
         let mut definitions: HashMap<BindingId, Target> = recorder.definitions;
-        // What a name an import made stands for, if no read found it: what
-        // the directory it names declares, without checking anything; and
-        // a directory an import made a name of.
-        let mut directories = Vec::new();
-        for (id, ..) in &recorder.bindings {
-            if definitions.contains_key(id) {
-                continue;
-            }
-            match self.imported.get(id).cloned() {
-                Some(crate::module::Imported::Name(unit, name)) => {
-                    if let Some(target) = self.unit_binding(unit, &name, false) {
-                        definitions.insert(*id, Target::Binding(target));
-                    }
-                }
-                Some(crate::module::Imported::Unit(unit)) => {
-                    if let Some(fact) = self.directory_fact(unit) {
-                        definitions.insert(*id, Target::Key(fact.key.clone()));
-                        directories.push(fact);
-                    }
-                }
-                _ => {}
-            }
-        }
         // A binding made again, as one in a body checked again is, has the
         // same key: the last made is what checking settled on.
         for (id, role, hint, owner) in &recorder.bindings {
@@ -2591,9 +2616,6 @@ impl Checker<'_> {
             if keep(&owner) {
                 symbols.entry(key).or_insert(fact);
             }
-        }
-        for fact in directories {
-            symbols.entry(fact.key.clone()).or_insert(fact);
         }
         for (key, span, owner) in &recorder.places {
             if !keep(owner) {

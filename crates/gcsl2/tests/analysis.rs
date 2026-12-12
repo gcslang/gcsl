@@ -874,6 +874,134 @@ fn pick(x: Int | String): Int { if x is Int { x + 1 } else { 0 } }
 }
 
 #[test]
+fn type_definition_follows_imported_values_through_reexports() {
+    const LIB: &str = "/proj/lib/api.gcsl";
+    const RELAY: &str = "/proj/relay/mods.gcsl";
+    let a = clean(&[
+        (
+            MOD,
+            "import item from lib\nimport maybe from relay\nfirst = item\nsecond = maybe",
+        ),
+        (
+            LIB,
+            "type Box = { value: Int }\nitem = Box{ value = 2 }\nmaybe: Box | none = none",
+        ),
+        (RELAY, "export maybe from lib"),
+    ]);
+    let boxed = a.symbol(LIB, "type Box", "Box");
+    for symbol in [
+        a.symbol(MOD, "first = item", "item"),
+        a.symbol(MOD, "second = maybe", "maybe"),
+        a.symbol(RELAY, "export maybe", "maybe"),
+    ] {
+        assert_eq!(a.analysis.symbol(symbol).role, Role::ImportedName);
+        assert_eq!(a.analysis.type_definition(symbol), Some(boxed));
+    }
+}
+
+#[test]
+fn an_export_of_a_value_has_a_target_before_any_use() {
+    const LIB: &str = "/proj/lib/api.gcsl";
+    const RELAY: &str = "/proj/relay/api.gcsl";
+    let a = clean(&[
+        (MOD, "export * from relay"),
+        (LIB, "type Box = { value: Int }\nitem = Box{ value = 2 }"),
+        (RELAY, "export item as exposed from lib"),
+        (
+            "/proj/outer/api.gcsl",
+            "export exposed as current from relay",
+        ),
+    ]);
+    let item = a.symbol(LIB, "item =", "item");
+    let boxed = a.symbol(LIB, "type Box", "Box");
+    for symbol in [
+        a.symbol(RELAY, "as exposed", "exposed"),
+        a.symbol("/proj/outer/api.gcsl", "as current", "current"),
+    ] {
+        assert_eq!(a.analysis.definition(symbol), item);
+        assert_eq!(a.analysis.type_definition(symbol), Some(boxed));
+    }
+}
+
+#[test]
+fn an_unread_local_import_resolves_before_unit_scopes_are_released() {
+    const LIB: &str = "/proj/lib/api.gcsl";
+    for source in [
+        "a = { import item from lib; b = 1 }",
+        "a = { import item from lib; b = }",
+        "fn f() { import item from lib; 1 }",
+    ] {
+        let a = module_with(&[(MOD, source), (LIB, "item = 2")], &Sequential);
+        let import = a.symbol(MOD, "import item", "item");
+        let target = a.symbol(LIB, "item = 2", "item");
+        assert_eq!(a.analysis.definition(import), target, "{source}");
+    }
+}
+
+#[test]
+fn a_cycle_of_exports_does_not_invent_a_definition() {
+    const LEFT: &str = "/proj/left/api.gcsl";
+    const RIGHT: &str = "/proj/right/api.gcsl";
+    let a = module_with(
+        &[
+            (MOD, ""),
+            (LEFT, "export item from right"),
+            (RIGHT, "export item from left"),
+        ],
+        &Sequential,
+    );
+    for path in [LEFT, RIGHT] {
+        let alias = a.symbol(path, "export item", "item");
+        assert_eq!(a.analysis.definition(alias), alias);
+        assert_eq!(a.analysis.type_definition(alias), None);
+    }
+}
+
+#[test]
+fn qualified_generic_type_paths_resolve_through_aliases_and_reexports() {
+    const UTIL: &str = "/proj/util/a.gcsl";
+    let a = clean(&[
+        (UTIL, "type Pair<T> = distinct { left: T; right: T }"),
+        (
+            "/proj/api/a.gcsl",
+            "export util\nexport Pair as Duo from util",
+        ),
+        (
+            MOD,
+            "import api as lib
+import util
+fn left(pair: lib.Duo<Int>): Int { pair.left }
+value: util.Pair<Int> = lib.util.Pair<Int>{ left = 1; right = 2 }
+nested = lib.Duo<List<Int>>{ left = [1]; right = [2] }
+same = util.Pair<Int> == lib.Duo<Int>",
+        ),
+    ]);
+    let pair = a.symbol(UTIL, "type Pair", "Pair");
+    for (context, name) in [
+        ("pair: lib.Duo", "Duo"),
+        ("value: util.Pair", "Pair"),
+        ("lib.util.Pair", "Pair"),
+        ("lib.Duo<List", "Duo"),
+        ("same = util.Pair", "Pair"),
+        ("== lib.Duo", "Duo"),
+    ] {
+        let symbol = a.symbol(MOD, context, name);
+        assert_eq!(a.analysis.definition(symbol), pair, "{context}");
+    }
+    for (context, name) in [
+        ("pair: lib.Duo", "pair"),
+        ("value: util.Pair", "value"),
+        ("nested =", "nested"),
+    ] {
+        assert_eq!(
+            a.analysis.type_definition(a.symbol(MOD, context, name)),
+            Some(pair),
+            "{context}"
+        );
+    }
+}
+
+#[test]
 fn imports_and_exports_across_directories() {
     let a = clean(&[
         ("/proj/mod.gcsl", "base = 1"),

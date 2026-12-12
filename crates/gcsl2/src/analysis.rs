@@ -685,9 +685,10 @@ impl Analysis {
     }
 
     /// The declaration of the type of `symbol`, where its type is a
-    /// declared one: for go to type definition.
+    /// declared one. For imported values, follow the name to the binding
+    /// that supplied its type.
     pub fn type_definition(&self, symbol: SymbolId) -> Option<SymbolId> {
-        self.symbol(symbol).type_definition
+        self.symbol(self.definition(symbol)).type_definition
     }
 
     /// The symbol `symbol` stands for: what an `import` imports, followed
@@ -1039,8 +1040,8 @@ impl<'a> SymbolIndex<'a> {
                 definition: fact
                     .definition
                     .as_ref()
-                    .or_else(|| group.iter().find_map(|f| f.definition.as_ref()))
-                    .and_then(|key| result.id(key)),
+                    .and_then(|key| result.id(key))
+                    .or_else(|| group.iter().find_map(|f| result.id(f.definition.as_ref()?))),
                 name: fact.name.clone(),
                 role: fact.role,
                 declared,
