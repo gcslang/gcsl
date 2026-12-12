@@ -216,6 +216,34 @@ x",
 }
 
 #[test]
+fn the_same_outer_keys_can_need_different_nested_projections() {
+    check(
+        "fn f(x: { a: { x: Int } } | { a: { y: Int } }) { x }
+[f({ a = { x = 1 } }), f({ a = { y = 2 } })]",
+        "[{ a = { x = 1 } }, { a = { y = 2 } }]",
+    );
+    check(
+        r#"type A = { tag: "a"; value: { x: Int } }
+type B = { value: { y: Float }; tag: "b" }
+fn f(row: A | B) { row.value }
+f({ tag = "b"; value = { x = 1 // 0; y = 2 } })"#,
+        "{ y = 2.0 }",
+    );
+    check(
+        "fn f(x: { [1]: { x: Int } } | { [1]: { y: Int } }) { x[1] }
+f({ [1] = { y = 2 } })",
+        "{ y = 2 }",
+    );
+    check(
+        "type A = { a: { x: Int } }
+type B = { a: { y: Float } }
+fn f(x: List<A | B>) { x[1] }
+f([{ a = { x = 1 // 0 } }, { a = { y = 2 } }])",
+        "{ a = { y = 2.0 } }",
+    );
+}
+
+#[test]
 fn an_optional_list_converts_only_the_present_items_that_are_used() {
     check(
         "let xs: List<{ a: Float }>? = if true {

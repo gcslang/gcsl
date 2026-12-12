@@ -19,11 +19,19 @@ use gcsl2_runtime::ir::Coercion;
 use crate::ty::AliasPair;
 use crate::{Checker, Ty, TypeDef};
 
+mod objects;
+
 /// Repeated uses of an alias in one conversion can share the whole
 /// conversion below it. Keep plans local to this walk: recursive plans
 /// carry indices into this checker's own program. The root type keeps
 /// each declaration alive through its uses for the duration of the walk.
-type AliasPlans = HashMap<*const TypeDef, Option<Arc<Coercion>>>;
+#[derive(Default)]
+struct AliasPlans {
+    declarations: HashMap<*const TypeDef, Option<Arc<Coercion>>>,
+    // Two fields can share a whole group of aliases after grouping
+    // projections by their keys. Cache that work just like a lone alias.
+    groups: HashMap<Vec<*const TypeDef>, Option<Arc<Coercion>>>,
+}
 
 /// For a conversion from a known type, the source, target and whether
 /// fields are stripped all matter.
@@ -565,6 +573,7 @@ impl Checker<'_> {
                 let members = target.members();
                 let inputs = source.members();
                 let members = list_choices(&members, Some(&inputs));
+                let members = objects::group(&members, Some(&inputs));
                 let objects = inputs.iter().filter(|ty| matches!(ty, Ty::Object(_)));
                 let choose = object_choice(&members);
                 let mut exact = false;
@@ -648,7 +657,7 @@ impl Checker<'_> {
     /// its own type: `None` if no value ever needs converting, because `ty`
     /// holds no floats and no objects.
     pub(crate) fn full_coercion(&mut self, ty: &Ty) -> Option<Coercion> {
-        let plan = self.full_plan(ty, &mut AliasPlans::new());
+        let plan = self.full_plan(ty, &mut AliasPlans::default());
         plan.map(Arc::unwrap_or_clone)
     }
 
@@ -666,11 +675,11 @@ impl Checker<'_> {
                 let Some(declaration) = ty.fixed_alias() else {
                     return self.full_plan(named.payload(), aliases);
                 };
-                if let Some(plan) = aliases.get(&declaration) {
+                if let Some(plan) = aliases.declarations.get(&declaration) {
                     return plan.clone();
                 }
                 let plan = self.full_plan(named.payload(), aliases);
-                aliases.insert(declaration, plan.clone());
+                aliases.declarations.insert(declaration, plan.clone());
                 return plan;
             }
             Ty::Float => Some(Coercion::Float),
@@ -722,9 +731,14 @@ impl Checker<'_> {
                     .then_some(Coercion::Tuple(converted))
             }
             Ty::Union(members) => {
+                let group: Option<Vec<_>> = members.iter().map(Ty::fixed_alias).collect();
+                if let Some(plan) = group.as_ref().and_then(|key| aliases.groups.get(key)) {
+                    return plan.clone();
+                }
                 let takes_ints = Ty::Int.fits(ty);
                 let members = projection_members(members);
                 let members = list_choices(&members, None);
+                let members = objects::group(&members, None);
                 let mut coercions: Vec<Coercion> = Vec::new();
                 for member in members.iter() {
                     if takes_ints && member.unfold() == &Ty::Float {
@@ -732,7 +746,11 @@ impl Checker<'_> {
                     }
                     coercions.extend(self.full_plan(member, aliases).map(Arc::unwrap_or_clone));
                 }
-                union_plan(&members, coercions)
+                let plan = union_plan(&members, coercions).map(Arc::new);
+                if let Some(key) = group {
+                    aliases.groups.insert(key, plan.clone());
+                }
+                return plan;
             }
             // A distinct type's values, a member's and a type parameter's
             // stay as they are: only values of the type itself are given
@@ -765,6 +783,36 @@ mod tests {
 
     fn alias(def: &Arc<TypeDef>) -> Ty {
         Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])))
+    }
+
+    #[test]
+    fn equal_key_projection_groups_share_repeated_child_plans() {
+        fn tree(name: &str) -> Ty {
+            let mut ty = alias(&declaration(Ty::Object(Arc::new(ObjectTy::new(vec![(
+                name.into(),
+                Ty::Int,
+            )])))));
+            for _ in 0..12 {
+                ty = alias(&declaration(Ty::Object(Arc::new(ObjectTy::new(vec![
+                    ("left".into(), ty.clone()),
+                    ("right".into(), ty),
+                ])))));
+            }
+            ty
+        }
+        let ty = Ty::written_union([tree("x"), tree("y")]);
+        let plan = checker().full_coercion(&ty).expect("projects a tree");
+        let mut current = &plan;
+        for _ in 0..12 {
+            let Coercion::Object { fields, .. } = current else {
+                panic!("a pair projection");
+            };
+            let left = fields[0].as_ref().unwrap();
+            let right = fields[1].as_ref().unwrap();
+            assert!(Arc::ptr_eq(left, right));
+            current = left;
+        }
+        assert!(matches!(current, Coercion::Union(plans) if plans.len() == 2));
     }
 
     #[test]
