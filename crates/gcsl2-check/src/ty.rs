@@ -3247,6 +3247,32 @@ struct Fitting {
 }
 
 impl Fitting {
+    /// Inferred list elements are often a union of the very records
+    /// in the tuple we are checking. Recognize exact alternatives once
+    /// instead of trying each record against every earlier one. A miss
+    /// still needs the ordinary check for subtypes and conversions.
+    fn all_fit(items: &[Ty], target: &Ty, mut fits: impl FnMut(&Ty) -> bool) -> bool {
+        fn exact(ty: &Ty) -> Option<FitPart> {
+            // Aliases and unions can unfold before choosing an alternative.
+            match ty {
+                Ty::Named(_) | Ty::Union(_) => None,
+                _ => FitPart::other(ty),
+            }
+        }
+
+        if let Ty::Union(choices) = target
+            && choices.len() >= 16
+            && items.len() >= 16
+        {
+            // Both slices hold their allocations alive throughout this check.
+            let known: HashSet<_> = choices.iter().filter_map(exact).collect();
+            return items
+                .iter()
+                .all(|item| exact(item).is_some_and(|key| known.contains(&key)) || fits(item));
+        }
+        items.iter().all(fits)
+    }
+
     /// For values we won't convert, such as the ones a type test
     /// recognizes or a callable returns. Keep proofs and assumptions
     /// made while allowing conversion out of this comparison, including
@@ -3442,9 +3468,9 @@ impl Fitting {
                 let payload = named.payload().clone();
                 self.fits(a, &payload)
             }
-            (Ty::Union(members), _) => members
-                .iter()
-                .all(|member| self.member_fits(member, b, true)),
+            (Ty::Union(members), _) => {
+                Self::all_fit(members, b, |member| self.member_fits(member, b, true))
+            }
             (_, Ty::Union(members)) => members
                 .iter()
                 .any(|member| self.member_fits(a, member, false)),
@@ -3516,7 +3542,7 @@ impl Fitting {
                         .all(|(mine, theirs)| self.fits(mine, theirs))
             }
             (Ty::Tuple(items), Ty::List(element)) => {
-                items.iter().all(|item| self.fits(item, element))
+                Self::all_fit(items, element, |item| self.fits(item, element))
             }
             // An object type that spreads a type parameter's values holds
             // only those of objects that spread it too, whose other fields
@@ -4207,6 +4233,31 @@ mod tests {
             kinds.subtract(&only_git),
             object(&[("kind", string("tar"))])
         );
+    }
+
+    #[test]
+    fn large_inferred_lists_match_exact_and_structural_alternatives() {
+        let items: Vec<_> = (0..128).map(|i| object(&[("id", int(i))])).collect();
+        let target = Ty::written_union(items.iter().rev().cloned().chain([Ty::Float]));
+        let list = Ty::List(Arc::new(target.clone()));
+        let mut visits = 0;
+        assert!(Fitting::all_fit(&items, &target, |_| {
+            visits += 1;
+            false
+        }));
+        assert_eq!(visits, 0);
+        let with = |last| items.iter().cloned().chain([last]);
+        let tuple = |last| Ty::Tuple(with(last).collect());
+        let choices = |last| Ty::written_union(with(last));
+        assert!(tuple(object(&[("id", int(0))])).fits(&list));
+        let wider = object(&[("id", int(3)), ("extra", Ty::None)]);
+        assert!(choices(wider.clone()).fits(&target));
+        assert!(!choices(wider).fits_strictly(&target));
+        assert!(tuple(int(1)).fits_converting(&list));
+        assert!(!tuple(int(1)).fits(&list));
+        assert!(!choices(object(&[("id", int(128))])).fits(&target));
+        assert!(tuple(alias(object(&[("id", int(3))]), 1)).fits(&list));
+        assert!(!tuple(alias(object(&[("id", int(128))]), 2)).fits(&list));
     }
 
     #[test]

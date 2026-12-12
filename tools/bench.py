@@ -171,9 +171,14 @@ def catalogue(directory, recipes):
     # A generic helper should see the precise union of the packages,
     # including their dependency tuples, without rebuilding each row.
     require = "fn require<T: { name: String; version: String; deps: List<String> }>(x: T): T { x }\n"
-    check = require + f"let packages = [{flat}]\n"
+    data = f"let packages = [{flat}]\n"
+    check = require + data
     yield "generic-for", check + "for p in packages { require(p).name }", json.dumps(names)
     yield "generic-map", check + "packages.map(p => require(p).name)", json.dumps(names)
+    # Infer the same precise element type when accepting a whole list.
+    count = "fn count<T>(items: List<T>): Int { items.len() }\n"
+    yield "generic-list", count + data + "count(packages)", str(len(names))
+    yield "group-versions", data + "packages.group(p => p.version).keys().len()", str(len(set(versions)))
 
     fields = ";\n".join(f"[{json.dumps(key)}] = {row}" for key, row in packages.items())
     code = f"let packages = {{ {fields} }}\n"
