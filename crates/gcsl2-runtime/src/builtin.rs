@@ -281,6 +281,16 @@ primitives! {
     /// A list of objects, the keys `unique` has kept, with the key of an
     /// object of one field kept too. See the `keys_with` implementation.
     KeysWith: "keysWith"(Any, Any) -> Any, &[], keys_with;
+    /// The identity of an argument left uncomputed.
+    InspectIdentity: "identity"(Any) -> StringType, &[], by_machine;
+    /// Compare complete contents independently of Equatable.
+    InspectIdentical: "identical"(Any, Any) -> Bool, &[0, 1], by_machine;
+    /// The debug form without the type's Debug implementation.
+    InspectRaw: "raw"(Any) -> StringType, &[0], |args| Ok(Value::from(args[0].to_string()));
+    /// The actual callable's ordering, even after widening.
+    InspectOrdered: "isOrdered"(RtType::AnyCallable) -> Bool, &[], by_machine;
+    /// Whether the callable is known to need no host.
+    InspectPure: "isPure"(RtType::AnyCallable) -> Bool, &[], by_machine;
 }
 
 /// The objects of `value`, a list that [`keys_with`] made, or an empty one,
@@ -377,7 +387,7 @@ fn fields_of(value: &Value) -> &crate::value::Object {
 
 /// What a primitive the machine runs itself has in place of a function.
 fn by_machine(_: &[Value]) -> Answer {
-    unreachable!("the machine runs the list primitives itself")
+    unreachable!("the machine runs this primitive itself")
 }
 
 impl Builtin {
@@ -417,7 +427,9 @@ impl Builtin {
     }
 
     pub(crate) fn need(self, index: usize) -> Need {
-        if self.primitive().complete.contains(&index) {
+        if self == Self::InspectIdentity {
+            Need::Lazy
+        } else if self.primitive().complete.contains(&index) {
             Need::Complete
         } else {
             Need::Look

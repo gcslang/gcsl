@@ -16,6 +16,7 @@ pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "io" => Some(("io", include_str!("standard/io.gcsl"))),
         "builtins" => Some(("builtins", include_str!("standard/builtins.gcsl"))),
+        "inspect" => Some(("inspect", include_str!("standard/inspect.gcsl"))),
         _ => None,
     }
 }

@@ -433,9 +433,13 @@ impl Checker<'_> {
             .chain(ty.params.iter().map(|param| &param.ty));
         if arity != params.len()
             || ty.params.iter().any(|param| param.rest || param.escaping)
-            || !input
-                .zip(&params)
-                .all(|(input, param)| fits_primitive(input, param))
+            || !input.zip(&params).all(|(input, param)| {
+                // A primitive which invokes its callback still needs a
+                // signature. Only inspection accepts an erased one.
+                matches!(builtin, Builtin::InspectOrdered | Builtin::InspectPure)
+                    && matches!(input, Ty::Callable)
+                    || fits_primitive(input, param)
+            })
             || !fits_primitive(&ty.result, &result)
         {
             let params = params

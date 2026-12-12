@@ -92,6 +92,7 @@
 //! the step was written first. An abort waits for nothing.
 
 mod host;
+mod inspect;
 mod keys;
 mod lists;
 mod testing;
@@ -3110,6 +3111,13 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Complete);
                 self.tasks.push(Task::Eval(error));
             }
+            &NodeKind::Builtin(crate::Builtin::InspectIdentity, value) => {
+                let NodeKind::Load(input) = code.node(value).kind else {
+                    unreachable!("a primitive reads its input slot")
+                };
+                let value = self.inspect_identity(input);
+                self.values.push(value);
+            }
             &NodeKind::Builtin(builtin, value) => {
                 self.tasks.push(Task::Apply(id));
                 if builtin.need(0) == Need::Complete {
@@ -3871,6 +3879,19 @@ impl<'p> Machine<'p> {
                 Ok(Value::Function(function.with_body(*body)))
             }
             NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
+            NodeKind::BuiltinMany(crate::Builtin::InspectIdentical, _) => {
+                let (b, a) = (self.pop(), self.pop());
+                Ok(Value::Bool(self.identical(a, b)))
+            }
+            NodeKind::Builtin(
+                builtin @ (crate::Builtin::InspectOrdered | crate::Builtin::InspectPure),
+                _,
+            ) => {
+                let Value::Function(function) = self.pop().plain() else {
+                    unreachable!("only callables fit Callable")
+                };
+                Ok(self.inspect_callable(*builtin, &function))
+            }
             NodeKind::Builtin(crate::Builtin::StringLength, _) => {
                 let value = self.pop();
                 let Value::String(text) = value.plain_ref() else {

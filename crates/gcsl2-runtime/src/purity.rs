@@ -331,11 +331,12 @@ impl Walk<'_> {
             _ => None,
         } {
             self.todo
-                .extend(inputs.iter().enumerate().map(|(index, input)| {
+                .extend(inputs.iter().enumerate().filter_map(|(index, input)| {
                     let node = (body, *input);
                     match builtin.need(index) {
-                        crate::Need::Look => Need::Outer(node),
-                        _ => Need::Value(node),
+                        crate::Need::Lazy => None,
+                        crate::Need::Look => Some(Need::Outer(node)),
+                        _ => Some(Need::Value(node)),
                     }
                 }));
             return;

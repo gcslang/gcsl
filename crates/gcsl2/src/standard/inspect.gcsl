@@ -1,0 +1,14 @@
+# How the value was made, as a hexadecimal identity. Leaves it lazy.
+extern "builtin" fn identity(value: Any): String
+
+# Whether the complete contents agree, ignoring Equatable.
+extern "builtin" fn identical(a: Any, b: Any): Bool
+
+# The language's own debug form, ignoring Debug.
+extern "builtin" fn raw(value: Any): String
+
+# Whether calling this function is ordered.
+extern "builtin" fn isOrdered(f: Callable): Bool
+
+# Whether this function is known to need no host.
+extern "builtin" fn isPure(f: Callable): Bool
