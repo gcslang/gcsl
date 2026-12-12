@@ -153,11 +153,11 @@ pub(crate) type Context = Option<Arc<Activation>>;
 
 impl Activation {
     /// A run of a `try`'s body that the code running in `parent` starts.
-    pub(crate) fn start(parent: Context, steps: &Arc<Steps>) -> Arc<Self> {
+    pub(crate) fn start(parent: Context, steps: Option<&Arc<Steps>>) -> Arc<Self> {
         Arc::new(Self {
             parent,
             active: AtomicBool::new(true),
-            steps: Arc::downgrade(steps),
+            steps: steps.map(Arc::downgrade).unwrap_or_default(),
             entered: None,
         })
     }

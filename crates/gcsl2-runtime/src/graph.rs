@@ -89,6 +89,9 @@ pub struct Graph {
     retained: Arc<Mutex<HashMap<CallId, Lazy>>>,
     /// What answers the program's operations, if anything does.
     issue: Option<Arc<dyn Issue>>,
+    /// Only a pending ordered host call can set a step aside. Check
+    /// this once for all the try frames of the program.
+    pub(crate) can_run_ahead: bool,
     /// For each operation, how far each of its arguments is computed
     /// before a call of it is issued.
     needs: Box<[Box<[Need]>]>,
@@ -250,6 +253,7 @@ impl Graph {
         needs: Box<[Box<[Need]>]>,
     ) -> Self {
         Self {
+            can_run_ahead: issue.is_some() && program.operations().iter().any(|op| op.ordered),
             issue,
             entry: OnceLock::new(),
             entry_line: Line::new(),

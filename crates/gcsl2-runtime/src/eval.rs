@@ -502,7 +502,7 @@ struct TryFrame {
     activation: Arc<Activation>,
     /// Ordered steps to await before finishing. These belong to the
     /// frame, including when it moves into suspended work.
-    steps: Arc<crate::lazy::Steps>,
+    steps: Option<Arc<crate::lazy::Steps>>,
     /// The `try` node.
     id: NodeId,
     /// How many values, environments and calls there were when it began,
@@ -513,6 +513,21 @@ struct TryFrame {
     /// The values of the slots around it that its `catch` reads, as the
     /// `catch`'s body's outer captures list them.
     catch_outer: Box<[Lazy]>,
+}
+
+impl TryFrame {
+    fn take_steps(&self) -> Vec<(Lazy, Option<Span>)> {
+        self.steps
+            .as_ref()
+            .map(|steps| steps.take())
+            .unwrap_or_default()
+    }
+
+    fn dependencies(&self, values: &mut Vec<Lazy>) {
+        if let Some(steps) = &self.steps {
+            steps.dependencies(values);
+        }
+    }
 }
 
 struct HostCall {
@@ -735,8 +750,8 @@ impl Strand {
                 | Task::CompleteLazy(value)
                 | Task::Prepare(value, _) => values.push(value.clone()),
                 Task::EndEntry(steps) => steps.dependencies(values),
-                Task::TryEnd(frame) => frame.steps.dependencies(values),
-                Task::Unwinding(unwinding) => unwinding.frame.steps.dependencies(values),
+                Task::TryEnd(frame) => frame.dependencies(values),
+                Task::Unwinding(unwinding) => unwinding.frame.dependencies(values),
                 Task::CallFromHost(args, _) => {
                     values.extend(args.iter().map(|(arg, _)| arg.clone()))
                 }
@@ -1345,7 +1360,7 @@ impl<'p> Machine<'p> {
                     // of them failing is the failure it catches: it waits
                     // for them first. An abort waits for nothing.
                     if !error.is_abort() {
-                        let steps = frame.steps.take();
+                        let steps = frame.take_steps();
                         if !steps.is_empty() {
                             let context = context.clone();
                             let unwinding = Unwinding {
@@ -1415,7 +1430,7 @@ impl<'p> Machine<'p> {
     /// Finishes the `try` of `frame`, whose task has been taken, once it has
     /// no steps set aside to wait for; otherwise waits for those first.
     fn end_try(&mut self, frame: Box<TryFrame>) {
-        let steps = frame.steps.take();
+        let steps = frame.take_steps();
         if steps.is_empty() {
             frame.activation.finish();
             self.context = frame.activation.parent().clone();
@@ -3060,8 +3075,8 @@ impl<'p> Machine<'p> {
         };
         let outer = captured(node.body);
         let catch_outer = node.catch.map(captured).unwrap_or_default();
-        let steps = Arc::default();
-        let activation = Activation::start(self.context.clone(), &steps);
+        let steps = self.graph.can_run_ahead.then(Arc::default);
+        let activation = Activation::start(self.context.clone(), steps.as_ref());
         let context = Some(activation.clone());
         let (_, env) = run(program, fragment, node.body, Vec::new(), &outer, &context);
         self.tasks.push(Task::TryEnd(Box::new(TryFrame {
