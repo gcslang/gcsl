@@ -5,7 +5,7 @@ use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 
 use crate::{Bindings, OperationCall, Value};
 
@@ -55,11 +55,15 @@ fn write_error(path: &str, error: io::Error) -> Error {
     }
 }
 
-fn text(path: &str) -> Result<String> {
-    Error::decode(path, fs::read(path).map_err(|e| read_error(path, e))?)
+fn bytes(path: &str) -> Result<Vec<u8>> {
+    fs::read(path).map_err(|e| read_error(path, e))
 }
 
-fn write(path: &str, text: &str, create_parents: bool, append: bool) -> Result<()> {
+fn text(path: &str) -> Result<String> {
+    Error::decode(path, bytes(path)?)
+}
+
+fn write(path: &str, bytes: &[u8], create_parents: bool, append: bool) -> Result<()> {
     use std::io::Write;
     if create_parents && let Some(parent) = Path::new(path).parent() {
         fs::create_dir_all(parent).map_err(|e| write_error(path, e))?;
@@ -70,7 +74,7 @@ fn write(path: &str, text: &str, create_parents: bool, append: bool) -> Result<(
         .append(append)
         .truncate(!append)
         .open(path)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|mut file| file.write_all(bytes))
         .map_err(|e| write_error(path, e))
 }
 
@@ -91,18 +95,29 @@ fn remove(path: &str, missing_ok: bool, directory: bool, recursive: bool) -> Res
 }
 
 fn hash(path: String, algorithm: String) -> Result<String> {
-    if algorithm != "sha256" {
-        return Err(Error::io(&path, "expected the sha256 hash algorithm"));
-    }
     let mut input = File::open(&path).map_err(|e| read_error(&path, e))?;
-    let mut hash = Sha256::new();
+    let result = match algorithm.as_str() {
+        "sha256" => digest::<sha2::Sha256>(&mut input),
+        "sha512" => digest::<sha2::Sha512>(&mut input),
+        "sha1" => digest::<sha1::Sha1>(&mut input),
+        "md5" => digest::<md5::Md5>(&mut input),
+        "blake3" => blake3::Hasher::new()
+            .update_reader(&mut input)
+            .map(|hasher| hasher.finalize().to_hex().to_string()),
+        _ => return Err(Error::io(&path, "unknown hash algorithm")),
+    };
+    result.map_err(|e| read_error(&path, e))
+}
+
+fn digest<D: Digest>(input: &mut File) -> io::Result<String> {
+    let mut hash = D::new();
     let mut buffer = [0; 16384];
     loop {
         let used = match input.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(read_error(&path, e)),
+            Err(e) => return Err(e),
         };
         hash.update(&buffer[..used]);
     }
@@ -212,6 +227,7 @@ pub(super) fn bind(bindings: &mut Bindings, streams: &Streams) {
     bindings.function("fs:temporaryDirectory", temporary_directory);
     bindings.function("fs:File.exists", |p: String| Path::new(&p).is_file());
     bindings.function("fs:File.read", |p: String| text(&p));
+    bindings.function("fs:File.readBytes", |p: String| bytes(&p));
     bindings.function("fs:File.lines", |p: String| {
         text(&p).map(|input| input.lines().map(str::to_owned).collect::<Vec<_>>())
     });
@@ -239,10 +255,14 @@ pub(super) fn bind(bindings: &mut Bindings, streams: &Streams) {
         Ok(shared.file(p, file, mode == "read"))
     });
     bindings.function("fs:File.write", |p: String, s: Arc<str>, parents: bool| {
-        write(&p, &s, parents, false)
+        write(&p, s.as_bytes(), parents, false)
     });
+    bindings.function(
+        "fs:File.writeBytes",
+        |p: String, bytes: Arc<[u8]>, parents: bool| write(&p, &bytes, parents, false),
+    );
     bindings.function("fs:File.append", |p: String, s: Arc<str>, parents: bool| {
-        write(&p, &s, parents, true)
+        write(&p, s.as_bytes(), parents, true)
     });
     bindings.function("fs:File.remove", |p: String, ok: bool| {
         remove(&p, ok, false, false)

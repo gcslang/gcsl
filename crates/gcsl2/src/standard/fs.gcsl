@@ -34,14 +34,16 @@ impl File {
 
     extern fn exists() -> Bool
     extern fn read() -> String throws Error::NotFound | Error::NotText | Error::Io
+    extern fn readBytes() -> Bytes throws Error::NotFound | Error::Io
     extern fn lines() -> List<String> throws Error::NotFound | Error::NotText | Error::Io
     extern fn size() -> Int throws Error::NotFound | Error::Io
     fn modified() -> Instant {
         Instant{ nanoseconds = modifiedNanos(this) }
     }
-    extern fn hash(algorithm: String = "sha256") -> String throws Error::NotFound | Error::Io
+    extern fn hash(algorithm: "sha256" | "sha512" | "blake3" | "sha1" | "md5" = "sha256") -> String throws Error::NotFound | Error::Io
     extern fn open(mode: "read" | "write" | "append" = "read") -> Handle throws Error::NotFound | Error::PermissionDenied | Error::Io
     extern fn write(text: String, createParents: Bool = true) -> {} throws Error::PermissionDenied | Error::WrongKind | Error::Io
+    extern fn writeBytes(bytes: Bytes, createParents: Bool = true) -> {} throws Error::PermissionDenied | Error::WrongKind | Error::Io
     extern fn append(text: String, createParents: Bool = true) -> {} throws Error::PermissionDenied | Error::WrongKind | Error::Io
     extern fn remove(missingOk: Bool = false) -> {} throws Error::NotFound | Error::PermissionDenied | Error::Io
 

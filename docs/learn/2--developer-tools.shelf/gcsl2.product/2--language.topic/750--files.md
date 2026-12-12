@@ -1,8 +1,10 @@
 ---
 title: Files and Directories
 type: concept
-description: How to name a file, read and write text, and manage directories.
+description: How to name a file, read and write text and bytes, and manage
+  directories.
 related:
+  - gcsl2/language/bytes
   - gcsl2/language/paths
   - gcsl2/language/streams
 ---
@@ -25,12 +27,19 @@ The command executes operations that touch disk in source order.
 parent directories by default. Pass `createParents = false` to require
 the directory to exist. `read()` gives the whole text, `size()` gives
 the byte count, and `hash()` gives the SHA-256 digest in lowercase hex.
+To select a different digest, pass `"sha512"`, `"blake3"`, `"sha1"`, or
+`"md5"` to `hash`. It reads the file in chunks.
 `modified()` gives the time of the last change as an `Instant`.
+
+Use `readBytes()` to get all the bytes, including data that isn't UTF-8.
+`writeBytes(bytes)` replaces the file and creates parent directories by
+default, with the same `createParents` option as `write`.
 
 For incremental access, use `open()` for reading or pass `mode = "write"`
 or `mode = "append"`. The result is an `io.Handle`. Its `lines()` pulls
 from the open file. Calling `lines()` directly on a file reads the
-whole file into a list.
+whole file into a list. On a handle, `readBytes(count)` reads up to
+`count` bytes and `writeBytes(bytes)` writes at the current position.
 
 `Dir.current()` and `Dir.home()` give the starting directory and home
 directory. `dir(relative)` and `file(relative)` join a relative path.
