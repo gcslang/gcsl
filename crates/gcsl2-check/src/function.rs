@@ -4157,13 +4157,7 @@ impl Checker<'_> {
                 } else {
                     self.check_arg(param, &typed, &arg, span)
                 };
-                let typed = if fine {
-                    self.at_call(typed, &param.ty, span)
-                } else {
-                    typed
-                };
-                let slot = typed.node.filter(|_| fine).map(|node| self.slot(node));
-                (slot, fine && slot.is_some(), false)
+                self.argument_slot(typed, &param.ty, span, fine)
             }
             Given::Block(block) => {
                 let span = self.span(block.syntax());
@@ -4221,8 +4215,7 @@ impl Checker<'_> {
                     }
                     false
                 };
-                let slot = typed.node.filter(|_| fine).map(|node| self.slot(node));
-                (slot, fine && slot.is_some(), false)
+                self.argument_slot(typed, &param.ty, span, fine)
             }
             Given::Rest(args) => {
                 let mut items = Vec::new();
@@ -4260,7 +4253,12 @@ impl Checker<'_> {
                                         .expect("fewer than 2 ** 32 spreads");
                                     items.push(ListSource::Spread(index));
                                     let node = self.load(slot, span);
-                                    spread_nodes.push(node);
+                                    let list = self.at_call(Typed::new(node, ty), &list_ty, span);
+                                    if let Some(node) = list.node {
+                                        spread_nodes.push(node);
+                                    } else {
+                                        fine = false;
+                                    }
                                 }
                                 None => fine = false,
                             }
@@ -4322,29 +4320,48 @@ impl Checker<'_> {
         }
     }
 
-    /// Gives `param` the next item of the tuple `spread` spreads. Each
-    /// parameter the spread fills gets the item at its own position.
-    pub(crate) fn give_spread_item(
+    /// Read the next tuple item once. A lambda whose parameter has no
+    /// type yet takes the item as it is, while a typed parameter can
+    /// require a conversion at the call.
+    pub(crate) fn spread_item(
         &mut self,
-        param: &ParamTy,
         spread: &gcsl2_syntax::ast::Spread,
         spreads: &mut HashMap<TextRange, Spreading>,
-    ) -> (Option<SlotAt>, bool, bool) {
+    ) -> Option<(usize, Typed)> {
         let span = self.span(spread.syntax());
         let spreading = spreads
             .get_mut(&spread.syntax().text_range())
             .expect("every spread is checked first");
         let Ty::Tuple(items) = &spreading.ty else {
+            return None;
+        };
+        let next = spreading.next;
+        spreading.next += 1;
+        let ty = items[next].clone();
+        let node = spreading.slot.map(|slot| {
+            let list = self.load(slot, span);
+            let position = i64::try_from(next).expect("fewer than 2 ** 63 items");
+            let index = self.add(NodeKind::Const(Value::Int(Int::from(position))), span);
+            self.add(NodeKind::Index(Sequence::List, list, index), span)
+        });
+        Some((next, Typed { node, ty }))
+    }
+
+    fn give_spread_item(
+        &mut self,
+        param: &ParamTy,
+        spread: &gcsl2_syntax::ast::Spread,
+        spreads: &mut HashMap<TextRange, Spreading>,
+    ) -> (Option<SlotAt>, bool, bool) {
+        let Some((next, item)) = self.spread_item(spread, spreads) else {
             return (None, false, false);
         };
-        let (slot, items, next) = (spreading.slot, items.clone(), spreading.next);
-        spreading.next += 1;
-        let item_ty = items[next].clone();
-        if !item_ty.fits_converting(&param.ty) {
+        let span = self.span(spread.syntax());
+        if !item.ty.fits_converting(&param.ty) {
             self.report(Diagnostic::error(
                 format!(
                     "item {next} of this list is {}, but {} is `{}`",
-                    item_ty.with_article(),
+                    item.ty.with_article(),
                     param_name(param, 0),
                     param.ty
                 ),
@@ -4352,14 +4369,24 @@ impl Checker<'_> {
             ));
             return (None, false, false);
         }
-        let Some(slot) = slot else {
+        self.argument_slot(item, &param.ty, span, true)
+    }
+
+    fn argument_slot(
+        &mut self,
+        typed: Typed,
+        param: &Ty,
+        span: Span,
+        fine: bool,
+    ) -> (Option<SlotAt>, bool, bool) {
+        if !fine {
             return (None, false, false);
-        };
-        let list = self.load(slot, span);
-        let position = i64::try_from(next).expect("fewer than 2 ** 63 items");
-        let index = self.add(NodeKind::Const(Value::Int(Int::from(position))), span);
-        let node = self.add(NodeKind::Index(Sequence::List, list, index), span);
-        (Some(self.slot(node)), true, false)
+        }
+        let slot = self
+            .at_call(typed, param, span)
+            .node
+            .map(|node| self.slot(node));
+        (slot, slot.is_some(), false)
     }
 
     /// `typed`, an argument that fits `param`, converted where the call is

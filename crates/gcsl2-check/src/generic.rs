@@ -487,22 +487,9 @@ impl Checker<'_> {
         spreads: &mut HashMap<TextRange, Spreading>,
     ) -> (Option<SlotAt>, Ty) {
         let typed = match given {
-            Given::One(Arg::Spread(spread)) => {
-                let item = match spreads.get(&spread.syntax().text_range()) {
-                    Some(Spreading {
-                        ty: Ty::Tuple(items),
-                        next,
-                        ..
-                    }) => items[*next].clone(),
-                    _ => return (None, Ty::Error),
-                };
-                let param = ParamTy {
-                    ty: item.clone(),
-                    ..param.clone()
-                };
-                let (slot, _, _) = self.give_spread_item(&param, &spread, spreads);
-                return (slot, item);
-            }
+            Given::One(Arg::Spread(spread)) => self
+                .spread_item(&spread, spreads)
+                .map_or(Typed::ERROR, |(_, item)| item),
             Given::One(arg) => self.arg_value(&arg, None),
             Given::Block(block) => match block.params() {
                 Some(params) => {

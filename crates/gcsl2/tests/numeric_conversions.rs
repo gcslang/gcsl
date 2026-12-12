@@ -89,3 +89,47 @@ fn a_callable_value_keeps_its_own_results_when_passed_around() {
         "1.0",
     );
 }
+
+#[test]
+fn spreads_and_trailing_blocks_convert_as_ordinary_generic_arguments() {
+    value(
+        "fn same<T>(x: T): T { x }\nsame<Float>(...[3]) / 2.0",
+        "1.5",
+    );
+    value(
+        "fn same<T>(x: T): T { x }\nsame<Float>() { 3 } / 2.0",
+        "1.5",
+    );
+    value(
+        "fn same<T>(...x: T): T { x[0] }\nsame<Float>(...[3]) / 2.0",
+        "1.5",
+    );
+    value(
+        "fn get<T>(v: T): T { v }\nget<{ x: Float }>(... [{ x = 1; bad = 1 / 0 }])",
+        "{ x = 1.0 }",
+    );
+    value(
+        "fn first<T>(...xs: T): T { xs[0] }\nfirst<Float>(...[1, 1 / 0])",
+        "1.0",
+    );
+    value(
+        "fn same<T>(x: T): T { x }\nsame<{ x: Float }>() { x = 3; extra = 1 / 0 }",
+        "{ x = 3.0 }",
+    );
+    value(
+        "fn first<T>(...xs: T): T { xs[0] }\nlet items: List<Int> = [3, 1 // 0]\nfirst<Float>(...items)",
+        "3.0",
+    );
+    value(
+        "fn get<T>(v: T): T { v }\ntype V = distinct Int\nget<Int>(...[V{ 3 }])",
+        "3",
+    );
+    value(
+        "fn first<T>(...xs: T): T { xs[0] }\nfirst<Float>(...[3, 1 // 0]) / 2.0",
+        "1.5",
+    );
+    value(
+        "fn both<T>(a: T, b: T) { [a, b] }\nboth<Float>(...[1, 2])",
+        "[1.0, 2.0]",
+    );
+}
