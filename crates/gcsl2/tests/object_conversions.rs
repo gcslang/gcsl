@@ -335,6 +335,60 @@ let y: { [1]: Int } | { b: Float } = make(true)
 }
 
 #[test]
+fn closed_inputs_choose_their_own_conversion_even_for_open_targets() {
+    check(
+        r#"fn make(f: Bool) {
+    if f { { tag = "a"; n = 1 } } else { { tag = "b"; n = 2; flag = true } }
+}
+fn read(item: { tag: "a"; n: Int; flag?: Bool } | { tag: "b"; n: Float; flag?: Bool }) { item }
+[read(make(true)), read(make(false))]"#,
+        r#"[{ tag = "a"; n = 1 }, { tag = "b"; n = 2.0; flag = true }]"#,
+    );
+    check(
+        r#"type Name = distinct String
+fn make(f: Bool) {
+    if f { { tag = "a"; name = Name{ "a" }; ns = [1]; x = 1 // 0 } }
+    else { { tag = "b"; name = Name{ "b" }; ns = [2, 3]; y = 1 // 0 } }
+}
+type A = { tag: "a"; name: Name; ns: [Float]; flag?: Bool }
+type B = { tag: "b"; name: String; ns: [Int, Float]; flag?: Bool }
+fn read(item: A | B) { item }
+[read(make(true)), read(make(false))]"#,
+        r#"[{ tag = "a"; name = Name{ "a" }; ns = [1.0] }, { tag = "b"; name = "b"; ns = [2, 3.0] }]"#,
+    );
+    check(
+        r#"fn make(f: Bool) {
+    if f { { tag = "a"; [1] = 1; [2] = 0 } } else { { tag = "b"; [1] = 2; [3] = 0 } }
+}
+fn read(item: { tag: "a"; [1]: Int; [Int]: Int } | { tag: "b"; [1]: Float; [Int]: Int }) { item }
+[read(make(true)), read(make(false))]"#,
+        r#"[{ tag = "a"; [1] = 1; [2] = 0 }, { tag = "b"; [1] = 2.0; [3] = 0 }]"#,
+    );
+}
+
+#[test]
+fn open_target_choices_keep_ties_in_order_without_reading_the_tag() {
+    for (choices, expected) in [("A | B", "[1, 2, 2]"), ("B | A", "[1, 2.0, 2.0]")] {
+        check(
+            &format!(
+                r#"type A = {{ tag: String; n: Int; flag?: Bool }}
+type B = {{ tag: "b"; n: Float; flag?: Bool }}
+fn a(): "a" {{ abort "unused" }}
+fn b(): "b" {{ abort "unused" }}
+fn make(f: Bool) {{
+    if f {{ {{ tag = a(); n = 1 }} }} else {{ {{ tag = b(); n = 2; flag = true }} }}
+}}
+let first: {choices} = make(true)
+let second: {choices} = make(false)
+let direct: {choices} = {{ tag = b(); n = 2; flag = true }}
+[first.n, second.n, direct.n]"#
+            ),
+            expected,
+        );
+    }
+}
+
+#[test]
 fn optional_and_other_fields_do_not_prove_the_source_shape() {
     for ty in ["{ a: Int; b?: String }", "{ a: Int; [String]: String }"] {
         check(

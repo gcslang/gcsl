@@ -16,15 +16,18 @@ enum Key<'a> {
     None,
 }
 
-fn closed(ty: &Ty) -> Option<&ObjectTy> {
+fn target_row(ty: &Ty) -> Option<&ObjectTy> {
     if matches!(ty, Ty::Named(named) if named.def.is_recursive()) {
         return None;
     }
     let Ty::Object(row) = ty.unfold() else {
         return None;
     };
-    (row.spreads().is_empty() && row.rests().is_empty() && row.definitions().is_empty())
-        .then_some(row)
+    (row.spreads().is_empty() && row.definitions().is_empty()).then_some(row)
+}
+
+fn closed(ty: &Ty) -> Option<&ObjectTy> {
+    target_row(ty).filter(|row| row.rests().is_empty())
 }
 
 fn keys(row: &ObjectTy) -> Option<Vec<Key<'_>>> {
@@ -158,9 +161,10 @@ pub(super) fn scalar_rows(members: &[Ty]) -> Option<Vec<Ty>> {
 /// those keys but only one fits the corresponding field types. An exact
 /// test of the input's own keys can then recover the static choice without
 /// looking at any of the values. A bound, spread or optional field cannot
-/// promise that key set.
+/// promise that key set. Only the input must promise it: a target's
+/// optional fields or other keys are handled by its ordinary plan.
 pub(super) fn distinguish_inputs(inputs: &[Ty], members: &[Ty]) -> bool {
-    if inputs.len() < 2 || members.len() < 2 || !members.iter().all(|ty| closed(ty).is_some()) {
+    if inputs.len() < 2 || members.len() < 2 || !members.iter().all(|ty| target_row(ty).is_some()) {
         return false;
     }
     let mut shapes = HashSet::new();
@@ -173,7 +177,7 @@ pub(super) fn distinguish_inputs(inputs: &[Ty], members: &[Ty]) -> bool {
         }
     }
     members.iter().any(|member| {
-        let target = closed(member).expect("only closed members");
+        let target = target_row(member).expect("only record targets");
         let mut fits = false;
         let mut misses = false;
         for input in inputs {
