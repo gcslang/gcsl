@@ -2,17 +2,15 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
-use gcsl2::{
-    Analysis, Files, Options, Sequential, SourceMap, Target, analyze_file, analyze_module, classify,
-};
+use gcsl2::{Files, Sequential, Session};
 use lsp_server::{Connection, ErrorCode, RequestId, Response};
 
-use crate::analysis::{Documents, EditorHost};
+use crate::analysis::{Documents, Program, Snapshot, session};
 use crate::source::{Encoding, file_path};
 use crate::{Failure, protect};
 
@@ -27,11 +25,15 @@ struct Job {
     request: Queued,
     documents: Documents,
     watching: bool,
+    disk_revision: u64,
+    current: Weak<()>,
+    wanted: Weak<()>,
 }
 
 pub(crate) struct Completed {
     response: Response,
     revision: u64,
+    snapshot: Weak<Snapshot>,
 }
 
 pub(crate) struct Worker {
@@ -39,10 +41,15 @@ pub(crate) struct Worker {
     pub(crate) completed: Receiver<Completed>,
     pending: VecDeque<Queued>,
     active: Option<Active>,
+    latest: Weak<Snapshot>,
 }
 
 enum Active {
-    Request(RequestId),
+    Request {
+        id: RequestId,
+        revision: u64,
+        _wanted: Arc<()>,
+    },
     // The request still occupies the worker until the checker returns.
     Cancelled,
 }
@@ -75,7 +82,18 @@ impl Worker {
                             )
                         }
                     };
-                    if answers.send(Completed { response, revision }).is_err() {
+                    let snapshot = cached
+                        .as_ref()
+                        .map(|state| Arc::downgrade(&state.snapshot))
+                        .unwrap_or_default();
+                    if answers
+                        .send(Completed {
+                            response,
+                            revision,
+                            snapshot,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -85,6 +103,7 @@ impl Worker {
             completed,
             pending: VecDeque::new(),
             active: None,
+            latest: Weak::new(),
         })
     }
 
@@ -93,7 +112,7 @@ impl Worker {
     }
 
     pub(crate) fn cancel(&mut self, id: &RequestId) -> Option<Response> {
-        if matches!(&self.active, Some(Active::Request(active)) if active == id) {
+        if matches!(&self.active, Some(Active::Request { id: active, .. }) if active == id) {
             self.active = Some(Active::Cancelled);
         } else {
             let index = self
@@ -115,6 +134,8 @@ impl Worker {
         revision: u64,
         documents: &Documents,
         watching: bool,
+        disk_revision: u64,
+        current: &Arc<()>,
     ) -> Result<(), Failure> {
         if self.active.is_some() {
             return Ok(());
@@ -125,14 +146,22 @@ impl Worker {
                 continue;
             }
             let id = request.query.id.clone();
+            let wanted = Arc::new(());
             self.jobs
                 .send(Job {
                     request,
                     documents: documents.clone(),
                     watching,
+                    disk_revision,
+                    current: Arc::downgrade(current),
+                    wanted: Arc::downgrade(&wanted),
                 })
                 .map_err(|_| "analysis worker stopped")?;
-            self.active = Some(Active::Request(id));
+            self.active = Some(Active::Request {
+                id,
+                revision,
+                _wanted: wanted,
+            });
             break;
         }
         Ok(())
@@ -144,7 +173,8 @@ impl Worker {
         revision: u64,
         connection: &Connection,
     ) -> Result<(), Failure> {
-        if matches!(self.active.take(), Some(Active::Request(_))) {
+        self.latest = result.snapshot;
+        if matches!(self.active.take(), Some(Active::Request { .. })) {
             let response = if result.revision == revision {
                 result.response
             } else {
@@ -153,6 +183,18 @@ impl Worker {
             connection.sender.send(response.into())?;
         }
         Ok(())
+    }
+
+    /// A semantic request already checking this revision can supply the
+    /// diagnostics. Keep only a weak reference while no check needs it.
+    pub(crate) fn snapshot(&self, revision: u64, watching: bool) -> Option<Arc<Snapshot>> {
+        self.latest
+            .upgrade()
+            .filter(|snapshot| snapshot.fresh(revision, watching))
+    }
+
+    pub(crate) fn analyzing(&self, revision: u64) -> bool {
+        matches!(&self.active, Some(Active::Request { revision: active, .. }) if *active == revision)
     }
 }
 
@@ -164,85 +206,122 @@ fn outdated(id: RequestId) -> Response {
     )
 }
 
-#[derive(PartialEq, Eq)]
-enum Program {
-    Module(PathBuf),
-    File(PathBuf),
+/// Retain the engine of just the active program. File display names are
+/// fixed when the session first sees each path, so reset on URI changes.
+struct State {
+    session: Session,
+    documents: Documents,
+    snapshot: Arc<Snapshot>,
 }
 
-struct Snapshot {
-    program: Program,
-    revision: u64,
-    analyzed_at: Instant,
-    sources: SourceMap,
-    analysis: Analysis,
+impl State {
+    fn same_names(&self, documents: &Documents) -> bool {
+        self.documents.len() == documents.len()
+            && self
+                .documents
+                .iter()
+                .zip(documents)
+                .all(|((a, old), (b, new))| a == b && old.uri == new.uri)
+    }
+
+    fn refresh(&mut self, job: &Job) {
+        // With no watcher, or after a disk notification, every disk
+        // input can have changed. The empty path covers all roots.
+        // Re-reading equal inputs keeps their dependents reusable.
+        if !job.watching || job.disk_revision > self.snapshot.revision {
+            self.session.disk_changed(Path::new(""));
+        }
+        for (path, updated) in &job.documents {
+            if !Arc::ptr_eq(&updated.text, &self.documents[path].text) {
+                self.session.set_text(path, updated.text.clone());
+            }
+        }
+    }
+
+    fn prepare(
+        previous: Option<Self>,
+        disk: Arc<dyn Files>,
+        job: &mut Job,
+        path: &Path,
+    ) -> io::Result<Option<Self>> {
+        let revision = job.request.revision;
+        let (mut engine, program) =
+            if let Some(mut state) = previous.filter(|state| state.same_names(&job.documents)) {
+                let fresh = state.snapshot.fresh(revision, job.watching);
+                if !fresh {
+                    state.refresh(job);
+                }
+                let program = Program::of(&state.session, path)?;
+                if program != state.snapshot.program {
+                    drop(state);
+                    (session(disk, &job.documents), program)
+                } else if fresh {
+                    return Ok(Some(state));
+                } else {
+                    (state.session, program)
+                }
+            } else {
+                let engine = session(disk, &job.documents);
+                let program = Program::of(&engine, path)?;
+                (engine, program)
+            };
+        if !job.current() {
+            return Ok(None);
+        }
+        let analysis = match &program {
+            Program::Module(top) => engine.analyze_module(&Sequential, top),
+            Program::File(file) => engine.analyze_file(&Sequential, file),
+        }?;
+        let snapshot = Arc::new(Snapshot {
+            program,
+            revision,
+            analyzed_at: Instant::now(),
+            sources: engine.sources(),
+            analysis,
+        });
+        Ok(Some(Self {
+            session: engine,
+            documents: std::mem::take(&mut job.documents),
+            snapshot,
+        }))
+    }
+}
+
+impl Job {
+    fn current(&self) -> bool {
+        self.current.strong_count() != 0 && self.wanted.strong_count() != 0
+    }
 }
 
 fn run(
-    cached: &mut Option<Snapshot>,
+    cached: &mut Option<State>,
     disk: Arc<dyn Files>,
-    job: Job,
+    mut job: Job,
     encoding: Encoding,
     client_options: ClientOptions,
 ) -> Response {
-    let Queued {
-        mut query,
-        revision,
-    } = job.request;
-    let Some(path) = file_path(&query.uri) else {
-        return Response::new_ok(query.id, ());
+    let query = &job.request.query;
+    let Some(path) = file_path(&query.uri).filter(|path| job.documents.contains_key(path)) else {
+        return Response::new_ok(query.id.clone(), ());
     };
-    let host = Arc::new(EditorHost::new(disk, job.documents));
-    let Some(document) = host.document(&path) else {
-        return Response::new_ok(query.id, ());
-    };
-    query.uri = document.uri.clone();
-    let options = Options::new();
-    let program = match classify(host.clone(), &options, &path) {
-        Ok(Target::Member { top, .. }) => Program::Module(top),
-        Ok(Target::Alone { .. }) => Program::File(path),
-        Err(error) => return unavailable(query.id, &error),
-    };
-    // When a client cannot watch disk changes, recheck periodically even
-    // if the open buffers have not changed. A burst of requests can still
-    // share one analysis.
-    const UNWATCHED_FRESHNESS: Duration = Duration::from_secs(1);
-    if let Some(snapshot) = cached.as_ref()
-        && snapshot.revision == revision
-        && snapshot.program == program
-        && (job.watching || snapshot.analyzed_at.elapsed() < UNWATCHED_FRESHNESS)
-    {
-        return query.answer(
-            &snapshot.sources,
-            &snapshot.analysis,
-            encoding,
-            client_options,
-        );
+    if !job.current() {
+        return outdated(query.id.clone());
     }
-
-    // Release the previous program before building a potentially large
-    // analysis. One server retains at most one program's facts.
-    *cached = None;
-    let mut sources = SourceMap::new();
-    let analysis = match &program {
-        Program::Module(top) => analyze_module(&mut sources, host, &options, &Sequential, top),
-        Program::File(file) => analyze_file(&mut sources, host, &options, &Sequential, file),
+    *cached = match State::prepare(cached.take(), disk, &mut job, &path) {
+        Ok(state) => state,
+        Err(error) => return unavailable(job.request.query.id, &error),
     };
-    let mut analysis = match analysis {
-        Ok(analysis) => analysis,
-        Err(error) => return unavailable(query.id, &error),
+    let Some(state) = cached.as_ref().filter(|_| job.current()) else {
+        return outdated(job.request.query.id);
     };
-    let analyzed_at = Instant::now();
-    analysis.diagnostics = Vec::new();
-    let reply = query.answer(&sources, &analysis, encoding, client_options);
-    *cached = Some(Snapshot {
-        program,
-        revision,
-        analyzed_at,
-        sources,
-        analysis,
-    });
-    reply
+    job.request.query.answer(
+        &state.snapshot.sources,
+        &state.snapshot.analysis,
+        state.session.file(&path),
+        &state.documents[&path],
+        encoding,
+        client_options,
+    )
 }
 
 fn unavailable(id: RequestId, error: &io::Error) -> Response {
@@ -255,9 +334,97 @@ fn unavailable(id: RequestId, error: &io::Error) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gcsl2::{DirEntry, MemoryHost};
     use lsp_server::Message;
 
     use super::*;
+    use crate::analysis::{self, Document};
+
+    #[test]
+    fn diagnostics_reuse_analysis_and_an_edit_reuses_watched_files() {
+        struct Disk {
+            files: MemoryHost,
+            reads: AtomicUsize,
+        }
+        impl Files for Disk {
+            fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+                self.files.read_dir(path)
+            }
+            fn read_file(&self, path: &Path) -> io::Result<String> {
+                if path.ends_with("other.gcsl") {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                }
+                self.files.read_file(path)
+            }
+            fn find_module(&self, _: &str, _: Option<&Path>) -> Option<std::path::PathBuf> {
+                None
+            }
+        }
+        let disk = Arc::new(Disk {
+            files: MemoryHost::new().with_file("/m/other.gcsl", "answer = 42"),
+            reads: AtomicUsize::new(0),
+        });
+        let uri = "file:///m/m%6Fd.gcsl";
+        let path = Path::new("/m/mod.gcsl");
+        let mut cached = None;
+        let mut first: Option<Arc<Snapshot>> = None;
+        for (revision, text) in [(1, "result = answer + missing"), (2, "result = answer + 1")] {
+            let document = Document::new(uri.parse().unwrap(), text.to_owned(), revision);
+            let documents = Documents::from([(path.to_owned(), document)]);
+            let token = Arc::new(());
+            let query = Query::parse(lsp_server::Request::new(
+                revision.into(),
+                "textDocument/hover".to_owned(),
+                serde_json::json!({
+                    "textDocument":{"uri":uri}, "position":{"line":0,"character":11}
+                }),
+            ))
+            .unwrap();
+            let revision = revision as u64;
+            let response = run(
+                &mut cached,
+                disk.clone(),
+                Job {
+                    request: Queued { query, revision },
+                    documents: documents.clone(),
+                    watching: true,
+                    disk_revision: 0,
+                    current: Arc::downgrade(&token),
+                    wanted: Arc::downgrade(&token),
+                },
+                Encoding::Utf16,
+                ClientOptions {
+                    hover_markdown: false,
+                    completion_snippets: false,
+                },
+            );
+            assert!(
+                response.response_result.unwrap()["contents"]["value"]
+                    .as_str()
+                    .unwrap()
+                    .contains("answer")
+            );
+            let snapshot = cached.as_ref().unwrap().snapshot.clone();
+            first.get_or_insert_with(|| snapshot.clone());
+            let reports = analysis::check(
+                disk.clone(),
+                analysis::Job {
+                    revision,
+                    paths: [path.to_owned()].into(),
+                    documents,
+                    current: Arc::downgrade(&token),
+                },
+                Some(snapshot),
+                Encoding::Utf16,
+                false,
+            );
+            assert_eq!(reports.contains_key(uri), revision == 1);
+            assert_eq!(disk.reads.load(Ordering::Relaxed), 1);
+        }
+        assert!(!first.unwrap().analysis.diagnostics.is_empty());
+    }
 
     #[test]
     fn replies_from_before_an_edit_or_cancellation_are_not_sent() {
@@ -265,22 +432,29 @@ mod tests {
         let (jobs, _) = bounded(1);
         let (_, completed) = bounded(1);
         let id: RequestId = 1.into();
+        let active = || Active::Request {
+            id: id.clone(),
+            revision: 3,
+            _wanted: Arc::new(()),
+        };
         let mut worker = Worker {
             jobs,
             completed,
             pending: VecDeque::new(),
-            active: Some(Active::Request(id.clone())),
+            active: Some(active()),
+            latest: Weak::new(),
         };
         let reply = || Completed {
             response: Response::new_ok(id.clone(), "old type"),
             revision: 3,
+            snapshot: Weak::new(),
         };
         worker.finish(reply(), 4, &server).unwrap();
         let response = client.receiver.try_recv().unwrap();
         assert!(matches!(response, Message::Response(response)
             if response.response_result.as_ref().is_err_and(|error| error.code == ErrorCode::ContentModified as i32)));
 
-        worker.active = Some(Active::Request(id.clone()));
+        worker.active = Some(active());
         let cancelled = worker.cancel(&id).unwrap();
         assert_eq!(
             cancelled.response_result.unwrap_err().code,

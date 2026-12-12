@@ -900,12 +900,25 @@ impl Analysis {
     /// See the [module](crate::completion).
     ///
     /// The file is parsed again, which costs as much as parsing it does;
-    /// the rest looks only at what is recorded about the place.
+    /// the rest looks only at what is recorded about the place. An editor
+    /// that retains the parse can use [`Self::completions_with_parse`].
     pub fn completions(&self, sources: &SourceMap, file: FileId, offset: TextSize) -> Completions {
         let text = sources.file(file).text();
-        let offset = offset.min(TextSize::of(&**text));
         let parse = gcsl2_syntax::parse(file, text);
+        self.completions_with_parse(&parse, file, offset)
+    }
+
+    /// As [`Self::completions`], using a retained parse of exactly the
+    /// text of `file` at the revision that produced this analysis. Only
+    /// the syntax tree is used, so the parser's own file ID is immaterial.
+    pub fn completions_with_parse(
+        &self,
+        parse: &gcsl2_syntax::Parse,
+        file: FileId,
+        offset: TextSize,
+    ) -> Completions {
         let root = parse.syntax();
+        let offset = offset.min(root.text_range().end());
         if let Some(typed) = extern_provider_at(&root, file, offset) {
             let candidates = ["builtin", "host"]
                 .into_iter()

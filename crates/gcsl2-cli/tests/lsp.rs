@@ -449,6 +449,130 @@ fn a_possible_fix_for_a_closed_file_checks_disk_and_supports_plain_edits() {
 }
 
 #[test]
+fn unsaved_directories_are_visible_to_every_worker() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    std::fs::write(dir.join("mod.gcsl"), "base = 40\n").unwrap();
+    let file = dir.join("new/deep/alone.gcsl");
+    let text = "fn counter(x: Int): Int { x + base }\nbad = absent\n";
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&file, text);
+    let diagnostics = server.diagnostics(&file);
+    assert_eq!(diagnostics.as_array().unwrap().len(), 1, "{diagnostics}");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("absent")
+    );
+    let position = json!({
+        "textDocument": {"uri": uri(&file)}, "position":{"line":0,"character":5}
+    });
+    let hover = server.request(2, "textDocument/hover", position.clone());
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("counter(x: Int)")
+    );
+    let query = json!({"query":"counter"});
+    let symbols = server.request(3, "workspace/symbol", query.clone());
+    assert_eq!(symbols[0]["location"]["uri"], uri(&file));
+    assert!(!file.parent().unwrap().exists());
+
+    // A new marker cuts off the old module's scope. Closing it without
+    // saving rejoins the module and clears the additional error.
+    let marker = dir.join("new/mod.gcsl");
+    server.open(&marker, "");
+    let diagnostics = server.diagnostics(&file);
+    assert!(
+        diagnostics
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["message"].as_str().unwrap().contains("base")),
+        "{diagnostics}"
+    );
+    server.notify(
+        "textDocument/didClose",
+        json!({"textDocument":{"uri":uri(&marker)}}),
+    );
+    assert_eq!(server.diagnostics(&file).as_array().unwrap().len(), 1);
+    server.notify(
+        "textDocument/didClose",
+        json!({"textDocument":{"uri":uri(&file)}}),
+    );
+    assert_eq!(server.diagnostics(&file), json!([]));
+    assert_eq!(
+        server.request(4, "workspace/symbol", query.clone()),
+        json!([])
+    );
+
+    // Save a new buffer, then close it. Search must use the disk version.
+    server.open(&file, text);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, text).unwrap();
+    server.notify(
+        "textDocument/didSave",
+        json!({"textDocument":{"uri":uri(&file)}}),
+    );
+    assert_eq!(server.request(5, "textDocument/hover", position), hover);
+    server.notify(
+        "textDocument/didClose",
+        json!({"textDocument":{"uri":uri(&file)}}),
+    );
+    assert_eq!(server.request(6, "workspace/symbol", query), symbols);
+    server.stop(7);
+}
+
+#[test]
+fn semantic_reuse_respects_watched_and_unwatched_disk_changes() {
+    for watching in [false, true] {
+        let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let dir = directory.path();
+        let path = dir.join("mod.gcsl");
+        let sibling = dir.join("sibling.gcsl");
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&sibling, "fn greeting(): Int { 1 }").unwrap();
+        let mut server = Server::start(dir);
+        server.request(1, "initialize", json!({
+            "capabilities": {"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":watching}}}
+        }));
+        server.notify("initialized", json!({}));
+        if watching {
+            let Message::Request(watch) = server.receive() else {
+                panic!("missing watch request")
+            };
+            server.send(Response::new_ok(watch.id, Value::Null).into());
+        }
+        server.open(&path, "greeting()");
+        let position = json!({
+            "textDocument": {"uri": uri(&path)}, "position":{"line":0,"character":3}
+        });
+        let hover = server.request(2, "textDocument/hover", position.clone());
+        assert_eq!(hover["contents"]["value"], "fn greeting(): Int");
+        std::fs::write(&sibling, "fn greeting(): String { \"new\" }").unwrap();
+        if watching {
+            server.notify(
+                "workspace/didChangeWatchedFiles",
+                json!({"changes":[{"uri":uri(&sibling), "type":2}]}),
+            );
+        }
+        server.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument":{"uri":uri(&path),"version":2},
+                "contentChanges":[{"text":"greeting()\n"}]
+            }),
+        );
+        let hover = server.request(3, "textDocument/hover", position);
+        assert_eq!(hover["contents"]["value"], "fn greeting(): String");
+        server.stop(4);
+    }
+}
+
+#[test]
 fn workspace_symbols_find_unopened_members_and_follow_unsaved_and_saved_edits() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

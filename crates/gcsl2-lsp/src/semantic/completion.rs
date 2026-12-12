@@ -10,8 +10,13 @@ use super::{View, signature_label};
 
 const MAX_RESULTS: usize = 200;
 
-pub(super) fn complete(view: &View<'_>, at: TextSize, snippets: bool) -> CompletionList {
-    let suggestions = view.analysis.completions(view.sources, view.file, at);
+pub(super) fn complete(
+    view: &View<'_>,
+    parse: &gcsl2::Parse,
+    at: TextSize,
+    snippets: bool,
+) -> CompletionList {
+    let suggestions = view.analysis.completions_with_parse(parse, view.file, at);
     let source = view.sources.file(view.file).text();
     let typed = suggestions.typed.range;
     let start = usize::from(typed.start());

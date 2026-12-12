@@ -18,7 +18,7 @@ pub(crate) fn symbols(
     encoding: Encoding,
     hierarchical: bool,
 ) -> DocumentSymbolResponse {
-    let symbols = outline(&document.syntax(), &Lines::new(&document.text), encoding);
+    let symbols = outline(&document.syntax(), &document.lines(), encoding);
     if hierarchical {
         return DocumentSymbolResponse::Nested(symbols);
     }
@@ -215,7 +215,7 @@ pub(crate) fn folds(
     encoding: Encoding,
     capabilities: &FoldingRangeClientCapabilities,
 ) -> Vec<FoldingRange> {
-    let lines = Lines::new(&document.text);
+    let lines = document.lines();
     let line_only = capabilities.line_folding_only.unwrap_or(false);
     let limit = capabilities
         .range_limit
@@ -267,7 +267,7 @@ pub(crate) fn selections(
     positions: &[Position],
 ) -> Option<Vec<SelectionRange>> {
     let tree = document.syntax();
-    let lines = Lines::new(&document.text);
+    let lines = document.lines();
     positions
         .iter()
         .map(|&position| {

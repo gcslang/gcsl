@@ -57,8 +57,10 @@ resolves imports from local files and stops after checking.
 
 2. Open a file in a module or a script. Fix an error or introduce one to
    see the diagnostics update. An unsaved edit can affect another file in the
-   module, even one you haven't opened. In Clackatoo, use `<Space>ds` to
-   see the project's diagnostics.
+   module, even one you haven't opened. A new file can belong to the
+   module before you save it, even when its directories don't exist on
+   disk yet. Closing it without saving removes it from the module.
+   In Clackatoo, use `<Space>ds` to see the project's diagnostics.
 
 3. Open the editor's file-symbol picker to jump to a function, binding,
    or type in the current file. The picker follows unsaved edits and can

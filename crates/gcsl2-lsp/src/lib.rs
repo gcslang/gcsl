@@ -21,8 +21,8 @@ use lsp_types::{
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
     FoldingRangeClientCapabilities, HoverProviderCapability, InitializeParams, MarkupKind, OneOf,
     PositionEncodingKind, PublishDiagnosticsParams, ServerCapabilities, SignatureHelpOptions,
-    TextDocumentContentChangeEvent, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, Uri, WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, Uri,
+    WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
 };
 use serde_json::json;
 
@@ -34,7 +34,7 @@ mod source;
 mod syntax;
 
 use analysis::{Document, Documents, Job, Reports};
-use source::{Encoding, Lines, file_path};
+use source::{Encoding, file_path};
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -180,6 +180,8 @@ fn serve_connection(connection: &Connection, disk: Arc<dyn Files>) -> Result<(),
         reports: Reports::new(),
         checked_revision: None,
         revision: 0,
+        current: Arc::new(()),
+        disk_revision: 0,
         check_at: None,
     };
     server.run(
@@ -212,6 +214,8 @@ struct Server<'a> {
     reports: Reports,
     checked_revision: Option<u64>,
     revision: u64,
+    current: Arc<()>,
+    disk_revision: u64,
     check_at: Option<Instant>,
 }
 
@@ -222,7 +226,7 @@ impl Server<'_> {
         related_information: bool,
         semantic_options: semantic::ClientOptions,
     ) -> Result<(), Failure> {
-        let (jobs, pending) = bounded::<Job>(1);
+        let (jobs, pending) = bounded::<(Job, Option<Arc<analysis::Snapshot>>)>(1);
         let (completed, replies) = bounded(1);
         let encoding = self.encoding;
         let checker_disk = disk.clone();
@@ -233,10 +237,16 @@ impl Server<'_> {
         std::thread::Builder::new()
             .name("gcsl2-check".into())
             .spawn(move || {
-                for job in pending {
+                for (job, analyzed) in pending {
                     let revision = job.revision;
                     let checked = protect(|| {
-                        analysis::check(checker_disk.clone(), job, encoding, related_information)
+                        analysis::check(
+                            checker_disk.clone(),
+                            job,
+                            analyzed,
+                            encoding,
+                            related_information,
+                        )
                     });
                     if completed.send((revision, checked)).is_err() {
                         break;
@@ -246,7 +256,14 @@ impl Server<'_> {
 
         let mut busy = false;
         loop {
-            let timer = match (busy, self.check_at) {
+            // A semantic request that arrives during the edit pause
+            // computes diagnostics too. Let it finish before starting
+            // check-only work on the other programs.
+            let analyzed = self
+                .check_at
+                .and_then(|_| semantic_worker.snapshot(self.revision, search.watching));
+            let wait = analyzed.is_none() && semantic_worker.analyzing(self.revision);
+            let timer = match (busy || wait, self.check_at) {
                 (false, Some(at)) => after(at.saturating_duration_since(Instant::now())),
                 _ => never(),
             };
@@ -310,11 +327,12 @@ impl Server<'_> {
                 recv(timer) -> _ => {
                     busy = true;
                     self.check_at = None;
-                    jobs.send(Job {
+                    jobs.send((Job {
                         revision: self.revision,
                         paths: self.paths.clone(),
                         documents: self.documents.clone(),
-                    }).map_err(|_| "checker stopped")?;
+                        current: Arc::downgrade(&self.current),
+                    }, analyzed)).map_err(|_| "checker stopped")?;
                 }
                 recv(search.completed) -> result => {
                     search.finish(result?, self.revision, self.connection)?;
@@ -323,12 +341,14 @@ impl Server<'_> {
                     semantic_worker.finish(result?, self.revision, self.connection)?;
                 }
             }
-            search.start(self.revision, &self.paths, &self.documents)?;
+            search.start(self.revision, &self.paths, &self.documents, &self.current)?;
             semantic_worker.start(
                 self.connection,
                 self.revision,
                 &self.documents,
                 search.watching,
+                self.disk_revision,
+                &self.current,
             )?;
         }
     }
@@ -394,9 +414,9 @@ impl Server<'_> {
                     && let Some(open) = self.documents.get_mut(&path)
                     && document.version > open.version
                 {
-                    let text = apply_changes(&open.text, change.content_changes, self.encoding)
+                    *open = open
+                        .changed(document.version, change.content_changes, self.encoding)
                         .ok_or("document change falls outside the open text")?;
-                    *open = Document::new(open.uri.clone(), text, document.version);
                     self.schedule();
                 }
             }
@@ -413,6 +433,7 @@ impl Server<'_> {
                 if file_path(&save.text_document.uri).is_some_and(|path| self.paths.contains(&path))
                 {
                     self.schedule();
+                    self.disk_revision = self.revision;
                 }
             }
             "workspace/didChangeWatchedFiles" => {
@@ -424,6 +445,7 @@ impl Server<'_> {
                         .any(|change| file_path(&change.uri).is_some())
                 {
                     self.schedule();
+                    self.disk_revision = self.revision;
                 }
             }
             "workspace/didChangeWorkspaceFolders" => {
@@ -450,6 +472,7 @@ impl Server<'_> {
 
     fn schedule(&mut self) {
         self.revision += 1;
+        self.current = Arc::new(());
         self.check_at = Some(Instant::now() + EDIT_PAUSE);
     }
 
@@ -500,26 +523,4 @@ fn respond<R: LspRequest>(
 fn is_gcsl_file(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension == "gcsl" || extension == "gcsls")
-}
-
-fn apply_changes(
-    text: &str,
-    changes: Vec<TextDocumentContentChangeEvent>,
-    encoding: Encoding,
-) -> Option<String> {
-    let mut text = text.to_owned();
-    for change in changes {
-        if let Some(range) = change.range {
-            let lines = Lines::new(&text);
-            let start = lines.offset(range.start, encoding)?;
-            let end = lines.offset(range.end, encoding)?;
-            if start > end {
-                return None;
-            }
-            text.replace_range(start..end, &change.text);
-        } else {
-            text = change.text;
-        }
-    }
-    Some(text)
 }

@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
-use gcsl2::{Files, Options, Sequential, SourceMap, Target, classify, parse_module};
+use gcsl2::{Files, Sequential, Target};
 use lsp_server::{Connection, ErrorCode, Request, RequestId, Response};
 use lsp_types::{SymbolInformation, SymbolKind, WorkspaceSymbolParams};
 
-use crate::analysis::{Document, Documents, EditorHost, Job};
+use crate::analysis::{Document, Documents, Job, session};
 use crate::source::{Encoding, file_uri};
 use crate::{Failure, protect, syntax};
 
@@ -100,6 +100,7 @@ impl Search {
         revision: u64,
         paths: &BTreeSet<PathBuf>,
         documents: &Documents,
+        current: &Arc<()>,
     ) -> Result<(), Failure> {
         if !self.busy && !self.pending.is_empty() {
             self.jobs
@@ -107,6 +108,7 @@ impl Search {
                     revision,
                     paths: paths.clone(),
                     documents: documents.clone(),
+                    current: Arc::downgrade(current),
                 })
                 .map_err(|_| "symbol index stopped")?;
             self.busy = true;
@@ -142,25 +144,29 @@ impl Search {
 }
 
 fn collect(disk: Arc<dyn Files>, job: Job, encoding: Encoding) -> Index {
-    let host = Arc::new(EditorHost::new(disk, job.documents));
-    let options = Options::new();
+    let mut session = session(disk.clone(), &job.documents);
     let mut modules = BTreeSet::new();
     let mut symbols = Vec::new();
     for path in job.paths {
-        match classify(host.clone(), &options, &path) {
+        if job.current.strong_count() == 0 {
+            break;
+        }
+        match session.classify(&path) {
             Ok(Target::Member { top, .. }) => {
                 if !modules.insert(top.clone()) {
                     continue;
                 }
-                let mut sources = SourceMap::new();
-                let Ok(module) =
-                    parse_module(&mut sources, host.clone(), &options, &Sequential, &top)
-                else {
+                let Ok(module) = session.parse_module(&Sequential, &top) else {
                     continue;
                 };
+                let sources = session.sources();
                 for file in module.files {
-                    let Some(uri) = host
-                        .document(&file.path)
+                    if job.current.strong_count() == 0 {
+                        break;
+                    }
+                    let Some(uri) = job
+                        .documents
+                        .get(&file.path)
                         .map(|open| open.uri.clone())
                         .or_else(|| file_uri(&file.path))
                     else {
@@ -175,14 +181,14 @@ fn collect(disk: Arc<dyn Files>, job: Job, encoding: Encoding) -> Index {
                 }
             }
             Ok(Target::Alone { .. }) => {
-                if let Some(open) = host.document(&path) {
+                if let Some(open) = job.documents.get(&path) {
                     symbols.extend(syntax::workspace_symbols(
                         &open.syntax(),
                         &open.text,
                         &open.uri,
                         encoding,
                     ));
-                } else if let (Some(uri), Ok(text)) = (file_uri(&path), host.read_file(&path)) {
+                } else if let (Some(uri), Ok(text)) = (file_uri(&path), disk.read_file(&path)) {
                     let file = Document::new(uri, text, 0);
                     symbols.extend(syntax::workspace_symbols(
                         &file.syntax(),

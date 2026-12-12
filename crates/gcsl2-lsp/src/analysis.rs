@@ -3,18 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use gcsl2::diagnostics::{Applicability, FileId, Severity, Span};
-use gcsl2::{
-    DirEntry, Files, Options, Sequential, SourceMap, Target, check_file, check_module, classify,
-};
+use gcsl2::{Analysis, DirEntry, Files, Options, Sequential, Session, SourceMap, Target};
 use gcsl2_syntax::{Parse, SyntaxNode};
 use lsp_types::{
-    Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location, TextEdit, Uri,
+    Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location,
+    TextDocumentContentChangeEvent, TextEdit, Uri,
 };
 
-use crate::source::{Encoding, Lines, file_path, file_uri};
+use crate::source::{Encoding, LineIndex, Lines, file_path, file_uri};
 
 #[derive(Clone)]
 pub(crate) struct Document {
@@ -22,6 +22,7 @@ pub(crate) struct Document {
     pub(crate) text: Arc<str>,
     pub(crate) version: i32,
     syntax: Arc<OnceLock<Parse>>,
+    index: Arc<OnceLock<LineIndex>>,
 }
 
 impl Document {
@@ -31,13 +32,59 @@ impl Document {
             text: text.into(),
             version,
             syntax: Arc::default(),
+            index: Arc::default(),
         }
     }
 
     pub(crate) fn syntax(&self) -> SyntaxNode {
+        self.parse().syntax()
+    }
+
+    pub(crate) fn parse(&self) -> &Parse {
         self.syntax
             .get_or_init(|| gcsl2_syntax::parse(FileId::from_index(0), &self.text))
-            .syntax()
+    }
+
+    pub(crate) fn lines(&self) -> Lines<'_> {
+        self.index
+            .get_or_init(|| LineIndex::new(&self.text))
+            .lines(&self.text)
+    }
+
+    /// Apply a whole notification atomically. An invalid range discards
+    /// earlier changes in the same batch and leaves the last version live.
+    pub(crate) fn changed(
+        &self,
+        version: i32,
+        changes: Vec<TextDocumentContentChangeEvent>,
+        encoding: Encoding,
+    ) -> Option<Self> {
+        let mut text = std::borrow::Cow::Borrowed(self.text.as_ref());
+        let mut index = self.index.get().cloned();
+        for change in changes {
+            if let Some(range) = change.range {
+                let current = index.get_or_insert_with(|| LineIndex::new(&text));
+                let (start, end) = {
+                    let lines = current.lines(&text);
+                    (
+                        lines.offset(range.start, encoding)?,
+                        lines.offset(range.end, encoding)?,
+                    )
+                };
+                if start > end {
+                    return None;
+                }
+                current.replace(text.to_mut(), start..end, &change.text);
+            } else {
+                text = std::borrow::Cow::Owned(change.text);
+                index = None;
+            }
+        }
+        let updated = Self::new(self.uri.clone(), text.into_owned(), version);
+        if let Some(index) = index {
+            let _ = updated.index.set(index);
+        }
+        Some(updated)
     }
 }
 
@@ -47,6 +94,9 @@ pub(crate) struct Job {
     pub(crate) revision: u64,
     pub(crate) paths: BTreeSet<PathBuf>,
     pub(crate) documents: Documents,
+    /// Only the current revision lives on the server. Stop between
+    /// programs as soon as this job's result could no longer be used.
+    pub(crate) current: Weak<()>,
 }
 
 pub(crate) type Reports = BTreeMap<String, Vec<Report>>;
@@ -71,49 +121,32 @@ pub(crate) struct FixFile {
     pub(crate) edits: Vec<TextEdit>,
 }
 
-/// An open buffer takes precedence over disk, including a new file that
-/// needs to take part in a module before its first save.
-pub(crate) struct EditorHost {
+/// A session provides the file overlay. This adapter only gives the
+/// sources their LSP names, preserving the spelling from didOpen.
+struct EditorHost {
     disk: Arc<dyn Files>,
-    documents: Documents,
+    names: BTreeMap<PathBuf, Uri>,
 }
 
-impl EditorHost {
-    pub(crate) fn new(disk: Arc<dyn Files>, documents: Documents) -> Self {
-        Self { disk, documents }
+pub(crate) fn session(disk: Arc<dyn Files>, documents: &Documents) -> Session {
+    let names = documents
+        .iter()
+        .map(|(path, document)| (path.clone(), document.uri.clone()))
+        .collect();
+    let mut session = Session::new(Arc::new(EditorHost { disk, names }), &Options::new());
+    for (path, document) in documents {
+        session.set_text(path, document.text.clone());
     }
-
-    pub(crate) fn document(&self, path: &Path) -> Option<&Document> {
-        self.documents.get(path)
-    }
+    session
 }
 
 impl Files for EditorHost {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
-        let mut entries = self.disk.read_dir(path)?;
-        for open in self
-            .documents
-            .keys()
-            .filter(|open| open.parent() == Some(path))
-        {
-            let Some(name) = open.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if entries.iter().all(|entry| entry.name != name) {
-                entries.push(DirEntry {
-                    name: name.to_owned(),
-                    is_dir: false,
-                });
-            }
-        }
-        Ok(entries)
+        self.disk.read_dir(path)
     }
 
     fn read_file(&self, path: &Path) -> io::Result<String> {
-        self.document(path).map_or_else(
-            || self.disk.read_file(path),
-            |document| Ok(document.text.to_string()),
-        )
+        self.disk.read_file(path)
     }
 
     fn find_module(&self, name: &str, importer: Option<&Path>) -> Option<PathBuf> {
@@ -125,50 +158,97 @@ impl Files for EditorHost {
     }
 
     fn display(&self, path: &Path) -> String {
-        let uri = self
-            .document(path)
-            .map(|document| document.uri.clone())
-            .or_else(|| file_uri(path));
+        let uri = self.names.get(path).cloned().or_else(|| file_uri(path));
         uri.map_or_else(|| path.display().to_string(), |uri| uri.as_str().to_owned())
+    }
+}
+
+#[derive(PartialEq, Eq, Clone)]
+pub(crate) enum Program {
+    Module(PathBuf),
+    File(PathBuf),
+}
+
+impl Program {
+    pub(crate) fn of(session: &Session, path: &Path) -> io::Result<Self> {
+        Ok(match session.classify(path)? {
+            Target::Member { top, .. } => Self::Module(top),
+            Target::Alone { .. } => Self::File(path.to_owned()),
+        })
+    }
+}
+
+/// Diagnostics and semantic answers for one program at one revision.
+/// The two workers can read these concurrently, even during later edits.
+pub(crate) struct Snapshot {
+    pub(crate) program: Program,
+    pub(crate) revision: u64,
+    pub(crate) analyzed_at: Instant,
+    pub(crate) sources: Arc<SourceMap>,
+    pub(crate) analysis: Arc<Analysis>,
+}
+
+impl Snapshot {
+    pub(crate) fn fresh(&self, revision: u64, watching: bool) -> bool {
+        self.revision == revision
+            && (watching || self.analyzed_at.elapsed() < Duration::from_secs(1))
     }
 }
 
 pub(crate) fn check(
     disk: Arc<dyn Files>,
     job: Job,
+    analyzed: Option<Arc<Snapshot>>,
     encoding: Encoding,
     related_information: bool,
 ) -> Reports {
     let mut reports = Reports::new();
-    let host = Arc::new(EditorHost::new(disk, job.documents));
-    let options = Options::new();
+    let classify = session(disk.clone(), &job.documents);
     let mut checked_modules = BTreeSet::new();
     for path in job.paths {
-        let mut sources = SourceMap::new();
-        let diagnostics = match classify(host.clone(), &options, &path) {
-            Ok(Target::Member { top, .. }) => {
-                if !checked_modules.insert(top.clone()) {
-                    continue;
-                }
-                check_module(&mut sources, host.clone(), &options, &Sequential, &top)
-                    .map(|checked| checked.diagnostics)
-            }
-            Ok(Target::Alone { .. }) => {
-                check_file(&mut sources, host.clone(), &options, &Sequential, &path)
-                    .map(|checked| checked.diagnostics)
-            }
-            Err(error) => Err(error),
-        };
+        if job.current.strong_count() == 0 {
+            break;
+        }
+        let program = Program::of(&classify, &path);
+        if let Ok(Program::Module(top)) = &program
+            && !checked_modules.insert(top.clone())
+        {
+            continue;
+        }
+        if let Some(snapshot) = &analyzed
+            && snapshot.revision == job.revision
+            && program.as_ref().ok() == Some(&snapshot.program)
+        {
+            add_reports(
+                &mut reports,
+                &snapshot.sources,
+                snapshot.analysis.diagnostics.clone(),
+                encoding,
+                related_information,
+            );
+            continue;
+        }
+        // A check-only session per program bounds the retained source
+        // map and checker state when many independent scripts are open.
+        let mut checker = session(disk.clone(), &job.documents);
+        let diagnostics = program.and_then(|program| match program {
+            Program::Module(top) => checker
+                .check_module(&Sequential, &top)
+                .map(|c| c.diagnostics),
+            Program::File(file) => checker
+                .check_file(&Sequential, &file)
+                .map(|c| c.diagnostics),
+        });
         match diagnostics {
             Ok(diagnostics) => add_reports(
                 &mut reports,
-                &sources,
+                &checker.sources(),
                 diagnostics,
                 encoding,
                 related_information,
             ),
             Err(error) => {
-                if let Some(document) = host.document(&path) {
+                if let Some(document) = job.documents.get(&path) {
                     reports
                         .entry(document.uri.as_str().to_owned())
                         .or_default()

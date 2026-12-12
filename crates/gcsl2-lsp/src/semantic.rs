@@ -19,6 +19,7 @@ use lsp_types::{
     TextDocumentPositionParams, Uri,
 };
 
+use crate::analysis::Document;
 use crate::source::{Encoding, Lines, file_path};
 
 mod completion;
@@ -113,13 +114,11 @@ impl Query {
         self,
         sources: &SourceMap,
         analysis: &Analysis,
+        file: Option<FileId>,
+        document: &Document,
         encoding: Encoding,
         options: ClientOptions,
     ) -> Response {
-        let files = u32::try_from(sources.len()).expect("source map file count fits in u32");
-        let file = (0..files)
-            .map(FileId::from_index)
-            .find(|&file| sources.file(file).name() == self.uri.as_str());
         let Some(file) = file else {
             return Response::new_ok(self.id, ());
         };
@@ -128,7 +127,7 @@ impl Query {
             sources,
             file,
             encoding,
-            lines: Lines::new(sources.file(file).text()),
+            lines: document.lines(),
         };
         let offset = |pos| {
             view.lines
@@ -143,7 +142,9 @@ impl Query {
             ),
             Kind::Completion(pos) => Response::new_ok(
                 self.id,
-                offset(pos).map(|at| completion::complete(&view, at, options.completion_snippets)),
+                offset(pos).map(|at| {
+                    completion::complete(&view, document.parse(), at, options.completion_snippets)
+                }),
             ),
             Kind::Signature(pos) => {
                 Response::new_ok(self.id, offset(pos).and_then(|at| view.signature_help(at)))
