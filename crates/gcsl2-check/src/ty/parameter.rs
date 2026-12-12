@@ -40,22 +40,37 @@ impl Ty {
 /// answer *before* selecting the argument: `Id<Id<Int>>` visits the same
 /// declaration twice with different arguments.
 fn alias_callback(first: &Arc<NamedTy>) -> Option<bool> {
-    // A single alias doesn't need a traversal or a clone of its body.
-    {
-        let target = first
-            .def
-            .target
-            .lock()
-            .expect("a type's meaning is never poisoned");
-        match target.as_ref()? {
-            Ty::Named(named) if matches!(named.def.kind, DefKind::Alias) => {}
-            Ty::Var(_) => {}
+    // Short chains of names and direct selectors need neither a stack
+    // nor a table. A cycle still reaches the guarded walk below. Stop
+    // before entering a nested application that can refer to the
+    // current alias's parameters: that needs the stack for substitution.
+    let mut direct = None;
+    for _ in 0..8 {
+        let named = direct.as_ref().unwrap_or(first);
+        let next = {
+            let target = named
+                .def
+                .target
+                .lock()
+                .expect("a type's meaning is never poisoned");
+            match target.as_ref()? {
+                Ty::Named(other) if !matches!(other.def.kind, DefKind::Alias) => {
+                    return Some(false);
+                }
+                Ty::Named(other) if !other.args.is_empty() => break,
+                Ty::Named(other) => Ty::Named(other.clone()),
+                var @ Ty::Var(_) => argument(named, var),
+                other => return Some(matches!(other, Ty::Function(_))),
+            }
+        };
+        match next {
+            Ty::Named(other) if matches!(other.def.kind, DefKind::Alias) => direct = Some(other),
             other => return Some(matches!(other, Ty::Function(_))),
         }
     }
     let mut path: Vec<Arc<NamedTy>> = Vec::new();
     let mut heads: HashMap<DeclId, Ty> = HashMap::new();
-    let mut ty = Ty::Named(first.clone());
+    let mut ty = Ty::Named(direct.unwrap_or_else(|| first.clone()));
     loop {
         if let Ty::Named(named) = &ty
             && matches!(named.def.kind, DefKind::Alias)

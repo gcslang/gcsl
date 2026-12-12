@@ -645,6 +645,32 @@ fn specializing_a_value_parameter_with_a_callback_keeps_it_escaping() {
 }
 
 #[test]
+fn callback_alias_chains_preserve_direct_and_nested_parameter_selection() {
+    for depth in [1, 7, 8, 9, 20] {
+        let mut source = String::from(
+            "type Id<T> = T
+             type Second<X, Y> = Y
+             type Pick<A, B> = Second<B, Id<A>>
+             type F0 = Pick<(): Int, String>\n",
+        );
+        for index in 1..=depth {
+            source.push_str(&format!("type F{index} = F{}\n", index - 1));
+        }
+        source.push_str(&format!(
+            "fn apply(f: F{depth}): Int {{ f() }}
+             {{ run = apply; arg = () => 11 }}",
+        ));
+        let (p, callable, arg) = callback_pair(&source);
+        let result = drive(p.test_request(Want::Call {
+            callable,
+            args: vec![arg],
+        }))
+        .unwrap();
+        assert_eq!(i64::from_gcsl(&result).unwrap(), 11);
+    }
+}
+
+#[test]
 fn a_call_only_parameter_cannot_stand_in_for_a_specialized_value_parameter() {
     let (p, callable, arg) = callback_pair(
         "type Callback = (): Int
