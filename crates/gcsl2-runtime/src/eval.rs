@@ -421,9 +421,8 @@ enum Task {
     /// Take a pair's key, computed in full, off the value stack, and add
     /// the pair.
     GatherKey(Box<keys::Gathering>),
-    /// Take the exit the iteration with these slots took off the value
-    /// stack, and go on as it says.
-    LoopExit(Box<Looping>, Box<[Lazy]>),
+    /// Take the iteration's exit off the value stack and go on as it says.
+    LoopExit(Box<Looping>),
     /// Try the arms of match node `NodeId` on the value, from arm `usize`.
     MatchFrom(NodeId, usize, Value),
     /// Take the answer of the guard of arm `usize` of match node `NodeId`
@@ -529,6 +528,8 @@ struct Looping {
     items: Items,
     /// The values of the carried bindings the next iteration is given.
     carried: Vec<Lazy>,
+    /// Reused from one iteration to the next. Empty between iterations.
+    slots: Vec<Lazy>,
     /// The values collected so far.
     collected: Vec<Lazy>,
     /// The value returned, if an iteration returned.
@@ -580,25 +581,24 @@ enum Items {
 }
 
 impl Items {
-    /// The inputs the next iteration is given for its item, if there is a
-    /// next iteration, or the rest of a list to compute before it is known.
-    fn next(&mut self, program: &Program) -> Result<Option<Vec<Lazy>>, Lazy> {
-        Ok(match self {
-            Items::Nothing => Some(Vec::new()),
+    /// Begin the next iteration's slots with its item, returning false
+    /// at the end. A lazy rest leaves the slots empty until it is ready.
+    fn next(&mut self, program: &Program, slots: &mut Vec<Lazy>) -> Result<bool, Lazy> {
+        debug_assert!(slots.is_empty());
+        match self {
+            Items::Nothing => {}
             Items::List { cursor, positions } => {
                 let position = cursor.position();
                 let item = match cursor.next() {
                     Next::Item(item) => item,
-                    Next::End => return Ok(None),
+                    Next::End => return Ok(false),
                     Next::Need(rest) => return Err(rest),
                 };
-                let position =
-                    Int::from(i64::try_from(position).expect("lists are shorter than 2 ** 63"));
-                Some(if *positions {
-                    vec![Lazy::done(Value::Int(position)), item]
-                } else {
-                    vec![item]
-                })
+                if *positions {
+                    let position = i64::try_from(position).expect("lists are shorter than 2 ** 63");
+                    slots.push(Lazy::done(Value::from(position)));
+                }
+                slots.push(item);
             }
             Items::Range {
                 next,
@@ -611,7 +611,7 @@ impl Items {
                     *next < *end
                 };
                 if !more {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 let value = next.clone();
                 match next.add(&Int::from(1)) {
@@ -622,14 +622,14 @@ impl Items {
                         *inclusive = false;
                     }
                 }
-                Some(vec![Lazy::done(Value::Int(value))])
+                slots.push(Lazy::done(Value::Int(value)));
             }
             Items::String { text, offset } => {
                 let Some(c) = text[*offset..].chars().next() else {
-                    return Ok(None);
+                    return Ok(false);
                 };
                 *offset += c.len_utf8();
-                Some(vec![Lazy::done(Value::String(c.to_string().into()))])
+                slots.push(Lazy::done(Value::String(c.to_string().into())));
             }
             Items::Object {
                 object,
@@ -638,7 +638,7 @@ impl Items {
                 bind,
             } => loop {
                 let Some(field) = object.fields().get(*next).cloned() else {
-                    return Ok(None);
+                    return Ok(false);
                 };
                 let key = &object.shape().fields()[*next].key;
                 *next += 1;
@@ -661,11 +661,14 @@ impl Items {
                             context.clone(),
                         ),
                     };
-                    break Some(vec![Lazy::done(key.to_value()), field]);
+                    slots.push(Lazy::done(key.to_value()));
+                    slots.push(field);
+                    break;
                 }
             },
             Items::Pull { .. } => unreachable!("a pulled item is pulled by a call"),
-        })
+        }
+        Ok(true)
     }
 }
 
@@ -1789,7 +1792,13 @@ impl<'p> Machine<'p> {
                 .expect("writing to a string cannot fail");
                 self.values.push(Value::String(text.into()));
             }
-            Task::LoopExit(looping, slots) => self.loop_exit(looping, &slots),
+            Task::LoopExit(looping) => {
+                let index = int(self.pop())
+                    .to_i64()
+                    .and_then(|index| usize::try_from(index).ok())
+                    .expect("the checker gives exits small indexes");
+                self.loop_exit(looping, index);
+            }
             Task::ContainsCheck(contains) => {
                 if boolean(self.pop()) {
                     self.values.push(Value::Bool(!contains.negate));
@@ -2404,6 +2413,7 @@ impl<'p> Machine<'p> {
             outer,
             items,
             carried,
+            slots: Vec::with_capacity(self.code().body(node.body).slot_count()),
             collected: Vec::new(),
             returned: None,
         })));
@@ -2427,9 +2437,9 @@ impl<'p> Machine<'p> {
             self.force_later(call);
             return;
         }
-        let inputs = match looping.items.next(self.program) {
-            Ok(Some(inputs)) => inputs,
-            Ok(None) => {
+        match looping.items.next(self.program, &mut looping.slots) {
+            Ok(true) => {}
+            Ok(false) => {
                 self.loop_finish(*looping);
                 return;
             }
@@ -2442,7 +2452,7 @@ impl<'p> Machine<'p> {
                 return;
             }
         };
-        self.loop_iterate(looping, inputs);
+        self.loop_iterate(looping);
     }
 
     /// Goes on with what a loop's `pull` gave, on the top of the value
@@ -2478,13 +2488,11 @@ impl<'p> Machine<'p> {
         };
         let position = *next;
         *next += 1;
-        let inputs = if *positions {
-            let position =
-                Int::from(i64::try_from(position).expect("loops run fewer than 2 ** 63 times"));
-            vec![Lazy::done(Value::Int(position)), item]
-        } else {
-            vec![item]
-        };
+        if *positions {
+            let position = i64::try_from(position).expect("loops run fewer than 2 ** 63 times");
+            looping.slots.push(Lazy::done(Value::from(position)));
+        }
+        looping.slots.push(item);
         // A rest that is already computed and is a built-in sequence is
         // iterated as one from here, without calling `next` for each item,
         // unless positions are counted, which go on from this loop's.
@@ -2497,50 +2505,50 @@ impl<'p> Machine<'p> {
                 looping.items = native;
             }
         }
-        self.loop_iterate(looping, inputs);
+        self.loop_iterate(looping);
     }
 
-    /// Runs an iteration of `looping` given `inputs` for its item.
-    fn loop_iterate(&mut self, looping: Box<Looping>, mut inputs: Vec<Lazy>) {
+    /// Runs an iteration with its item already in its slots.
+    fn loop_iterate(&mut self, mut looping: Box<Looping>) {
         let program = self.program;
         let fragment = self.env().fragment;
         let NodeKind::Loop(node) = &self.code().node(looping.id).kind else {
             unreachable!("only a loop runs iterations");
         };
-        inputs.extend(looping.carried.iter().cloned());
-        let inputs = inputs.into_iter().map(Some).collect();
-        let (slots, env) = run(
+        looping.slots.append(&mut looping.carried);
+        let env = initialize(
             program,
             fragment,
             node.body,
-            inputs,
+            &mut looping.slots,
             &looping.outer,
             &self.context,
+            &[],
         );
-        // The iteration's slots are kept until its exit says which of them
-        // the loop goes on with; then only what refers to them keeps them.
-        self.tasks.push(Task::LoopExit(looping, slots));
+        // An unconditional exit has no control code to run.
+        if let NodeKind::Const(Value::Int(index)) = &self.code().node(node.control).kind {
+            let index = index
+                .to_i64()
+                .and_then(|index| usize::try_from(index).ok())
+                .expect("the checker gives exits small indexes");
+            return self.loop_exit(looping, index);
+        }
+        self.tasks.push(Task::LoopExit(looping));
         self.tasks.push(Task::Leave);
         self.tasks.push(Task::Eval(node.control));
         self.envs.push(env);
     }
 
-    /// Goes on after an iteration whose slots are `slots`, and whose exit
-    /// is on the top of the value stack.
-    fn loop_exit(&mut self, mut looping: Box<Looping>, slots: &[Lazy]) {
+    /// Keep just the slots the next iteration or the result can read.
+    fn loop_exit(&mut self, mut looping: Box<Looping>, index: usize) {
         let NodeKind::Loop(node) = &self.code().node(looping.id).kind else {
             unreachable!("only a loop runs iterations");
         };
-        let index = int(self.pop())
-            .to_i64()
-            .and_then(|index| usize::try_from(index).ok())
-            .expect("the checker gives exits small indexes");
         let exit = &node.exits[index];
-        looping.carried = exit
+        let slots = &mut looping.slots;
+        looping
             .carried
-            .iter()
-            .map(|slot| slots[slot.index()].clone())
-            .collect();
+            .extend(exit.carried.iter().map(|slot| slots[slot.index()].clone()));
         if let Some(value) = exit.value {
             let value = slots[value.index()].clone();
             if exit.kind == ExitKind::Return {
@@ -2549,6 +2557,7 @@ impl<'p> Machine<'p> {
                 looping.collected.push(value);
             }
         }
+        slots.clear();
         match exit.kind {
             ExitKind::Next | ExitKind::Skip => self.tasks.push(Task::LoopNext(looping)),
             ExitKind::Stop | ExitKind::Return => self.loop_finish(*looping),
@@ -4720,7 +4729,6 @@ pub(crate) fn run(
 ) -> (Box<[Lazy]>, Env) {
     let code = program.fragment(fragment).body(body);
     debug_assert_eq!(inputs.len(), code.input_count(), "an input for each");
-    let outer_captures = code.outer_captures();
     let mut slots: Vec<Lazy> = Vec::with_capacity(code.slot_count());
     // An input left out holds a placeholder until its default is made.
     let mut missing: Vec<(usize, Slot)> = Vec::new();
@@ -4736,9 +4744,29 @@ pub(crate) fn run(
             }
         }
     }
+    let env = initialize(
+        program, fragment, body, &mut slots, outer, context, &missing,
+    );
+    (slots.into_boxed_slice(), env)
+}
+
+/// Fill the remaining slots of a body whose inputs have been supplied.
+/// Loops can move their carried values directly into a reusable buffer.
+fn initialize(
+    program: &Program,
+    fragment: FragmentId,
+    body: BodyId,
+    slots: &mut Vec<Lazy>,
+    outer: &[Lazy],
+    context: &Context,
+    missing: &[(usize, Slot)],
+) -> Env {
+    let code = program.fragment(fragment).body(body);
+    debug_assert_eq!(slots.len(), code.input_count());
+    let outer_captures = code.outer_captures();
     for index in code.input_count()..code.slot_count() {
         let slot = Slot::new(index);
-        let env = capture(code.captures(slot), &slots, outer_captures, outer);
+        let env = capture(code.captures(slot), slots, outer_captures, outer);
         let lazy = Lazy::pending(
             fragment,
             body,
@@ -4752,13 +4780,12 @@ pub(crate) fn run(
         }
         slots.push(lazy);
     }
-    let env = Env {
+    Env {
         fragment,
         body,
         code: Code::Entry,
-        values: capture(code.entry_captures(), &slots, outer_captures, outer),
-    };
-    (slots.into_boxed_slice(), env)
+        values: capture(code.entry_captures(), slots, outer_captures, outer),
+    }
 }
 
 /// The height of a stack, as [`Task::Fill`] records it.
