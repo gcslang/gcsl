@@ -59,8 +59,8 @@ assert "{t}" == "1970-01-01T00:00:00.000000001Z"
 ```
 
 Give the year as four digits, or use a sign and at least four digits
-for an extended year. Invalid dates, missing offsets, leap seconds and
-fractions smaller than a whole nanosecond throw `Error::Parse`.
+for an extended year. Invalid dates, missing offsets, leap seconds, and
+fractions that need more than nanosecond precision throw `Error::Parse`.
 
 ## The host clock
 
