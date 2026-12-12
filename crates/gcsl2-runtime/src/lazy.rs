@@ -354,11 +354,9 @@ impl State {
                 deepest(source.iter().chain(std::iter::once(object)))
             }
             State::Operation { args, .. } => deepest(args.iter().map(|arg| &arg.0)),
-            State::Rest(making) => making
-                .as_ref()
-                .expect("a new rest has a step")
-                .step
-                .inputs_depth(),
+            State::Rest { step, .. } => {
+                step.as_ref().expect("a new rest has a step").inputs_depth()
+            }
             State::Entry
             | State::Running { .. }
             | State::Suspended { .. }
@@ -370,6 +368,18 @@ impl State {
 }
 
 impl Made {
+    /// Keep the pending step's allocation as its recipe. Until the
+    /// identity is known the evaluator needs a copy of the step, but
+    /// that copy fits on its task stack.
+    pub(crate) fn begin_rest(&mut self, step: Box<crate::rest::Step>) -> crate::rest::Step {
+        if !matches!(self, Self::Unknown) {
+            return *step;
+        }
+        let work = (*step).clone();
+        *self = Self::Kept(Kept::Rest(Some(step)));
+        work
+    }
+
     /// The lazy values it holds, taken out, for [`dismantle`].
     fn take_inputs(&mut self, taken: &mut Vec<Lazy>) {
         match self {
@@ -541,10 +551,12 @@ pub(crate) enum State {
         object: Lazy,
         span: Span,
     },
-    /// Not computed: the rest of a list, a list itself, which `making`
-    /// finds. See [`crate::rest`].
-    /// Taken exactly once, either to run the step or to dismantle it.
-    Rest(Option<Box<crate::rest::Making>>),
+    /// The rest of a list. Take the step once, either to start the work
+    /// or to dismantle it. Keep the span out of the identity recipe.
+    Rest {
+        step: Option<Box<crate::rest::Step>>,
+        span: Span,
+    },
     /// Not issued: the answer of a call of operation `op` with `args`,
     /// written at `place`. See [`crate::operation`].
     Operation {
@@ -618,9 +630,9 @@ impl State {
                 taken.extend(std::mem::take(args).into_iter().map(|arg| arg.0));
             }
             State::Suspended { work, .. } => taken.extend(work.take_next()),
-            State::Rest(making) => {
-                if let Some(making) = making.take() {
-                    making.step.into_inputs(taken);
+            State::Rest { step, .. } => {
+                if let Some(step) = step.take() {
+                    step.into_inputs(taken);
                 }
             }
             State::Entry
@@ -828,7 +840,10 @@ impl Lazy {
     /// made the list; `fails` says whether finding it can fail.
     pub(crate) fn rest(step: crate::rest::Step, span: Span, context: Context, fails: bool) -> Self {
         Self::new(
-            State::Rest(Some(Box::new(crate::rest::Making { step, span }))),
+            State::Rest {
+                step: Some(Box::new(step)),
+                span,
+            },
             context,
             fails,
         )
@@ -1230,7 +1245,7 @@ impl fmt::Debug for Lazy {
             Ok(State::HostCall { .. }) => f.write_str("Lazy(host call)"),
             Ok(State::Bind { .. }) => f.write_str("Lazy(binding)"),
             Ok(State::Operation { .. }) => f.write_str("Lazy(not issued)"),
-            Ok(State::Rest(_)) => f.write_str("Lazy(rest)"),
+            Ok(State::Rest { .. }) => f.write_str("Lazy(rest)"),
             Ok(State::Running { .. }) => f.write_str("Lazy(running)"),
             Ok(State::Suspended { .. }) => f.write_str("Lazy(suspended)"),
             Ok(State::Failed(_)) => f.write_str("Lazy(failed)"),
@@ -1417,8 +1432,12 @@ mod tests {
             source,
             coercion: Arc::new(Coercion::Float),
         };
-        let mut kept = Made::Kept(Kept::Rest(Some(Box::new(step.clone()))));
-        let mut pending = State::Rest(Some(Box::new(crate::rest::Making { step, span })));
+        let mut kept = Made::Unknown;
+        let step = kept.begin_rest(Box::new(step));
+        let mut pending = State::Rest {
+            step: Some(Box::new(step)),
+            span,
+        };
         let mut inputs = Vec::new();
         for _ in 0..2 {
             kept.take_inputs(&mut inputs);

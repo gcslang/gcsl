@@ -336,7 +336,9 @@ impl ValueIdentities {
                 object: object.clone(),
                 span: *span,
             })),
-            State::Rest(Some(making)) => Kept::Rest(Some(Box::new(making.step.clone()))),
+            // The evaluator transfers the allocation to the recipe
+            // under this same lock in Made::begin_rest.
+            State::Rest { .. } => return,
             // An answer a host gives is hashed now: there are few, the
             // identities of their arguments were found for the call's key,
             // and the answer, cached, should not keep its arguments.
@@ -620,8 +622,8 @@ impl ValueIdentities {
                 }
                 recipe
             }
-            State::Rest(making) => {
-                self.rest(&making.as_ref().expect("a pending rest has a step").step)
+            State::Rest { step, .. } => {
+                self.rest(step.as_ref().expect("a pending rest has a step"))
             }
             // `Need::Lazy` encodes what `Need::Look` does, but for a list
             // with a rest, which it encodes by how it is made: see

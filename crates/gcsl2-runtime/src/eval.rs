@@ -266,7 +266,7 @@ enum Task {
     /// is sooner, computing the rests on the way and no item.
     Reach(Cursor, usize),
     /// Start a list's rest, or retry after its source became ready.
-    Rest(crate::rest::Making),
+    Rest(crate::rest::Step, Span),
     /// Use the pair or end marker the iterator just returned.
     Pulled(Function, Span),
     /// Resume a filter after computing its source or testing an item.
@@ -1835,7 +1835,7 @@ impl<'p> Machine<'p> {
                     self.force(&rest);
                 }
             }
-            Task::Rest(work) => self.rest_step(work),
+            Task::Rest(step, span) => self.rest_step(step, span),
             Task::Pulled(pull, span) => self.pulled(pull, span),
             Task::Filter(cursor, test, waiting, span) => {
                 self.filter_step(cursor, test, waiting, span)
@@ -2414,12 +2414,14 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::CallFromHost(args, span));
                 self.force(&callable);
             }
-            State::Rest(making) => {
-                let making = *making.take().expect("a pending rest has a step");
-                *state = State::running(making.span, self.run);
+            State::Rest { step, span } => {
+                let span = *span;
+                let step = step.take().expect("a pending rest has a step");
+                let step = state.made().begin_rest(step);
+                *state = State::running(span, self.run);
                 drop(state);
                 self.begin_computing(lazy, need);
-                self.tasks.push(Task::Rest(making));
+                self.tasks.push(Task::Rest(step, span));
             }
             State::Fold { plan, source } => {
                 let initial = source.take().expect("a reduction starts with a value");
@@ -5351,6 +5353,51 @@ mod tests {
         let error = evaluate(builder.finish(value)).unwrap_err();
         assert_eq!(error.span, place(10));
         assert_eq!(error.trace, reads.map(|at| TraceStep::Value(place(at))));
+    }
+
+    #[test]
+    fn identical_list_steps_keep_their_origin_across_suspension() {
+        use crate::operation::tests::{Deferred, Host, int, place};
+        use crate::{LazyValue, RawAnswer, Run, RunStop};
+
+        let mut builder = crate::ir::ProgramBuilder::new();
+        let op = builder.add_operation(crate::ir::Operation {
+            name: "test:read".into(),
+            ordered: false,
+            param_names: vec![],
+            params: vec![],
+            result: RtType::Any,
+            throws: vec![],
+        });
+        let root = int(&mut builder, 0);
+        let later = Deferred::new(Host::new(vec![vec![]], |_| {
+            RawAnswer::Value(Value::List(List::one(Lazy::done(Value::from(7)), None)))
+        }));
+        let graph = Arc::new(Graph::with_operations(builder.finish(root), later.clone()));
+        let source = Lazy::operation(op, Box::new([]), place(1), false);
+        let rest = || {
+            let step = crate::rest::Step::Convert {
+                source: source.clone(),
+                coercion: Arc::new(Coercion::Float),
+            };
+            LazyValue(Lazy::rest(step, place(2), None, false))
+        };
+        // Ask for the same fingerprint at three different stages.
+        let steps = [rest(), rest(), rest()];
+        let identity = graph.identity(&steps[0]);
+        let run = |step: &LazyValue| Run::for_value(graph.clone(), step.clone(), true).step();
+        for step in &steps {
+            assert!(matches!(run(step), RunStop::Waiting(_)));
+        }
+        assert_eq!(identity, graph.identity(&steps[1]));
+        assert_eq!(later.give(), 1);
+        for step in &steps {
+            let RunStop::Finished(Ok(value)) = run(step) else {
+                panic!("the new request should finish the abandoned work")
+            };
+            assert_eq!(value.to_string(), "[7.0]");
+            assert_eq!(identity, graph.identity(step));
+        }
     }
 
     #[test]

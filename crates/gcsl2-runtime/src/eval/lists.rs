@@ -18,7 +18,7 @@ use crate::error::{ErrorKind, EvalError, Sequence};
 use crate::int::Int;
 use crate::ir::{Coercion, NodeId, NodeKind, Program};
 use crate::lazy::Lazy;
-use crate::rest::{JoinTail, Making, Step, calling_fails};
+use crate::rest::{JoinTail, Step, calling_fails};
 use crate::value::{Cursor, Function, List, Next, PreviousWindow, Range, Value};
 
 /// A comparison of two lists whose lengths are being found, before their
@@ -200,13 +200,12 @@ impl Machine<'_> {
 
     /// Goes on computing a list's rest, which is the value being computed:
     /// pushes the list it is, once it is found.
-    pub(super) fn rest_step(&mut self, making: Making) {
-        let span = making.span;
-        match &making.step {
+    pub(super) fn rest_step(&mut self, step: Step, span: Span) {
+        match &step {
             Step::Map { source, f } => {
                 let Some(Value::List(part)) = source.computed() else {
                     let source = source.clone();
-                    return self.rest_waits(Task::Rest(making), &source, true);
+                    return self.rest_waits(Task::Rest(step, span), &source, true);
                 };
                 let fails = self.calling_fails(f);
                 let rest = part.rest().map(|rest| {
@@ -226,7 +225,7 @@ impl Machine<'_> {
             Step::Convert { source, coercion } => {
                 let Some(Value::List(part)) = source.computed() else {
                     let source = source.clone();
-                    return self.rest_waits(Task::Rest(making), &source, true);
+                    return self.rest_waits(Task::Rest(step, span), &source, true);
                 };
                 let rest = part.rest().map(|rest| {
                     let step = Step::Convert {
@@ -245,7 +244,7 @@ impl Machine<'_> {
             Step::Join { first, then } => {
                 let Some(Value::List(part)) = first.computed() else {
                     let first = first.clone();
-                    return self.rest_waits(Task::Rest(making), &first, true);
+                    return self.rest_waits(Task::Rest(step, span), &first, true);
                 };
                 let rest = self.joined(part.rest().cloned(), then, span);
                 self.values.push(Value::List(part.known_from(0, rest)));

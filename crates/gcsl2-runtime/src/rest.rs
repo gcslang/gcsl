@@ -21,21 +21,12 @@
 
 use std::sync::Arc;
 
-use gcsl2_diagnostics::Span;
-
 use crate::ir::{Coercion, Program};
 use crate::lazy::Lazy;
 use crate::value::{Function, List, PreviousWindow, Value};
 
 mod joins;
 pub(crate) use joins::JoinTail;
-
-/// How a rest is computed, and the code it is reported at.
-#[derive(Clone)]
-pub(crate) struct Making {
-    pub(crate) step: Step,
-    pub(crate) span: Span,
-}
 
 /// How the items of a list's rest are found.
 #[derive(Clone)]
