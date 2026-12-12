@@ -169,7 +169,7 @@ pub struct Unit {
     /// already. A unit with no `export` shares what it declares, and needs
     /// none. If a unit with one has none, what every unit shares is worked
     /// out at once when the program is checked. See
-    /// [`shared`](crate::shared).
+    /// [`Shared`].
     pub shared: Option<Arc<Shared>>,
 }
 
@@ -2266,7 +2266,7 @@ impl Checker<'_> {
     ///
     /// A function the unit declares is kept to its own fields, as one named
     /// anywhere but as a field of its own block is
-    /// ([`def_ref`](crate::function::Checker::def_ref)): so that put in
+    /// ([`def_ref`](crate::Checker::def_ref)): so that put in
     /// another object, as an `export` of it puts it in the exporting
     /// unit's, it still reads the fields of the unit that declares it, not
     /// those of the object it is read through.

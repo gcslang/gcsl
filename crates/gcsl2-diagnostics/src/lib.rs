@@ -2,7 +2,7 @@
 //!
 //! Every stage of the language reports problems as [`Diagnostic`]s that point
 //! into source text through [`Span`]s. A [`SourceMap`] owns that text. The
-//! model is independent of how it is shown: [`render`] shows diagnostics in a
+//! model is independent of how it is shown. [`render()`] shows diagnostics in a
 //! terminal, and other consumers, such as an editor, can read them directly.
 //! A diagnostic can carry [`Suggestion`]s: fixes precise enough for an editor
 //! or a tool to apply on its own.

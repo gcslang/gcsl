@@ -29,8 +29,7 @@ pub struct DirEntry {
     pub is_dir: bool,
 }
 
-/// Where a program's files come from. Provisional: see the [module
-/// documentation](self).
+/// Where a program's files come from. This interface is provisional.
 ///
 /// Files can be read on several threads at once, those of the host's jobs,
 /// so a host is shared between threads. Each method answers at once from
@@ -82,8 +81,7 @@ pub struct Extension {
     pub member: bool,
 }
 
-/// How to run programs: the extensions a host adds. Provisional: see the
-/// [module documentation](self).
+/// The extensions a host adds. This interface is provisional.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     /// The extensions added, beyond `.gcsl` and `.gcsls`.

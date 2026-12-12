@@ -248,7 +248,7 @@ pub(crate) fn computing<Q>(cx: &Cx<'_, Env>) {
 
 /// The time each phase of a request takes, with the `count-computations`
 /// feature, recorded in the order they end: see
-/// [`Session::phases`](crate::Session::phases). Otherwise it does
+/// `Session::phases`. Otherwise it does
 /// nothing, and costs nothing.
 pub(crate) struct Phases {
     #[cfg(feature = "count-computations")]

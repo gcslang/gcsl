@@ -271,7 +271,7 @@ primitives! {
     /// the list is one `keysWith` made, whose objects are computed.
     KeysHave: "keysHave"(Any, Any) -> Bool, &[], keys_have;
     /// A list of objects, the keys `unique` has kept, with the key of an
-    /// object of one field kept too: see [`keys_with`].
+    /// object of one field kept too. See the `keys_with` implementation.
     KeysWith: "keysWith"(Any, Any) -> Any, &[], keys_with;
 }
 

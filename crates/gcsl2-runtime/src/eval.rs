@@ -1099,7 +1099,7 @@ pub(crate) struct Machine<'p> {
 
 impl<'p> Machine<'p> {
     /// A machine that computes the value of `graph`'s program in full,
-    /// cutting its strand as [`cut`] says if `cutting` is set and the
+    /// cutting its strand as `cut` says if `cutting` is set and the
     /// check is built.
     pub(crate) fn new(graph: &'p Graph, cutting: bool) -> Self {
         Self::resume(graph, Strand::root(graph), Line::new(), cutting)

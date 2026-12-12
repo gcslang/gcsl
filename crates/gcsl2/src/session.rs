@@ -36,7 +36,8 @@ use crate::{Analysis, CheckedFile, CheckedModule, Target, checked, load};
 
 /// A module, or a file, kept open by a tool: an engine of questions that
 /// lives as long as the session, told of each edit, and asked again after
-/// it. See the [module documentation](self).
+/// it. Use [`Self::set_text`] for open buffers and [`Self::disk_changed`]
+/// for changes on disk.
 ///
 /// After any edits, each request gives exactly what the matching one-shot
 /// function gives for the same files: the same diagnostics, in the same

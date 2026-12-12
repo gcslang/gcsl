@@ -61,7 +61,7 @@
 //!
 //! What a value read with a dot has, what an object block given a type
 //! can write, and what a `match` or a `catch` has not handled are recorded
-//! as checking finds them: see [`crate::complete`], [`ReceiverFact`],
+//! as checking finds them. See [`ReceiverFact`],
 //! [`ExpectedFact`] and [`CasesFact`].
 //!
 //! # Fields

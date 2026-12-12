@@ -22,8 +22,7 @@
 //! globals until it ends: so each global is computed at most once, and
 //! shared by everything that reads it. A global is read through the table,
 //! never captured, so the lazy values of different fragments do not refer
-//! to each other except through values computed from them: see
-//! [`crate::lazy`].
+//! to each other except through values computed from them.
 //!
 //! The tables of conversions and of type declarations are the program's,
 //! shared by its fragments: types and objects converted to them are values,
@@ -723,7 +722,7 @@ pub struct ReportNode {
 /// Its body is run, with no inputs, when the `try`'s value is first
 /// needed. The values the run makes are made in the `try`, and a failure
 /// in any of them, however late it is computed, is the `try`'s to catch
-/// while it runs: see [`crate::lazy`]. Once the body gives its value, the
+/// while it runs. Once the body gives its value, the
 /// `try` computes the parts of the value it made that can fail. Then it
 /// gives the value, or, if any of that failed, its `catch`'s.
 #[derive(Clone, Debug)]

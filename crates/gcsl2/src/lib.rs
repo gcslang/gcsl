@@ -7,9 +7,8 @@
 //! [`Request`]s into its shared values.
 //!
 //! [`run`] runs text that stands alone. [`run_file`] runs a file, with the
-//! module it is in and what it imports, which a [`Files`] implementation supplies: see
-//! [`host`] for that interface, which is provisional, and [`load`] for
-//! what is read. [`parse_module`] parses every file of a module, and
+//! module it is in and what it imports, supplied through the provisional
+//! [`Files`] interface. [`parse_module`] parses every file of a module, and
 //! [`check_module`] checks it. [`check_definitions`] checks each of its
 //! top-level definitions alone, on the host's threads. For a tool,
 //! [`classify`] says whether a file is a member of a module's directory or
@@ -23,7 +22,7 @@
 //! used once.
 //!
 //! File reads, parses, declarations and independent checks are questions
-//! with remembered answers. See [`gcsl2_engine`], [`files`] and [`checked`].
+//! with remembered answers. See [`gcsl2_engine`] and [`Session`].
 //! A program that embeds GCSL can give a way to run [`Jobs`] on
 //! its own threads, with [`run_file_with`] and [`parse_module`], so that
 //! many files are parsed at once. Without one, everything runs on the

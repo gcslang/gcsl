@@ -4844,7 +4844,7 @@ impl crate::Declared {
     /// means at its unit's top level, its own unit's or one above it,
     /// directly or through an import; those named by a field read through
     /// an import of a unit; and the methods of each name it reads that
-    /// fewer than [`MAX_CALLEE_METHODS`] `impl`s give. In the order they
+    /// fewer than `MAX_CALLEE_METHODS` `impl`s give. In the order they
     /// are first named, without `definition` itself.
     ///
     /// It can list one it does not use, as one whose name a local hides,
@@ -4852,7 +4852,7 @@ impl crate::Declared {
     /// A computation that checks `definition` alone asks for these first,
     /// before it checks anything: so that one its engine cannot compute
     /// inside it, which it must give up for, costs it no checking. See
-    /// [`Declared::check_definition`].
+    /// [`crate::Declared::check_definition`].
     pub fn callees(&self, definition: Definition) -> Vec<Definition> {
         self.callees_and_units(definition).0
     }

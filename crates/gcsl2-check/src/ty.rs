@@ -648,7 +648,7 @@ impl NamedTy {
     /// parameters.
     ///
     /// It is worked out once and kept, with every use of a type in it made
-    /// anew, as [`Ty::with_fresh_uses`] does. A type that refers to itself
+    /// anew, as `Ty::with_fresh_uses` does. A type that refers to itself
     /// holds a use of itself in its meaning: kept as it is, that use's
     /// meaning would hold that very use, a cycle of references that no one
     /// could break, since the meaning is borrowed from the use. Made anew,
@@ -1143,7 +1143,7 @@ pub(crate) fn field_name(name: &Arc<str>) -> FieldName {
 /// ordered, and, for a generic definition, its type parameters.
 ///
 /// Two callable types are equal whether or not either was written
-/// `Thunk<R>`: see [`FnTy::thunk`].
+/// `Thunk<R>`. See the `thunk` field.
 #[derive(Clone, Debug)]
 pub struct FnTy {
     /// The type parameters, which each call gives types.
@@ -1163,7 +1163,7 @@ pub struct FnTy {
     /// Whether it was written `Thunk<R>`, which means `(): R`. It is the
     /// same type as `(): R` in every way but one: an argument given to a
     /// parameter of it is wrapped, not evaluated, unless it is a thunk
-    /// already. See [`crate::function`].
+    /// already. See the `function` module.
     pub thunk: bool,
 }
 

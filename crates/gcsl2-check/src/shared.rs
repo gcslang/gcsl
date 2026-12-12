@@ -38,8 +38,7 @@ pub enum Export<K> {
     All(Option<K>, Span),
 }
 
-/// The names a unit shares, each where it is declared or exported: see the
-/// [module documentation](self).
+/// The names a unit shares, each where it is declared or exported.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Shared {
     /// Each name and where it is, ordered by name.
@@ -157,8 +156,8 @@ pub struct Member<'a, K> {
     pub exports: &'a [Export<K>],
 }
 
-/// What each of `members` shares, in their order: see the [module
-/// documentation](self). `outside` is what each unit outside the group
+/// What each of `members` shares, in their order.
+/// `outside` is what each unit outside the group
 /// that one of their `export *`s leads to shares.
 ///
 /// # Panics

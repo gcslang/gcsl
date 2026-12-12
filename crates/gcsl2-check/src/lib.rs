@@ -49,7 +49,7 @@
 //! the program is checked, and each is checked where it is first used. So
 //! nothing in it is checked or run unless a program needs it. It can
 //! import, as any module can: `print` imports `io`. See
-//! [`Modules::set_prelude`] and [`traits`](crate::traits).
+//! [`Modules::set_prelude`].
 //!
 //! [`ir::Program`]: gcsl2_runtime::ir::Program
 
@@ -589,8 +589,7 @@ pub struct Checked {
 /// means and the `impl`s indexed by what they give. It is made once, and
 /// then shared, read-only, by the computations that check the program's
 /// code, on any thread: each starts from it with state of its own, and
-/// changes what it reads of it only for itself. See
-/// [`layered`](crate::layered).
+/// changes what it reads of it only for itself.
 ///
 /// What it holds is worked out in the order checking always has: the
 /// built-in types, the prelude, then the units, in the order given.
@@ -829,7 +828,7 @@ impl Declared {
     }
 
     /// Checks the program, whose value is that of `file`, a file of unit
-    /// `entry`, and lowers it: see [`module`](crate::module). Each
+    /// `entry`, and lowers it. Each
     /// top-level definition that `answers` has an answer for is taken from
     /// it, not checked again, and its body is linked into the program; one
     /// it has none for is checked here: see [`Answers`].
@@ -2780,7 +2779,7 @@ pub(crate) struct Checker<'a> {
     /// Where the syntax errors are, by file, each file's in order of where
     /// they start.
     syntax_errors: layered::Fixed<HashMap<FileId, Vec<gcsl2_diagnostics::TextRange>>>,
-    /// The program's units: see [`module`](crate::module).
+    /// The program's units. See [`module`].
     modules: std::sync::Arc<Modules>,
     /// What is known about each unit, by its identifier.
     units: layered::Table<module::UnitState>,
@@ -2895,7 +2894,7 @@ pub(crate) struct Checker<'a> {
     /// the whole value of a field of the block whose scope is given, which
     /// is a function's own only if it is declared in that block, as `g =
     /// boots` beside `fn boots`. Named anywhere else, it is kept to its own
-    /// block's fields: see [`function::Checker::def_ref`].
+    /// block's fields. See [`Checker::def_ref`].
     bindable_ok: Option<(gcsl2_diagnostics::TextRange, Option<usize>)>,
     /// The type of the value a `match` or `is` tests, while its types are
     /// worked out: where a member of an implicit enum that is not declared
@@ -3404,7 +3403,7 @@ impl Checker<'_> {
     /// `typed` converted to `expected`, if it fits once integers are
     /// converted to floats: an integer where a float is expected becomes
     /// one, and an object loses the fields `expected` does not list. `None`
-    /// if it does not fit. See [`convert`](crate::convert).
+    /// if it does not fit. See [`convert`].
     fn convert(&mut self, typed: Typed, expected: &Ty, span: Span) -> Option<Typed> {
         self.convert_with(typed, expected, span, true)
     }

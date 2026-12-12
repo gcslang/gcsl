@@ -945,7 +945,6 @@ impl Analysis {
     /// What could be written at `offset` in `file`, whose text is in
     /// `sources`, as the analysis was made from: what kind of place it is,
     /// the part of a name typed there, and the candidates, unfiltered.
-    /// See the [module](crate::completion).
     ///
     /// The file is parsed again, which costs as much as parsing it does;
     /// the rest looks only at what is recorded about the place. An editor
