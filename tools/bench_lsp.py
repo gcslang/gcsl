@@ -2,7 +2,8 @@
 
 Run from the repository root with Python 3.10+ and one or more release
 binaries. For module hovers, first generate a module with the scale example
-and pass e.g. --member target/m1000/pkgs/p0500/a.gcsl. No edits are saved.
+and pass e.g. --member target/m1000/pkgs/p0500/a.gcsl. Use --grid 1000
+to time opening a record union and hovering its field. No edits are saved.
 """
 
 import argparse
@@ -52,10 +53,14 @@ class Client:
             self.send(id=registration["id"], result=None)
         text = path.read_text()
         document = {"uri": path.as_uri()}
+        opened = time.perf_counter()
         self.send(method="textDocument/didOpen", params={"textDocument": {
             **document, "languageId": "gcsl2", "version": 1, "text": text
         }})
-        if method == "hover":
+        if method == "grid":
+            line = text.count("\n")
+            column = len("xs[i].")
+        elif method == "hover":
             line = next(i for i, s in enumerate(text.splitlines()) if s.startswith("fn twice"))
             column = 4
             if text.count("sum(xs) * 2") != 1:
@@ -65,20 +70,37 @@ class Client:
             column = text.splitlines()[line].index("item.name") + len("item.na")
         params = {"textDocument": document, "position": {"line": line, "character": column}}
 
-        async def ask():
-            start = time.perf_counter()
-            result = await self.request("textDocument/" + method, params)
+        async def ask(start=None):
+            query = "hover" if method == "grid" else method
+            if start is None:
+                start = time.perf_counter()
+            result = await self.request("textDocument/" + query, params)
             elapsed = 1000 * (time.perf_counter() - start)
-            if method == "hover":
+            if method == "grid":
+                if result["contents"]["value"] != "a: 0":
+                    raise RuntimeError(result)
+            elif method == "hover":
                 if "twice" not in result["contents"]["value"]:
                     raise RuntimeError(result)
             elif result["items"][0]["textEdit"]["newText"] != "name":
                 raise RuntimeError(result)
             return elapsed
 
-        first = await ask()
+        first = await ask(opened if method == "grid" else None)
         hot = [await ask() for _ in range(queries)]
         edits = []
+        if method == "grid":
+            # Every row writes `a` at column zero on its own line. The
+            # completion detail retains every possible literal value.
+            rows = line - 2
+            definitions = await self.request("textDocument/definition", params)
+            lines = [item["range"]["start"]["line"] for item in definitions]
+            if lines != list(range(1, rows + 1)):
+                raise RuntimeError(f"expected definitions on lines 1..{rows}, got {lines}")
+            result = await self.request("textDocument/completion", params)
+            fields = {item["label"]: item.get("detail") for item in result["items"]}
+            if fields.get("a") != " | ".join(str(i) for i in range((rows + 15) // 16)):
+                raise RuntimeError(fields)
         if method == "hover":
             for i in range(4):
                 updated = text.replace("sum(xs) * 2", f"sum(xs) * {3 + i}")
@@ -114,22 +136,30 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--functions", type=int, default=5000)
+    parser.add_argument("--grid", type=int, metavar="ROWS",
+                        help="measure didOpen to field hover instead of function completion")
     parser.add_argument("--member", type=Path)
     parser.add_argument("--watched", action="store_true")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--queries", type=int, default=5)
     args = parser.parse_args()
-    if min(args.functions, args.repeat, args.queries) < 1:
+    if min(args.functions, args.repeat, args.queries) < 1 or (args.grid is not None and args.grid < 1):
         parser.error("counts must be positive")
     binaries = [path.resolve(strict=True) for path in args.binaries]
     with tempfile.TemporaryDirectory(dir="target") as directory:
-        path = Path(directory).resolve() / "completion.gcsl"
-        (path.parent / "mod.gcsl").write_text("")
-        path.write_text(
-            "".join(f"fn f{i}(x: Int): Int {{ x + {i} }}\n" for i in range(args.functions))
-            + "fn display(item: { name: String }): String { item.name }\n"
-        )
-        cases = [("completion", path)]
+        if args.grid:
+            path = Path(directory).resolve() / "grid.gcsls"
+            rows = ", ".join(f'{{ kind = "k{i % 16}"\na = {i // 16} }}' for i in range(args.grid))
+            path.write_text(f"let xs = [{rows}]\nlet i: Int = 0\nxs[i].a")
+            cases = [("grid", path)]
+        else:
+            path = Path(directory).resolve() / "completion.gcsl"
+            (path.parent / "mod.gcsl").write_text("")
+            path.write_text(
+                "".join(f"fn f{i}(x: Int): Int {{ x + {i} }}\n" for i in range(args.functions))
+                + "fn display(item: { name: String }): String { item.name }\n"
+            )
+            cases = [("completion", path)]
         if args.member:
             cases.append(("hover", args.member.resolve(strict=True)))
         for method, path in cases:
@@ -137,7 +167,8 @@ async def main():
             for i in range(args.repeat):
                 for binary in (binaries if i % 2 == 0 else reversed(binaries)):
                     elapsed[binary].append(await run(binary, path, method, args))
-            print(method, "median ms, first / repeat" + (" / edit" if method == "hover" else ""))
+            first = "didOpen to hover" if method == "grid" else "first"
+            print(method, f"median ms, {first} / repeat" + (" / edit" if method == "hover" else ""))
             for binary, rows in elapsed.items():
                 print(binary, *(round(statistics.median(v), 3) for v in zip(*rows)))
 
