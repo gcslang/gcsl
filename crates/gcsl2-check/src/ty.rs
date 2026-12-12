@@ -1489,6 +1489,43 @@ impl ObjectTy {
         (&*self.fields[i].0 == name).then_some(&self.fields[i].1)
     }
 
+    /// Copy the record only if a field changes. Preserve ordered keys,
+    /// spreads, declarations and field origins in that case.
+    fn widened(&self, walk: &mut Widening) -> Option<Self> {
+        fn values<K: Clone>(fields: &[(K, Ty)], walk: &mut Widening) -> Option<Vec<(K, Ty)>> {
+            for (at, (key, ty)) in fields.iter().enumerate() {
+                if let Some(wider) = ty.widened(walk) {
+                    let mut result = Vec::with_capacity(fields.len());
+                    result.extend_from_slice(&fields[..at]);
+                    result.push((key.clone(), wider));
+                    result.extend(
+                        fields[at + 1..]
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.widen_in(walk))),
+                    );
+                    return Some(result);
+                }
+            }
+            None
+        }
+
+        let fields = values(&self.fields, walk);
+        let keyed = values(&self.keyed, walk);
+        let rests = values(&self.rests, walk);
+        if fields.is_none() && keyed.is_none() && rests.is_none() {
+            return None;
+        }
+        Some(
+            Self::keyed(
+                self.spreads.clone(),
+                fields.unwrap_or_else(|| self.fields.clone()),
+                keyed.unwrap_or_else(|| self.keyed.clone()),
+                rests.unwrap_or_else(|| self.rests.clone()),
+            )
+            .carrying(self),
+        )
+    }
+
     /// The runtime shape of objects of this type: its named fields, then
     /// those whose keys are not names.
     pub fn shape(&self) -> Shape {
@@ -2140,7 +2177,7 @@ impl<'a> Rewriting<'a> {
 #[derive(Default)]
 struct Widening {
     aliases: HashMap<SharedType, Option<Ty>>,
-    objects: Option<HashMap<*const ObjectTy, Ty>>,
+    objects: Option<HashMap<*const ObjectTy, Option<Ty>>>,
     references: crate::named::References,
 }
 
@@ -2644,7 +2681,13 @@ impl Ty {
     /// that is meant to change has: `1` becomes `Int`, `{ kind: "git" }`
     /// becomes `{ kind: String }`, and a tuple becomes a list.
     pub fn widen(&self) -> Ty {
-        self.widen_in(&mut Widening::default())
+        self.widening().unwrap_or_else(|| self.clone())
+    }
+
+    /// A replacement for this type when it needs widening. Tools can
+    /// reuse the displayed type when this returns no replacement.
+    pub(crate) fn widening(&self) -> Option<Ty> {
+        self.widened(&mut Widening::default())
     }
 
     fn widen_in(&self, walk: &mut Widening) -> Ty {
@@ -2675,8 +2718,7 @@ impl Ty {
                     return None;
                 }
                 let payload = named.payload();
-                let widened = payload.widen_in(walk);
-                let replacement = (widened != *payload).then_some(widened);
+                let replacement = payload.widened(walk).filter(|ty| ty != payload);
                 if let Some(key) = key
                     && !matches!(payload, Ty::Error)
                 {
@@ -2695,34 +2737,15 @@ impl Ty {
                 // naming an alias. Its allocation lives in the input.
                 let address = Arc::as_ptr(object);
                 if let Some(result) = walk.objects.as_ref().and_then(|seen| seen.get(&address)) {
-                    return Some(result.clone());
+                    return result.clone();
                 }
-                let fields = object
-                    .fields
-                    .iter()
-                    .map(|(name, ty)| (name.clone(), ty.widen_in(walk)))
-                    .collect();
-                let mut widen = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
-                    pairs
-                        .iter()
-                        .map(|(key, ty)| (key.clone(), ty.widen_in(walk)))
-                        .collect()
-                };
-                let widened = Ty::Object(Arc::new(
-                    ObjectTy::keyed(
-                        object.spreads.clone(),
-                        fields,
-                        widen(&object.keyed),
-                        widen(&object.rests),
-                    )
-                    .carrying(object),
-                ));
+                let widened = object.widened(walk).map(|row| Ty::Object(Arc::new(row)));
                 if Arc::strong_count(object) > 1 {
                     walk.objects
                         .get_or_insert_default()
                         .insert(address, widened.clone());
                 }
-                widened
+                return widened;
             }
             Ty::Union(members) => Ty::union(members.iter().map(|ty| ty.widen_in(walk))),
             // A callable's result widens too: `() => 1` stands for callables
@@ -4390,6 +4413,35 @@ mod tests {
             right.operational(),
             Ty::written_union([string("source"), int(1)])
         );
+    }
+
+    #[test]
+    fn widening_shares_unchanged_records_and_handles_all_three_field_lists() {
+        let row = |ty| {
+            Ty::Object(Arc::new(ObjectTy::keyed(
+                Vec::new(),
+                vec![("name".into(), Ty::String)],
+                vec![(int(1), ty)],
+                vec![(string("extra"), Ty::Bool)],
+            )))
+        };
+        let stable = row(Ty::Int);
+        assert!(stable.widening().is_none());
+        let Ty::Object(original) = &stable else {
+            unreachable!()
+        };
+        let Ty::Object(same) = stable.widen() else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(original, &same));
+        assert_eq!(row(int(42)).widen(), stable);
+        let changed = Ty::Object(Arc::new(ObjectTy::keyed(
+            Vec::new(),
+            vec![("name".into(), string("Jack"))],
+            vec![(int(1), int(42))],
+            vec![(string("extra"), Ty::Literal(Literal::Bool(false)))],
+        )));
+        assert_eq!(changed.widen(), stable);
     }
 
     #[test]

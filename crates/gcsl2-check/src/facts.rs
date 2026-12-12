@@ -2403,7 +2403,11 @@ impl Checker<'_> {
             Computation::Declarations | Computation::Program => true,
             Computation::Definitions(only) => owner.is_some_and(|owner| only.contains(&owner)),
         };
-        let mut texts = Texts::default();
+        // Reuse the strings already displayed for completions. The
+        // declarations have settled since those were recorded, so
+        // discard cached type identities before consulting them again.
+        let mut texts = recorder.texts;
+        texts.shared.clear();
         // The types first, letting each go as it is shown: what they hold,
         // which would otherwise be freed already, is not kept while the
         // rest is made.
@@ -3798,11 +3802,10 @@ impl Texts {
     /// `ty`, shown in full and widened.
     fn shown(&mut self, ty: &Ty) -> TypeText {
         let full = self.intern(ty.to_string());
-        let widened = ty.widen().to_string();
-        let widened = if *widened == *full {
-            full.clone()
-        } else {
-            self.intern(widened)
+        let widened = match ty.widening() {
+            None => full.clone(),
+            Some(base) if matches!(ty, Ty::Literal(_)) => self.text(&base).full,
+            Some(wider) => self.intern(wider.to_string()),
         };
         TypeText { full, widened }
     }
