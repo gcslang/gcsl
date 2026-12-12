@@ -84,6 +84,36 @@ fn value(files: &[(&str, &str)], path: &str) -> String {
 }
 
 #[test]
+fn a_module_definition_captures_the_version_where_it_was_declared() {
+    for (source, result) in [
+        ("let mut x = 3\nfn read() { x }\nx := 4\ny = x", "3"),
+        ("mut x = 3\nfn read() { x }\nx := 4", "3"),
+        ("mut x = 3\nfn read() { this.x }\nx := 4", "3"),
+    ] {
+        assert_eq!(
+            value(
+                &[
+                    ("/m/mod.gcsl", "import lib\nlib.read()"),
+                    ("/m/lib/values.gcsl", source),
+                ],
+                "/m/mod.gcsl",
+            ),
+            result,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_module_definition_sees_only_fields_before_it() {
+    let files = [
+        ("/m/mod.gcsl", "import lib\nlib.read()"),
+        ("/m/lib/values.gcsl", "x = 3\nfn read() { this }\ny = 4"),
+    ];
+    assert_eq!(value(&files, "/m/mod.gcsl"), "{ x = 3 }");
+}
+
+#[test]
 fn a_module_method_requires_the_final_field_type_even_when_checked_separately() {
     for read in ["x", "this.x"] {
         let source = format!("mut x = 3.0\nfn add() {{ {read} + 1.0 }}\nx := \"text\"");

@@ -1305,6 +1305,19 @@ impl Checker<'_> {
         };
         self.body_proper = None;
         let (checked, reads, _) = self.function(spec);
+        // A unit answer holds the last version of each binding. The
+        // program checks a definition without its own answer again
+        // against those versions. A capture must see the one at the
+        // statement instead, including a private mutable binding.
+        if self.answering_unit.is_some()
+            && self.defs[id.0].is_top_level()
+            && reads.iter().any(|read| {
+                !matches!(read.kind, ReadKind::Default)
+                    && self.scopes.bindings[read.binding.0].mut_range.is_some()
+            })
+        {
+            self.unanswerable = true;
+        }
         let body_proper = self.body_proper.take();
         let checked_ty = match &checked {
             Ok((_, ty)) | Err(Some(ty)) => Some(ty.clone()),
@@ -2968,15 +2981,10 @@ impl Checker<'_> {
             self.report(diagnostic);
             return Typed::ERROR;
         };
-        // A top-level definition's `this` is its directory's object, of the
-        // fields made before the definition, which only checking the
-        // directory's statements gives: a computation that answers for the
-        // definition alone, or for another unit's statements, has none of
-        // them. So such a definition is checked where its statement is.
-        if self.answering
-            && let Some(unit) = self.unit_at(this.scope)
-            && self.answering_unit != Some(unit)
-        {
+        // A top-level definition sees the fields before its statement.
+        // A definition answer has none of them and replaying a unit
+        // answer would give it the final object, including itself.
+        if self.answering && self.unit_at(this.scope).is_some() {
             self.unanswerable = true;
         }
         if self.recorder.is_some()
