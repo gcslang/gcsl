@@ -63,6 +63,37 @@ const TEST: &str = "defkind test<R>(_name: String, body: () -> R) -> R { body() 
 const BUILD: &str = "defkind build<R>(_name: String, body: Thunk<R>): R { body() }\n";
 
 #[test]
+fn callable_erases_the_signature_but_keeps_the_function() {
+    let text = format!(
+        "{TEST}test boots() {{ 4 }}\nfn ordered(x: Int) -> Int {{ x }}\n\
+         fn identify(f: Callable): Callable {{ f }}\n\
+         let a = identify(test@boots)\nlet b = identify(ordered)\n\
+         let c = identify((x: String) => x)\nlet d = identify(x => x)\n\
+         let values: List<Any> = [a, b, c, d, 1, none]\n\
+         [values.map((x: Any) => x is Callable), a is () -> Any, b is (Never): Any, Callable]"
+    );
+    assert_eq!(
+        value(&text),
+        "[[true, true, true, true, false, false], true, false, Callable]"
+    );
+    assert_eq!(
+        value("let x: Callable = () => 7\nif x is (): Any { x() } else { none }"),
+        "7"
+    );
+}
+
+#[test]
+fn callable_needs_a_signature_to_call_and_cannot_guess_one_by_type() {
+    assert!(!messages("let f: Callable = 1\nf").is_empty());
+    assert!(!messages("let f: Callable = () => 1\nf()").is_empty());
+    assert!(
+        messages("let f: Callable = (x: Int) => x\nf is (String): String")
+            .iter()
+            .any(|message| message.contains("cannot be decided"))
+    );
+}
+
+#[test]
 fn a_kind_is_a_function_that_can_be_called_directly() {
     assert_eq!(value(&format!("{TEST}test(\"manual\", () => 1 + 1)")), "2");
     assert_eq!(

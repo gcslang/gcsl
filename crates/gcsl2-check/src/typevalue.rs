@@ -94,6 +94,7 @@ impl Checker<'_> {
             Ty::String => RtType::String,
             Ty::None => RtType::None,
             Ty::Range => RtType::Range,
+            Ty::Callable => RtType::AnyCallable,
             Ty::Bytes => RtType::Bytes,
             Ty::Any => RtType::Any,
             Ty::Never => RtType::Never,
@@ -368,10 +369,12 @@ impl Checker<'_> {
         let callable =
             bound.members().iter().any(
                 |member| matches!(member, Ty::Function(function) if !function.decided_by_shape()),
-            ) && scrutinee
-                .members()
-                .iter()
-                .any(|member| matches!(member, Ty::Function(_) | Ty::Lambda(_) | Ty::Any));
+            ) && scrutinee.members().iter().any(|member| {
+                matches!(
+                    member,
+                    Ty::Callable | Ty::Function(_) | Ty::Lambda(_) | Ty::Any
+                )
+            });
         if callable {
             self.report(
                 Diagnostic::error(

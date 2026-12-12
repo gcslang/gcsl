@@ -81,7 +81,9 @@ pub enum Ty {
     Bytes,
     /// Objects with at least these fields.
     Object(Arc<ObjectTy>),
-    /// Callables.
+    /// Any callable. A value of this type has no known call signature.
+    Callable,
+    /// A callable with a known signature.
     Function(Arc<FnTy>),
     /// One lambda whose body does not decide its parameters' types, which
     /// is checked at each call with the types of that call's arguments. It
@@ -2507,6 +2509,7 @@ impl Ty {
                 Ty::Range => TypeTest::Range,
                 Ty::Bytes => TypeTest::Bytes,
                 Ty::Object(_) => TypeTest::Object,
+                Ty::Callable => TypeTest::AnyCallable,
                 Ty::Function(function) => TypeTest::Callable(Arc::new(function.shape())),
                 Ty::Lambda(lambda) => TypeTest::Callable(lambda.shape.clone()),
                 Ty::Named(named) => named.mark_test(),
@@ -2536,6 +2539,7 @@ impl Ty {
             Ty::Range => "a range".to_owned(),
             Ty::Bytes => "`Bytes`".to_owned(),
             Ty::Object(_) => format!("an object, `{self}`"),
+            Ty::Callable => "a callable".to_owned(),
             Ty::Function(_) => format!("a function, `{self}`"),
             Ty::Lambda(_) => format!("a lambda checked at each call, `{self}`"),
             Ty::Union(_) => match self.widen() {
@@ -2800,6 +2804,7 @@ impl Fitting {
                     && self.rests_fit(mine, theirs)
                     && self.definitions_fit(mine, theirs)
             }
+            (Ty::Function(_) | Ty::Lambda(_), Ty::Callable) => true,
             (Ty::Function(mine), Ty::Function(theirs)) => {
                 function_fits(mine, theirs, &mut |a, b| self.fits(a, b))
             }
@@ -3149,6 +3154,7 @@ impl fmt::Display for Ty {
                 }
                 f.write_str("]")
             }
+            Ty::Callable => f.write_str("Callable"),
             Ty::Function(function) => write!(f, "{function}"),
             Ty::Lambda(lambda) => f.write_str(&lambda.shown),
             Ty::Any => f.write_str("Any"),

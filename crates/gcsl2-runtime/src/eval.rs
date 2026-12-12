@@ -5353,7 +5353,8 @@ fn passes(program: &Program, test: &TypeTest, value: &Value) -> bool {
             .body(function.body())
             .shape()
             .is_some_and(|own| own.fits(shape)),
-        (TypeTest::Int, Value::Int(_))
+        (TypeTest::AnyCallable, Value::Function(_))
+        | (TypeTest::Int, Value::Int(_))
         | (TypeTest::Float, Value::Float(_))
         | (TypeTest::Bool, Value::Bool(_))
         | (TypeTest::String, Value::String(_))

@@ -3363,7 +3363,7 @@ pub(crate) enum ThisField {
 pub(crate) fn has_function(ty: &Ty) -> bool {
     ty.members()
         .iter()
-        .any(|member| matches!(member, Ty::Function(_) | Ty::Any))
+        .any(|member| matches!(member, Ty::Callable | Ty::Function(_) | Ty::Any))
 }
 
 /// Where the field `name` usually is in objects of type `ty`: where its

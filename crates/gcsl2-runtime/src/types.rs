@@ -68,8 +68,7 @@ pub enum RtType {
     Object(Arc<RtObject>),
     /// Callables called this way.
     Callable(Arc<RtCallable>),
-    /// Any callable. Used by a host binding that accepts a callable of
-    /// any signature.
+    /// `Callable`, a callable of any signature.
     AnyCallable,
     /// Objects with only string keys, each mapped to the given type.
     StringMap(Arc<RtType>),
@@ -652,7 +651,7 @@ impl fmt::Display for RtType {
                 f.write_str(" }")
             }
             RtType::Callable(callable) => f.write_str(&callable.written),
-            RtType::AnyCallable => f.write_str("any callable"),
+            RtType::AnyCallable => f.write_str("Callable"),
             RtType::StringMap(value) => write!(f, "an object of string keys and {value} values"),
             RtType::Union(members) => {
                 for (index, member) in members.iter().enumerate() {

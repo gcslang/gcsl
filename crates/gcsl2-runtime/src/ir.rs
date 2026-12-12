@@ -835,6 +835,8 @@ pub enum TypeTest {
     /// A callable that can be called as this shape says: see
     /// [`CallShape::fits`].
     Callable(Arc<CallShape>),
+    /// A callable of any shape.
+    AnyCallable,
     /// One value: an integer, a string or a boolean, without a mark.
     Literal(Value),
     /// A value of the distinct type or the enum's member that carries this
@@ -1813,6 +1815,7 @@ impl TypeTest {
             | TypeTest::Bytes
             | TypeTest::Object
             | TypeTest::Callable(_)
+            | TypeTest::AnyCallable
             | TypeTest::Literal(_)
             | TypeTest::Mark(_)
             | TypeTest::Family(_) => self.clone(),

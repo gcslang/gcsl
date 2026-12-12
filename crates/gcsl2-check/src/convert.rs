@@ -436,7 +436,7 @@ impl Checker<'_> {
             }
             // A function in an object that loses fields keeps reading the
             // object it is taken from.
-            Ty::Function(_) if strip => Some(Coercion::Method),
+            Ty::Function(_) | Ty::Callable if strip => Some(Coercion::Method),
             Ty::List(target_element) => {
                 if let Some(plan) = record_items(source, target_element, strip) {
                     return plan;
@@ -565,7 +565,7 @@ impl Checker<'_> {
                 return plan;
             }
             Ty::Float => Some(Coercion::Float),
-            Ty::Function(_) => Some(Coercion::Method),
+            Ty::Function(_) | Ty::Callable => Some(Coercion::Method),
             Ty::Object(object) if !object.spreads().is_empty() => {
                 let mut converted = Vec::new();
                 for (name, field) in object.fields() {

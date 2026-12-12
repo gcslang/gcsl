@@ -284,7 +284,7 @@ impl Checker<'_> {
                 // Its parameters' types are known only at each call, so no
                 // callable type can be decided for it.
                 Ty::Lambda(_) => true,
-                Ty::Any => !pattern.decided_by_shape(),
+                Ty::Any | Ty::Callable => !pattern.decided_by_shape(),
                 _ => false,
             };
             if !undecided {
@@ -295,13 +295,13 @@ impl Checker<'_> {
                 span,
             );
             let diagnostic = match member {
-                Ty::Any => diagnostic
+                Ty::Any | Ty::Callable => diagnostic
                     .with_note("the value can be any callable")
                     .with_note(
                         "a test can tell how a callable is called: how many parameters it has, how each is given, and whether it is ordered; it cannot tell the types of its parameters or its result",
                     )
                     .with_help(
-                        "give the value its callable type where it is made, rather than `Any`",
+                        format!("give the value its callable type where it is made, rather than `{member}`"),
                     ),
                 Ty::Lambda(_) => diagnostic
                     .with_note(format!(

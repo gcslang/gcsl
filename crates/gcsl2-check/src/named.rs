@@ -127,8 +127,9 @@ pub(crate) struct PendingTypes {
 }
 
 /// The built-in types, by name.
-const BUILTINS: [&str; 11] = [
+const BUILTINS: [&str; 12] = [
     "Int", "Float", "Bool", "String", "None", "Any", "Never", "List", "Type", "Range", "Thunk",
+    "Callable",
 ];
 
 impl Checker<'_> {
@@ -149,6 +150,7 @@ impl Checker<'_> {
                 "Any" => TypeBinding::Plain(Ty::Any),
                 "Never" => TypeBinding::Plain(Ty::Never),
                 "Range" => TypeBinding::Plain(Ty::Range),
+                "Callable" => TypeBinding::Plain(Ty::Callable),
                 "List" => TypeBinding::List,
                 "Thunk" => TypeBinding::Thunk,
                 _ => TypeBinding::Type,
@@ -1800,7 +1802,7 @@ impl Checker<'_> {
     fn unknown_type(&mut self, name: &str, span: Span) {
         let mut diagnostic = Diagnostic::error(format!("there is no type {}", quoted(name)), span)
             .with_note(
-                "the built-in types are `Int`, `Float`, `Bool`, `String`, `None`, `Any`, `Never`, `Range`, `List<T>`, `Type<T>` and `Thunk<R>`",
+                "the built-in types are `Int`, `Float`, `Bool`, `String`, `None`, `Any`, `Never`, `Range`, `Callable`, `List<T>`, `Type<T>` and `Thunk<R>`",
             );
         let names: Vec<String> = self
             .scopes

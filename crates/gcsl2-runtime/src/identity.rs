@@ -1513,6 +1513,7 @@ impl CodeIdentities {
                 TypeTest::List => frame.out.push(5),
                 TypeTest::Range => frame.out.push(6),
                 TypeTest::Bytes => frame.out.push(14),
+                TypeTest::AnyCallable => frame.out.push(15),
                 TypeTest::Object => frame.out.push(7),
                 TypeTest::Callable(shape) => {
                     frame.out.push(8);
