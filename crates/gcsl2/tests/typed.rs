@@ -171,6 +171,23 @@ fn a_typed_operation_reports_all_argument_demands_before_it_runs() {
 }
 
 #[test]
+fn an_extern_pattern_still_passes_one_whole_argument_to_the_host() {
+    let mut bindings = Bindings::new();
+    bindings.function("test:sum", |xs: Vec<i64>, ys: Vec<i64>| {
+        assert!(ys.is_empty());
+        xs.into_iter().sum::<i64>()
+    });
+    let program = program(load(
+        bindings,
+        "extern fn sum([a, b]: List<Int>, []: List<Int>): Int\nsum([20, 22], [])",
+    ));
+    assert_eq!(
+        show(&drive(program.test_request(Want::Look(program.root()))).unwrap()),
+        "42"
+    );
+}
+
+#[test]
 fn a_vector_of_handles_keeps_its_items_lazy() {
     let mut bindings = Bindings::new();
     bindings.function("test:count", |values: Vec<gcsl2::Handle>| {

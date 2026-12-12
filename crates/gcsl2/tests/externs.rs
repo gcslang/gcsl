@@ -192,6 +192,18 @@ failures! {
 }
 
 #[test]
+fn extern_patterns_can_declare_zero_or_several_names() {
+    assert_eq!(
+        value(
+            "extern fn empty({}: {}, []: List<Int>): Int\n\
+             extern fn parts({a; b}: {a: Int; b: Int}, [x, y]: [Int, Int]): Int\n\
+             extern fn trailing(n: Int, {}: {}): Int\n1"
+        ),
+        "1"
+    );
+}
+
+#[test]
 fn extern_declarations_check_and_a_program_runs_without_calling_them() {
     let declarations = "extern type Handle
 type Writer = trait {

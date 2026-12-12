@@ -2335,7 +2335,8 @@ impl Checker<'_> {
                     None => value,
                 };
                 let slot = this.slot(value);
-                let name = match param.pattern() {
+                let pattern = param.pattern();
+                let name = match &pattern {
                     Some(Pattern::Name(name)) => name.text().map(Arc::from),
                     _ => None,
                 };
@@ -2347,7 +2348,7 @@ impl Checker<'_> {
                     // to the identity of the resulting thunk.
                     fixed.push((name.clone(), slot.slot));
                 }
-                if let Some(pattern) = param.pattern() {
+                if let Some(pattern) = pattern {
                     let binding = BindingId(this.scopes.bindings.len());
                     if let Some(recorder) = &mut this.recorder {
                         recorder.declaring =
@@ -2357,24 +2358,35 @@ impl Checker<'_> {
                     if let Some(recorder) = &mut this.recorder {
                         recorder.declaring = None;
                     }
-                    this.scopes.scopes[scope].params.push((binding, index));
-                    // A primitive given a callable calls it, so a call of
-                    // the primitive throws what its argument throws.
-                    if builtin && matches!(ty, Ty::Function(_)) {
-                        this.throws_param(binding);
+                    // Only a plain name denotes the argument itself. A
+                    // pattern may introduce any number of locals, even
+                    // none. The host consumes all of them, while callback
+                    // inference and state refer to the whole argument.
+                    if matches!(spec.body, BodySyntax::Operation(_)) {
+                        for id in binding.0..this.scopes.bindings.len() {
+                            this.scopes.bindings[id].read = true;
+                        }
                     }
-                    if let (true, Some(probe), Pattern::Name(_)) = (probed, &mut this.probe, &pattern) {
-                        probe.params.push((index, binding, None));
-                    }
-                    // A call-only parameter's state is a hidden binding,
-                    // which each call of it changes.
-                    if call_only[index] && let Pattern::Name(_) = &pattern {
-                        let input =
-                            SlotAt::at(&this.builder, depth, this.builder.input(state_index));
-                        state_index += 1;
-                        let state = this.hidden_state(binding, input, span);
-                        this.scopes.scopes[scope].params.push((state, index));
-                        carried.push((state, input));
+                    if name.is_some() {
+                        this.scopes.scopes[scope].params.push((binding, index));
+                        // A primitive given a callable calls it, so a call of
+                        // the primitive throws what its argument throws.
+                        if builtin && matches!(ty, Ty::Function(_)) {
+                            this.throws_param(binding);
+                        }
+                        if probed && let Some(probe) = &mut this.probe {
+                            probe.params.push((index, binding, None));
+                        }
+                        // A call-only parameter's state is a hidden binding,
+                        // which each call of it changes.
+                        if call_only[index] {
+                            let input =
+                                SlotAt::at(&this.builder, depth, this.builder.input(state_index));
+                            state_index += 1;
+                            let state = this.hidden_state(binding, input, span);
+                            this.scopes.scopes[scope].params.push((state, index));
+                            carried.push((state, input));
+                        }
                     }
                 }
                 let escaping = param.escaping().is_some();
@@ -2465,10 +2477,6 @@ impl Checker<'_> {
             // An `extern fn` has no code: its entry is its operation, made
             // once its type is known.
             if matches!(spec.body, BodySyntax::Operation(_)) {
-                // The host is given every parameter.
-                for &(binding, _) in &this.scopes.scopes[scope].params {
-                    this.scopes.bindings[binding.0].read = true;
-                }
                 return (ok, param_tys, result.map(|result| (result, result_span)));
             }
             let body_span = this.span(spec.body.syntax());
