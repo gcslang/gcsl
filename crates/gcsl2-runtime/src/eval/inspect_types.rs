@@ -100,6 +100,37 @@ impl Program {
         }
         ty
     }
+
+    /// A concrete trait argument can only select types the impl allows.
+    /// Keep a narrower bound, or the alternatives common to two unions.
+    fn within_impl_bound(&self, arg: &RtType, bound: &RtType) -> Option<RtType> {
+        if self.type_fits(arg, bound) {
+            return Some(arg.clone());
+        }
+        if self.type_fits(bound, arg) {
+            return Some(bound.clone());
+        }
+        fn parts(ty: &RtType) -> &[RtType] {
+            match ty {
+                RtType::Union(parts) => parts,
+                _ => std::slice::from_ref(ty),
+            }
+        }
+        let arg = self.inspected_base(arg);
+        let bound = self.inspected_base(bound);
+        let common = RtType::union(
+            parts(&arg)
+                .iter()
+                .filter(|part| self.type_fits(part, &bound))
+                .chain(
+                    parts(&bound)
+                        .iter()
+                        .filter(|part| self.type_fits(part, &arg)),
+                )
+                .cloned(),
+        );
+        (!matches!(common, RtType::Never)).then_some(common)
+    }
 }
 
 impl InspectedImpl {
@@ -116,11 +147,17 @@ impl InspectedImpl {
         for (pattern, arg) in self.args.iter().zip(args) {
             bind(pattern, arg, &mut bound);
         }
-        let types: Vec<_> = bound
+        let mut types: Vec<_> = bound
             .into_iter()
             .zip(&self.bounds)
             .map(|(ty, default)| ty.unwrap_or_else(|| default.clone()))
             .collect();
+        for (index, bound) in self.bounds.iter().enumerate() {
+            if !matches!(bound, RtType::Any) {
+                types[index] =
+                    program.within_impl_bound(&types[index], &bound.substitute(&types))?;
+            }
+        }
         for ((pattern, arg), &(given, taken)) in self.args.iter().zip(args).zip(variance) {
             let mine = pattern.substitute(&types);
             let both = !given && !taken;

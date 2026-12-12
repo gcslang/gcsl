@@ -328,8 +328,44 @@ impl Head {
     /// with it, the parameter taken as any value: a value of the head's
     /// type can be given there. Its bound is not followed, since it can
     /// name this trait, as `T: Add<T, T>` does, whose meaning this is.
-    pub(crate) fn kept(&self, args: &[Ty], variance: &[Variance]) -> Option<Ty> {
-        let map = self.instance(args);
+    pub(crate) fn kept(&self, owner: &DeclId, args: &[Ty], variance: &[Variance]) -> Option<Ty> {
+        let mut map = self.instance(args);
+        // Asking for Source<Any> can keep an impl<T: Int> Source<T>
+        // for Box<T>, but only for Box<Int>. Without this restriction a
+        // Box<String> could reach a dispatch with no matching method.
+        for var in &self.vars {
+            let bound = var.bound();
+            let ty = &map[var.id()];
+            if matches!(bound, Ty::Any) || ty.holds_var() {
+                continue;
+            }
+            let bound = bound.substitute(&map);
+            // Avoid unfolding the very trait whose meaning this computes.
+            if bound.holds_var()
+                || crate::named::refers_to(&bound, owner, &mut Vec::new())
+                || ty.fits(&bound)
+            {
+                continue;
+            }
+            // Keep a narrower bound, or the common alternatives of two
+            // unions. Use fitting (which guards recursive pairs) rather
+            // than following recursive record fields through an intersection.
+            let common = if bound.fits(ty) {
+                bound
+            } else {
+                Ty::union(
+                    ty.members()
+                        .iter()
+                        .filter(|part| part.fits(&bound))
+                        .chain(bound.members().iter().filter(|part| part.fits(ty)))
+                        .cloned(),
+                )
+            };
+            if common == Ty::Never {
+                return None;
+            }
+            map.insert(var.id().clone(), common);
+        }
         for ((pattern, arg), variance) in self.args.iter().zip(args).zip(variance) {
             let mine = pattern.substitute(&map);
             let kept = if arg.holds_var() {
@@ -443,7 +479,7 @@ impl TypeDef {
             shape
                 .heads
                 .iter()
-                .filter_map(|head| head.kept(args, &shape.variance)),
+                .filter_map(|head| head.kept(self.id(), args, &shape.variance)),
         )
     }
 

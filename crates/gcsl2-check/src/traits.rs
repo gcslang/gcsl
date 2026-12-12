@@ -5598,6 +5598,9 @@ fn inside_nominal(inner: &Ty, outer: &Ty) -> bool {
 /// trait given `args`, used as `variance` says, means: always, for a trait
 /// without type parameters.
 fn applies_to_use(info: &ImplInfo, args: &[Ty], variance: &[Variance]) -> bool {
+    let Some(owner) = &info.trait_def else {
+        return true;
+    };
     if args.is_empty() || info.trait_args.len() != args.len() {
         return true;
     }
@@ -5606,7 +5609,7 @@ fn applies_to_use(info: &ImplInfo, args: &[Ty], variance: &[Variance]) -> bool {
         args: info.trait_args.clone(),
         ty: info.ty.clone(),
     }
-    .kept(args, variance)
+    .kept(owner.id(), args, variance)
     .is_some()
 }
 

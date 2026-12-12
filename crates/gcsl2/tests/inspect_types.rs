@@ -118,3 +118,41 @@ impl Source<Int> for Int { fn first(): Int { this } }
         "[true, false, true, false]",
     );
 }
+
+const BOUNDED: &str = "type Source<T> = trait { fn first(): T }
+type Box<T> = distinct { value: T }
+impl<T: Int> Source<T> for Box<T> { fn first(): T { this.value } }
+";
+
+#[test]
+fn a_trait_argument_does_not_override_an_impl_bound() {
+    check(
+        &format!(
+            "{BOUNDED}
+let x: Source<Any> = Box<Int>{{ value = 1 }}
+[x.first(), inspect.implements(Box<Int>, Source<Any>),
+ inspect.implements(Box<String>, Source<String>),
+ inspect.implements(Box<String>, Source<Any>),
+ inspect.implements(Box<Int>, Source<Int | String>)]"
+        ),
+        "[1, true, false, false, true]",
+    );
+    for item in ["String", "Any", "Int | String"] {
+        let mut sources = SourceMap::new();
+        // Before the check, x.first() reached an impossible dispatch.
+        let text = format!(
+            r#"{BOUNDED}let x: Source<{item}> = Box<String>{{ value = "bad" }}
+x.first()"#
+        );
+        let outcome = run(&mut sources, "input", &text);
+        assert!(outcome.value.is_none(), "{text}");
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("Box<String>")),
+            "{}",
+            render(&outcome.diagnostics, &sources, Color::Never)
+        );
+    }
+}
