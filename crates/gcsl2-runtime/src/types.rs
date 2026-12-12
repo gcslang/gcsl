@@ -153,7 +153,7 @@ pub struct TypeDef {
     pub target: RtType,
 }
 
-/// The type information inspection needs about a trait with parameters.
+/// The information for applying a trait with parameters at runtime.
 /// A plain trait already has its full meaning in [`TypeDef::target`].
 #[derive(Clone, Debug, Default)]
 pub struct InspectedTrait {
@@ -165,7 +165,7 @@ pub struct InspectedTrait {
 }
 
 /// The types in one generic `impl`, with its type parameters represented
-/// by [`RtType::Param`]. Inspection never needs a method's code.
+/// by [`RtType::Param`]. Applying a trait never needs a method's code.
 #[derive(Clone, Debug)]
 pub struct InspectedImpl {
     /// Each parameter's bound, used when no argument supplies its type.
@@ -465,12 +465,19 @@ impl Program {
     /// The meaning of `named`, a use of a declared type: its declaration's
     /// meaning, given its types.
     pub fn payload(&self, named: &RtNamed) -> RtType {
+        if !named.args.is_empty() && self.inspected_trait(named.def).is_some() {
+            return Fitting::new(self).alias_payload(named);
+        }
+        self.declared_payload(named)
+    }
+
+    fn declared_payload(&self, named: &RtNamed) -> RtType {
         self.type_def(named.def).target.substitute(&named.args)
     }
 
     /// Whether every value of type `a` is a value of type `b`.
     pub fn type_fits(&self, a: &RtType, b: &RtType) -> bool {
-        Fitting::new(self, false).fits(a, b)
+        Fitting::new(self).fits(a, b)
     }
 
     /// Whether two types have the same values.
@@ -634,6 +641,13 @@ impl Acyclic {
                     }
                     match ty {
                         T::Named(named) => {
+                            // A generic trait can introduce receivers
+                            // outside the declaration's written graph.
+                            if !named.args.is_empty()
+                                && program.inspected_trait(named.def).is_some()
+                            {
+                                return false;
+                            }
                             pending.extend(named.args.iter().map(Step::Visit));
                             pending.push(Step::Visit(&program.type_def(named.def).target));
                         }
@@ -678,9 +692,6 @@ impl Acyclic {
 /// Working out whether one type fits another.
 struct Fitting<'p> {
     program: &'p Program,
-    /// A trait inspection has the generic implementation heads needed
-    /// to specialize each trait use, even inside another receiver type.
-    inspect: bool,
     /// The pairs of types being compared, one of which is declared, that
     /// enclose the comparison under way. Each is taken to fit while it is
     /// being worked out, so that types that refer to themselves can be
@@ -694,10 +705,9 @@ struct Fitting<'p> {
 }
 
 impl<'p> Fitting<'p> {
-    fn new(program: &'p Program, inspect: bool) -> Self {
+    fn new(program: &'p Program) -> Self {
         Self {
             program,
-            inspect,
             assumed: Vec::new(),
             acyclic: None,
             visits: 0,
@@ -745,10 +755,8 @@ impl<'p> Fitting<'p> {
         if !matches!(a, T::Named(_)) && !matches!(b, T::Named(_)) {
             return self.unfold(a, b);
         }
-        // Keep the current cache when neither type can recurse. An
-        // inspection can introduce new receivers through generic impls,
-        // so its assumptions always get their own scope.
-        if self.visits > 32 && !self.inspect {
+        // Keep the current cache when neither type can recurse.
+        if self.visits > 32 {
             let plain = self.acyclic.get_or_insert_default();
             if plain.check(self.program, a) && plain.check(self.program, b) {
                 return self.unfold(a, b);
@@ -775,8 +783,7 @@ impl<'p> Fitting<'p> {
     /// what it means.
     fn unfold(&mut self, a: &RtType, b: &RtType) -> bool {
         use RtType as T;
-        if self.inspect
-            && let (T::Named(mine), T::Named(theirs)) = (a, b)
+        if let (T::Named(mine), T::Named(theirs)) = (a, b)
             && mine.def == theirs.def
             && !mine.args.is_empty()
             && let Some(info) = self.program.inspected_trait(mine.def)
@@ -1045,7 +1052,7 @@ mod tests {
         let span = Span::new(SourceMap::new().add("test", ""), TextRange::default());
         let root = builder.add(NodeKind::Unreachable, span);
         let program = builder.finish(root);
-        let mut fit = Fitting::new(&program, false);
+        let mut fit = Fitting::new(&program);
         let ints = repeated(RtType::Int);
         assert!(fit.fits(&ints, &RtType::Int));
         assert!(!fit.fits(&RtType::Bool, &ints));
@@ -1098,7 +1105,7 @@ mod tests {
         let program = builder.finish(root);
         let ints = applied(left, RtType::Int);
         let mixed = applied(left, RtType::String);
-        let mut fit = Fitting::new(&program, false);
+        let mut fit = Fitting::new(&program);
         assert!(fit.fits(&ints, &RtType::Int));
         assert!(!fit.fits(&RtType::Bool, &mixed));
         assert!(!fit.fits(&mixed, &RtType::Int));
@@ -1135,7 +1142,7 @@ mod tests {
         let span = Span::new(SourceMap::new().add("test", ""), TextRange::default());
         let root = builder.add(NodeKind::Unreachable, span);
         let program = builder.finish(root);
-        let mut fitting = Fitting::new(&program, false);
+        let mut fitting = Fitting::new(&program);
         fitting.visits = 32;
         // The link comparison succeeds under the assumption A fits B.
         // The mismatched leaf invalidates that assumption.

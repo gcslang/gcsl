@@ -68,7 +68,7 @@ impl Checker<'_> {
     /// Build inspection metadata only at final link, where every unit's
     /// declarations and the local types in separate answers are available.
     /// An enum member need not be used as a value to be discoverable.
-    pub(crate) fn inspected_types(&mut self) -> (Vec<u32>, HashMap<u32, InspectedTrait>) {
+    pub(crate) fn inspected_members(&mut self) -> Vec<u32> {
         let declarations = self
             ._declared
             .iter()
@@ -98,18 +98,20 @@ impl Checker<'_> {
             }
         });
         members.dedup_by(|left, right| left.id() == right.id());
-        let members = members.iter().map(|def| self.rt_def(def)).collect();
+        members.iter().map(|def| self.rt_def(def)).collect()
+    }
 
-        // Only traits represented in the runtime type table can be
-        // inspected. The ordinary table already holds the union for a
-        // plain trait. A generic trait additionally needs its impl heads.
+    /// A generic trait's applied arguments select its impls, even when
+    /// the program only tests or compares a type and never imports
+    /// inspect. Plain traits already have their union in the type table.
+    pub(crate) fn runtime_traits(&mut self, inspect: bool) -> HashMap<u32, InspectedTrait> {
         let mut traits = HashMap::new();
         // Translating an impl can register further declarations, e.g. a
         // trait used only as a parameter bound. Follow those as well.
         let mut cursor = 0;
         while let Some(def) = self.rt_decls.get(cursor).cloned() {
             cursor += 1;
-            if !def.is_trait() {
+            if !def.is_trait() || (!inspect && def.params.is_empty()) {
                 continue;
             }
             let index = self.rt_defs[def.id()].index;
@@ -124,7 +126,7 @@ impl Checker<'_> {
             }
             traits.insert(index, info);
         }
-        (members, traits)
+        traits
     }
 
     fn inspected_impl(&mut self, head: &crate::ty::Head) -> Option<InspectedImpl> {

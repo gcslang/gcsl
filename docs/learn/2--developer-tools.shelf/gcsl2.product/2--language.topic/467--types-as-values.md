@@ -154,6 +154,15 @@ It can't tell callables apart by the types of their parameters, so a test
 whose type can be a callable type, on a value that can be a callable, is an
 error. See [Types](~gcsl2/language/types) for what tests can tell.
 
+A [trait](~gcsl2/language/traits-and-methods) used as a type value keeps
+its type arguments. For example, a range gives integers, so it passes a
+test against `Iterable<Int>` and fails one against `Iterable<String>`.
+
+```gcsl
+fn holds(value: Any, ty: Type): Bool { value is ty }
+[holds(1..3, Iterable<Int>), holds(1..3, Iterable<String>)]    # [true, false]
+```
+
 ## Comparing types
 
 `==` compares two types by the values they hold. An alias is equal to the

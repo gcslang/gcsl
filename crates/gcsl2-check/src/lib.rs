@@ -2083,12 +2083,16 @@ impl Checker<'_> {
                 if let Some(ty) = self.rt_type(&typed.ty, &HashMap::new()) {
                     root_type = ty;
                 }
-                let inspected = self.modules.inspects().then(|| self.inspected_types());
+                let inspect = self.modules.inspects();
+                let members = inspect.then(|| self.inspected_members());
+                let traits = self.runtime_traits(inspect);
                 operations = self.operation_places();
                 let mut program = self.builder.finish_linked(node, linked);
                 program.set_listed_definitions(listed);
-                if let Some((members, traits)) = inspected {
+                if let Some(members) = members {
                     program.set_inspected_types(members, traits);
+                } else if !traits.is_empty() {
+                    program.set_generic_traits(traits);
                 }
                 if self.modules.prelude().is_some()
                     && let Some(debug) = host_declarations

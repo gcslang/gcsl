@@ -1,4 +1,4 @@
-//! A trait inspection compares the two type values as the checker would.
+//! A generic trait's arguments select the same receivers as in the checker.
 //! Keep the usual stack of assumed pairs while specializing each generic
 //! trait use, since a receiver can refer back to its trait.
 
@@ -22,14 +22,13 @@ impl Program {
         let RtType::Named(named) = self.inspected_base(target) else {
             return false;
         };
-        self.inspected_trait(named.def).is_some() && Fitting::new(self, true).fits(ty, target)
+        self.inspected_trait(named.def).is_some() && self.type_fits(ty, target)
     }
 }
 
 impl Fitting<'_> {
     pub(super) fn alias_payload(&mut self, named: &RtNamed) -> RtType {
-        if self.inspect
-            && !named.args.is_empty()
+        if !named.args.is_empty()
             && let Some(info) = self.program.inspected_trait(named.def)
         {
             return RtType::union(
@@ -38,7 +37,7 @@ impl Fitting<'_> {
                     .filter_map(|head| self.receiver_for(head, &named.args, &info.variance)),
             );
         }
-        self.program.payload(named)
+        self.program.declared_payload(named)
     }
 
     pub(super) fn arguments_fit(

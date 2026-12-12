@@ -36,7 +36,9 @@ impl Program {
         sources: &Arc<SourceMap>,
         paths: &Arc<HashMap<FileId, PathBuf>>,
     ) {
-        if let Some(info) = &mut self.inspected_types {
+        if let Some(info) = &mut self.inspected_types
+            && info.inspect_sources
+        {
             info.locations = Some(Locations {
                 sources: sources.clone(),
                 paths: paths.clone(),
