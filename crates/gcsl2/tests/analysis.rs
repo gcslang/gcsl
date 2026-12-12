@@ -1361,6 +1361,17 @@ fn a_circular_parameter_bound_leaves_other_definitions_available() {
 }
 
 #[test]
+fn a_private_name_hiding_a_field_does_not_make_a_method_read_it() {
+    one("x = 1
+let x = 2
+fn show(xs: List<Int>) -> {} { xs.each(n => print(n)) }
+y = x");
+    one("x = 1
+let x = 2
+fn pair() { [this.x, x] }");
+}
+
+#[test]
 fn bytes_completions_do_not_report_errors_in_the_prelude() {
     one("fn size(x: Bytes) { x.len() }\nfn encode(x: Bytes) { x.base64(urlSafe = true) }");
 }

@@ -38,6 +38,26 @@ fn value(text: &str) -> String {
 }
 
 #[test]
+fn a_private_name_and_the_field_it_hides_have_separate_values_in_a_method() {
+    assert_eq!(
+        value(
+            "let o = { x = 1; let x = 2; fn pair() { [this.x, x] } }
+[o.pair(), { ...o; x = 3 }.pair()]"
+        ),
+        "[[1, 2], [3, 2]]"
+    );
+    // A bare name that resolved to the field at first use cannot
+    // silently become a private binding before the declaration.
+    let source = "let o = { x = 1; y = f(); let x = 2; fn f() { x }; z = x }\no.y";
+    let outcome = run(&mut SourceMap::new(), "input", source);
+    assert!(outcome.diagnostics.iter().any(|problem| {
+        problem
+            .message
+            .contains("`x` is declared again between them")
+    }));
+}
+
+#[test]
 fn quick_fixes_only_insert_mut_on_declarations_that_allow_it() {
     for text in [
         "fn change(x: Int): Int { x := 1; x }",

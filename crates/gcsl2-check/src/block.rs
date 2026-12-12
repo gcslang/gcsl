@@ -3215,11 +3215,13 @@ impl Checker<'_> {
                 self.scopes.bindings[id.0].read = true;
                 return Typed::ERROR;
             }
+            // A bare name must still resolve to this binding at the
+            // declaration, even when its value comes from `this`.
+            self.note_outer_read(name, id, found, span);
             if let Some(typed) = self.field_through_this(name, id, found, span) {
                 self.scopes.bindings[id.0].read = true;
                 return typed;
             }
-            self.note_outer_read(name, id, found, span);
         }
         let ty = self.narrowed(id);
         let read = Read::of(&self.scopes.bindings[id.0].current, id, ty.clone());

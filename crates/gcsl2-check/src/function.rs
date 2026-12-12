@@ -292,7 +292,10 @@ pub(crate) enum DefBody {
 /// A read, by a callable's body, of a binding from outside it.
 #[derive(Clone, Debug)]
 pub(crate) struct OuterRead {
-    name: Arc<str>,
+    /// A lexical read must still resolve to this binding. A field kept
+    /// for the default `this` only needs to retain its value, even if a
+    /// local declaration hides its name.
+    name: Option<Arc<str>>,
     binding: BindingId,
     seq: u64,
     span: Span,
@@ -995,14 +998,20 @@ impl Checker<'_> {
         let def_name = self.defs[id.0].name.clone();
         let def_span = self.scopes.bindings[self.defs[id.0].binding.0].name_span;
         for read in &reads {
-            let now = self.scopes.lookup(&read.name).map(|(id, _)| id);
-            let same = now == Some(read.binding)
-                && self.scopes.bindings[read.binding.0].current.seq == read.seq;
-            if same {
+            let same_binding = read.name.as_ref().is_none_or(|name| {
+                self.scopes
+                    .lookup(name)
+                    .is_some_and(|(id, _)| id == read.binding)
+            });
+            if same_binding && self.scopes.bindings[read.binding.0].current.seq == read.seq {
                 continue;
             }
-            let shown = quoted(&read.name);
-            let what = if now == Some(read.binding) {
+            let name = read
+                .name
+                .as_ref()
+                .unwrap_or_else(|| &self.scopes.bindings[read.binding.0].name);
+            let shown = quoted(name);
+            let what = if same_binding {
                 format!("{shown} changes between them")
             } else {
                 format!("{shown} is declared again between them")
@@ -1959,7 +1968,7 @@ impl Checker<'_> {
                 break;
             }
             callable.reads.push(OuterRead {
-                name: name.into(),
+                name: Some(name.into()),
                 binding: id,
                 seq,
                 span,
@@ -2854,7 +2863,7 @@ impl Checker<'_> {
         for (name, ty, place) in &fields {
             if !verified && let crate::block::ThisField::Slot(_, id) = place {
                 reads.push(OuterRead {
-                    name: name.clone(),
+                    name: None,
                     binding: *id,
                     seq: self.scopes.bindings[id.0].current.seq,
                     span,
