@@ -609,6 +609,38 @@ mod tests {
         assert!(answers.iter().all(Option::is_some), "{answers:#?}");
     }
 
+    #[test]
+    fn an_unanswerable_definition_stops_before_asking_for_later_calls() {
+        use gcsl2_check::{Answers, CheckedDefinition, Stopped};
+
+        struct Stop;
+        impl Answers for Stop {
+            fn answer(&self, _: Definition) -> Result<Option<Arc<CheckedDefinition>>, Stopped> {
+                Err(Stopped)
+            }
+        }
+
+        let front = front_of(&[(
+            "/proj/mod.gcsl",
+            "base = 1\nfn captures() { let x = base\nx + tail() }\n\
+             fn local(base: Int) { let x = base\nx + tail() }\nfn tail() { 1 }",
+        )]);
+        let declared = front.ask(&ProgramDeclared);
+        let [captures, local, _] = declared.definitions()[..] else {
+            panic!("three definitions")
+        };
+        // Reading the unit's field already rules out a separate answer.
+        // A parameter with the same name does not. Its call needs tail.
+        assert!(matches!(
+            declared.check_definition(captures, Some(&Stop)),
+            Ok(None)
+        ));
+        assert!(matches!(
+            declared.check_definition(local, Some(&Stop)),
+            Err(Stopped)
+        ));
+    }
+
     /// Two threads check different definitions of one program at once, and
     /// each gets what one thread gets.
     #[test]

@@ -904,6 +904,12 @@ impl Checker<'_> {
         Some(origins.into())
     }
 
+    /// An independent check gives no answer once either flag is set.
+    /// The checks that use it will check the code in place or retry it.
+    fn abandoned_answer(&self) -> bool {
+        self.answering && (self.unanswerable || self.stopped)
+    }
+
     /// Checks a block's statements, or, if `files` is given, a unit's,
     /// each in the file `files` pairs with it. Returns the block's value
     /// or the entry file's, and the guards used to build a unit's object.
@@ -958,6 +964,12 @@ impl Checker<'_> {
         self.begin_steps(control);
         let mut lines: Vec<(FileId, crate::steps::FileLine)> = Vec::new();
         for (index, statement) in statements.iter().enumerate() {
+            // Finish unwinding the block's steps and narrowings below,
+            // without asking for more answers in the remaining statements.
+            // A unit still needs to finish its files in order.
+            if files.is_none() && self.abandoned_answer() {
+                break;
+            }
             if matches!(selection, Selection::At(at) if at != index) {
                 continue;
             }
@@ -1251,7 +1263,10 @@ impl Checker<'_> {
             }
             return (result, guards);
         }
-        let typed = if exports {
+        let typed = if self.abandoned_answer() {
+            // The fields checked so far do not make a complete object.
+            Typed::ERROR
+        } else if exports {
             self.object(span)
         } else if let Some(value) = value {
             value

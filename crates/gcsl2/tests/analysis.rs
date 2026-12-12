@@ -1463,6 +1463,20 @@ fn a_broken_alias_does_not_conflict_with_every_impl() {
 }
 
 #[test]
+fn checking_in_place_keeps_diagnostics_and_uses_after_a_unit_capture() {
+    let source = "base = 1\nfn f() { let x = base\nx + tail() + missing }\nfn tail() { 1 }";
+    let a = module_with(&[(MOD, source)], &Sequential);
+    let [problem] = &a.analysis.diagnostics[..] else {
+        panic!("{:#?}", a.analysis.diagnostics)
+    };
+    assert_eq!(problem.primary.span, a.find(MOD, "missing", "missing"));
+    assert_eq!(
+        a.symbol(MOD, "x + tail()", "tail"),
+        a.symbol(MOD, "fn tail()", "tail")
+    );
+}
+
+#[test]
 fn diagnostics_are_those_checking_gives() {
     let files = [
         (
