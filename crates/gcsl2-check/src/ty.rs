@@ -3002,7 +3002,7 @@ impl Ty {
             }
             assumed.active.push(pair);
         }
-        let (mine, theirs) = (self.members(), other.members());
+        let (mine, theirs) = (self.test_members(), other.test_members());
         let may = mine
             .iter()
             .any(|a| theirs.iter().any(|b| members_may_equal(a, b, assumed)));

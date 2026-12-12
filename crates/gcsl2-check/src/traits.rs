@@ -5093,7 +5093,7 @@ impl Checker<'_> {
     pub(crate) fn has_own_behavior(&self, ty: &Ty, trait_name: &str, method: &str) -> bool {
         // Most types hold no type of their own, which this tells without
         // gathering anything.
-        let may_be_own = ty.members().iter().any(|member| {
+        let may_be_own = ty.test_members().iter().any(|member| {
             matches!(member, Ty::Var(_))
                 || matches!(member, Ty::Named(named) if !named.def.is_alias())
         });
@@ -5153,7 +5153,7 @@ impl Checker<'_> {
         let Some(trait_def) = self.prelude.behaviors.get(trait_name) else {
             return false;
         };
-        let members = ty.members();
+        let members = ty.test_members();
         let generic = members.iter().any(|member| matches!(member, Ty::Var(_)));
         let unfixed = prelude
             && !members.is_empty()
@@ -5201,7 +5201,7 @@ impl Checker<'_> {
     /// be asked: a number, a boolean, a string, a literal of one of them,
     /// or a value that is never made.
     pub(crate) fn fixed_behavior(ty: &Ty) -> bool {
-        ty.members().iter().all(|member| {
+        ty.test_members().iter().all(|member| {
             matches!(
                 member,
                 Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::Literal(_) | Ty::Error
@@ -5746,7 +5746,7 @@ fn substitute_fn(function: &Arc<FnTy>, map: &HashMap<DeclId, Ty>) -> Ty {
 /// the program runs, among `impl`s not visible where the call is: its
 /// type is, or holds, a trait, a type parameter, an enum or `Any`.
 fn found_by_value(ty: &Ty) -> bool {
-    ty.members().iter().any(|member| match member {
+    ty.test_members().iter().any(|member| match member {
         Ty::Any | Ty::Var(_) => true,
         Ty::Named(named) => named.def.is_trait() || matches!(named.def.kind, DefKind::Enum { .. }),
         _ => false,
@@ -5760,7 +5760,7 @@ fn receiver_members(ty: &Ty) -> Vec<Ty> {
     let mut vars: Vec<DeclId> = Vec::new();
     let mut pending = vec![ty.clone()];
     while let Some(ty) = pending.pop() {
-        let members = ty.members();
+        let members = ty.test_members();
         // Index large unions once per walk, preserving the first instance
         // and its origins. A later bound can overlap a previous batch
         // and must compare against everything already found.
@@ -5850,7 +5850,7 @@ fn receiver_rows_with_matching_literals_still_compare_all_other_fields() {
 /// Whether every member of `ty` is a distinct type, an enum or an enum's
 /// member, whose values are told apart by their marks.
 fn nominal(ty: &Ty) -> bool {
-    let members = ty.members();
+    let members = ty.test_members();
     !members.is_empty()
         && members
             .iter()
@@ -5861,7 +5861,7 @@ fn nominal(ty: &Ty) -> bool {
 /// object types share values unless a field both list cannot be of both
 /// its types; two list types share the empty list.
 pub(crate) fn may_overlap(a: &Ty, b: &Ty) -> bool {
-    let (a_members, b_members) = (a.members(), b.members());
+    let (a_members, b_members) = (a.test_members(), b.test_members());
     a_members
         .iter()
         .any(|a| b_members.iter().any(|b| members_overlap(a, b)))

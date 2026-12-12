@@ -325,10 +325,9 @@ impl Checker<'_> {
         if object.ty == Ty::Never {
             return self.diverge(&[object.node], span);
         }
-        let may_be_none = object.ty.members().contains(&Ty::None);
         if let Some(question_dot) = field.question_dot() {
             let question_dot = Span::new(self.file, question_dot.text_range());
-            if !may_be_none {
+            if !object.ty.test_members().contains(&Ty::None) {
                 // Nothing to do for `none`: a plain read is meant.
                 self.report(
                     Diagnostic::warning(
@@ -482,7 +481,7 @@ impl Checker<'_> {
                 _ => false,
             });
             let some_have = lacking.is_some()
-                && object.ty.members().iter().any(|member| match member {
+                && object.ty.test_members().iter().any(|member| match member {
                     Ty::Object(object) => object.field(name).is_some(),
                     _ => false,
                 });
@@ -916,7 +915,7 @@ impl Checker<'_> {
         let (left, right) = (&operands.left, &operands.right);
         let may_be_none = left
             .ty
-            .members()
+            .test_members()
             .iter()
             .any(|member| matches!(member, Ty::None | Ty::Any));
         if !may_be_none && left.ty != Ty::Error {
@@ -1266,7 +1265,7 @@ impl Checker<'_> {
         // problem.
         if equality {
             let nominal = |ty: &Ty| {
-                ty.members().iter().find_map(|member| match member {
+                ty.test_members().iter().find_map(|member| match member {
                     Ty::Named(named) if !named.def.is_alias() => Some(member.clone()),
                     _ => None,
                 })
@@ -1445,7 +1444,7 @@ fn cmp_kind(op: CmpOp, left: &Ty, right: &Ty) -> Option<CmpKind> {
     // A distinct type's values carry a mark, which equality compares; an
     // ordering compares their payloads.
     let nominal = |ty: &Ty| {
-        ty.members()
+        ty.test_members()
             .iter()
             .any(|member| matches!(member, Ty::Named(named) if !named.def.is_alias()))
     };

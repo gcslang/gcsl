@@ -1278,6 +1278,39 @@ fn operators_consider_each_application_of_a_union_alias() {
 }
 
 #[test]
+fn repeated_alias_receivers_keep_later_methods_and_fields() {
+    values(&[
+        (
+            "type Id<T> = T\ntype Values = Id<Int> | Id<Int> | Id<String>\ntype Describe = trait { fn describe(): String }\ndefault impl Describe for Any { fn describe(): String { \"other\" } }\nimpl Describe for Int { fn describe(): String { \"int\" } }\nfn tell(x: Values) { x.describe() }\n[tell(1), tell(\"x\")]",
+            "[\"int\", \"other\"]",
+        ),
+        (
+            "type Id<T> = T\ntype Row = { n: Int }\ntype Values = Id<Row> | Id<Row> | Id<None>\nfn read(x: Values) { x?.n ?? 8 }\n[read({ n = 1 }), read(none)]",
+            "[1, 8]",
+        ),
+        (
+            "type Id<T> = T\ntype Mark = distinct Int\nimpl Negate<Mark> for Mark { fn negate(): Mark { Mark{ -(this: Int) } } }\nfn neg(x: Id<Int> | Id<Int> | Id<Mark>) { -x }\n[neg(3), neg(Mark{ 2 })]",
+            "[-3, Mark{ -2 }]",
+        ),
+        (
+            "type Id<T> = T\nfn eq(x: Id<Int> | Id<Int> | Id<String>) { x == \"hi\" }\n[eq(1), eq(\"hi\")]",
+            "[false, true]",
+        ),
+    ]);
+    let message = failure(
+        "type Id<T> = T\ntype Row = { n: Int }\nfn read(x: Id<Row> | Id<Row> | Id<String>) { x.n }\n1",
+    );
+    assert!(message.contains("not of a `String`"), "{message}");
+    let message = failure(
+        "type Id<T> = T\ntype Values = Id<Int> | Id<Int> | Id<String>\ntype Describe = trait { fn describe(): String }\nimpl Describe for Int { fn describe(): String { \"int\" } }\nfn tell(x: Values) { x.describe() }\n1",
+    );
+    assert!(
+        message.contains("not every value this can be has a method `describe`"),
+        "{message}"
+    );
+}
+
+#[test]
 fn scalar_alias_unions_keep_integer_choices_and_strip_marks_as_usual() {
     values(&[
         (
