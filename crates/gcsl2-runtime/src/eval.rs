@@ -128,7 +128,8 @@ use crate::ir::{
 };
 use crate::key::{Key, KeyFilter};
 use crate::lazy::{
-    Activation, Code, Context, Env, Lazy, RunId, State, capture, catcher, entered_outside, within,
+    Activation, Captured, Code, Context, Env, Lazy, RunId, State, capture, catcher,
+    entered_outside, within,
 };
 use crate::operation::{CallId, Demands, Given, Line, Need, Pending, RawDemand, Settle};
 use crate::types::RtType;
@@ -332,6 +333,9 @@ enum Task {
     Rethrow(Arc<EvalError>, Context),
     /// Push a lazy value, after computing it if it has not been.
     Force(Lazy),
+    /// An initializer that only reads its single capture. Keep the
+    /// source of the read, as for a load in a full environment.
+    LoadCaptured(SlotRef, Lazy, Span),
     /// Run the arithmetic updates after computing the initial value.
     Fold(Arc<Fold>),
     /// Check an answer given as a handle after its own value is known.
@@ -711,6 +715,7 @@ impl Strand {
                     _ => {}
                 },
                 Task::Force(value)
+                | Task::LoadCaptured(_, value, _)
                 | Task::Resume(value, ..)
                 | Task::Look(value, ..)
                 | Task::CompleteLazy(value)
@@ -744,10 +749,13 @@ impl Strand {
             };
             taken.push(lazy);
         }
-        // A pending completion also keeps the value being forced or
-        // one of the containers that holds it.
+        // A direct load holds its own capture. A pending completion
+        // keeps the value being forced or a container that holds it.
         for task in self.tasks.drain(..) {
-            if let Task::CompletePopped(lazy) | Task::MarkComplete(lazy) = task {
+            if let Task::CompletePopped(lazy)
+            | Task::MarkComplete(lazy)
+            | Task::LoadCaptured(_, lazy, _) = task
+            {
                 taken.push(lazy);
             }
         }
@@ -1658,6 +1666,7 @@ impl<'p> Machine<'p> {
                 }
             }
             Task::Force(lazy) => self.force(&lazy),
+            Task::LoadCaptured(slot, lazy, span) => self.load(slot, lazy, span),
             Task::Fold(plan) => {
                 let initial = int(self.pop());
                 self.values
@@ -2296,6 +2305,11 @@ impl<'p> Machine<'p> {
         self.force_at(lazy, None);
     }
 
+    fn load(&mut self, slot: SlotRef, lazy: Lazy, span: Span) {
+        self.text.observe(slot, &lazy);
+        self.force_at(&lazy, Some(span));
+    }
+
     /// Pushes a lazy value, after computing it if it has not been, as
     /// [`Machine::force_at`] does, as a step of a block if `step`.
     fn force_as(&mut self, lazy: &Lazy, need: Option<Span>, step: bool) {
@@ -2405,13 +2419,27 @@ impl<'p> Machine<'p> {
                 let initializer = body
                     .initializer(slot)
                     .expect("an input is given its value, so it is never pending");
-                // The environment goes to the code that computes the value,
-                // and is let go of once it has.
-                *state = State::running(code.node(initializer).span, self.run);
+                let node = code.node(initializer);
+                *state = State::running(node.span, self.run);
                 drop(state);
                 #[cfg(test)]
                 self.graph.began();
                 self.begin_computing(lazy, need);
+                // A parameter often just reads its input. Keep the
+                // slot's own recipe, Fill and failure trace, but skip
+                // the environment and lookup. Schedule the read so long
+                // chains of aliases never recurse.
+                if let NodeKind::Load(read) = node.kind
+                    && let Captured::Inline(Some(input)) = values
+                {
+                    debug_assert_eq!(body.captures(slot), [read]);
+                    self.tasks.push(Task::LoadCaptured(read, input, node.span));
+                    return;
+                }
+                if let NodeKind::Const(value) = &node.kind {
+                    self.values.push(value.clone());
+                    return;
+                }
                 self.tasks.push(Task::Leave);
                 self.tasks.push(Task::Eval(initializer));
                 self.envs.push(Env {
@@ -2760,8 +2788,7 @@ impl<'p> Machine<'p> {
             NodeKind::Const(value) => self.values.push(value.clone()),
             NodeKind::Load(slot) => {
                 let lazy = self.env().slot(self.program, *slot).clone();
-                self.text.observe(*slot, &lazy);
-                self.force_at(&lazy, Some(code.node(id).span));
+                self.load(*slot, lazy, code.node(id).span);
             }
             // Read as a slot is, so that what needed it, and a value that
             // needs itself, are found as for a slot.
@@ -5251,6 +5278,22 @@ fn compare(op: CmpOp, kind: CmpKind, left: &Value, right: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_alias_keeps_each_read_in_the_failure_trace() {
+        use crate::operation::tests::{place, string};
+        let mut builder = crate::ir::ProgramBuilder::new();
+        let reason = string(&mut builder, "stop");
+        let mut value = builder.add(NodeKind::Abort(reason), place(10));
+        let reads = [20, 30, 40, 50, 60];
+        for at in reads {
+            let slot = builder.slot(value);
+            value = builder.add(NodeKind::Load(SlotRef::local(slot)), place(at));
+        }
+        let error = evaluate(builder.finish(value)).unwrap_err();
+        assert_eq!(error.span, place(10));
+        assert_eq!(error.trace, reads.map(|at| TraceStep::Value(place(at))));
+    }
 
     #[test]
     fn completing_shared_children_takes_linear_work() {
