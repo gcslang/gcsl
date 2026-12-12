@@ -1063,12 +1063,7 @@ impl Callable {
             .paths
             .get(&place.file)
             .map_or(Path::new(""), PathBuf::as_path);
-        // A definition of a kind is named by its kinded key, `test@boots`;
-        // no other name holds `@`.
-        let (kind, name) = function
-            .name()
-            .split_once('@')
-            .unwrap_or(("fn", function.name()));
+        let (kind, name) = function.definition_name();
         // What is put on it is constants, computed with no host.
         let properties = gcsl2_runtime::definition_properties(&program.0.graph, body, place)
             .map(|computed| computed.expect("fallible properties were validated on load"))

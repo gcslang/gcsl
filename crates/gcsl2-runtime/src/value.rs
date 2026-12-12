@@ -427,6 +427,12 @@ impl Function {
         (self.0.fragment, self.0.body)
     }
 
+    /// A definition of a kind has its kinded key, such as `test@boots`.
+    /// Other definitions are named by the function alone.
+    pub fn definition_name(&self) -> (&str, &str) {
+        self.name().split_once('@').unwrap_or(("fn", self.name()))
+    }
+
     pub(crate) fn outer(&self) -> &[Lazy] {
         &self.0.outer
     }
