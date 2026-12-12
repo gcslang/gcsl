@@ -72,7 +72,7 @@ use crate::block::{BindingId, BindingInfo};
 use crate::expr::{Operand, quoted};
 use crate::function::{DefId, Owner};
 use crate::named::{TypeBinding, shown_name};
-use crate::object::{Entry, Method, Unfit};
+use crate::object::{Method, Receiver, Unfit};
 use crate::test::Test;
 use crate::ty::{
     DeclId, DefKind, FnTy, Head, Literal, NamedTy, ParamTy, Role, TraitShape, TypeDef, TypeVar,
@@ -2954,16 +2954,14 @@ impl Checker<'_> {
             return callee;
         };
         let mut function = (**declared).clone();
-        let members = if call.method.is_object() {
-            match crate::object::receiver_entries(&call.receiver) {
-                Some(members) => members,
+        let receiver = if call.method.is_object() {
+            match Receiver::of(&call.receiver) {
+                Some(receiver) => receiver,
                 None => return callee,
             }
         } else {
-            Vec::new()
+            Receiver::default()
         };
-        let all: Vec<Entry> = members.iter().flatten().cloned().collect();
-        let (keys, values) = (crate::object::keys_of(&all), crate::object::values_of(&all));
         // The type of a callable parameter, with its own parameters'
         // types replaced.
         let callable = |ty: &Ty, params: &[Ty]| -> Option<(Ty, Ty)> {
@@ -2978,69 +2976,44 @@ impl Checker<'_> {
             Some((Ty::Function(Arc::new(inner)), result))
         };
         match call.method {
-            Method::Len | Method::IsEmpty => {}
-            Method::Keys => function.result = Ty::List(Arc::new(keys)),
-            Method::Values => function.result = Ty::List(Arc::new(values)),
-            Method::Entries => {
-                function.result = Ty::List(Arc::new(crate::object::pairs_of(&all)));
-            }
-            Method::Each => {
-                if let Some((ty, _)) = callable(&function.params[0].ty, &[keys, values]) {
+            Method::Len | Method::IsEmpty => return callee,
+            Method::Keys => function.result = Ty::List(Arc::new(receiver.keys())),
+            Method::Values => function.result = Ty::List(Arc::new(receiver.values())),
+            Method::Entries => function.result = Ty::List(Arc::new(receiver.pairs())),
+            Method::Each | Method::Filter => {
+                if let Some((ty, _)) = callable(
+                    &function.params[0].ty,
+                    &[receiver.keys(), receiver.values()],
+                ) {
                     function.params[0].ty = ty;
                 }
-            }
-            Method::Filter => {
-                if let Some((ty, _)) = callable(&function.params[0].ty, &[keys, values]) {
-                    function.params[0].ty = ty;
+                if call.method == Method::Filter {
+                    function.result = receiver.filtered();
                 }
-                function.result = Ty::union(members.iter().map(|entries| {
-                    let absent: Vec<Entry> = entries
-                        .iter()
-                        .map(|entry| Entry {
-                            present: false,
-                            ..entry.clone()
-                        })
-                        .collect();
-                    crate::object::object_of(&absent)
-                }));
             }
             Method::MapValues => {
-                if let Some((ty, mapped)) = callable(&function.params[0].ty, &[values]) {
+                if let Some((ty, mapped)) = callable(&function.params[0].ty, &[receiver.values()]) {
                     function.params[0].ty = ty;
-                    function.result = Ty::union(members.iter().map(|entries| {
-                        let mapped: Vec<Entry> = entries
-                            .iter()
-                            .map(|entry| Entry {
-                                value: mapped.clone(),
-                                ..entry.clone()
-                            })
-                            .collect();
-                        crate::object::object_of(&mapped)
-                    }));
+                    function.result = receiver.mapped_values(&mapped);
                 }
             }
             Method::MapKeys => {
-                if let Some((ty, key)) = callable(&function.params[0].ty, &[keys]) {
+                if let Some((ty, key)) = callable(&function.params[0].ty, &[receiver.keys()]) {
                     function.params[0].ty = ty;
                     mark_keyed(&key);
-                    function.result = crate::object::object_of(&[Entry {
-                        key,
-                        value: values,
-                        present: false,
-                    }]);
+                    function.result = crate::object::from_pairs(vec![(key, receiver.values())]);
                 }
             }
             Method::Has | Method::Get | Method::Pick | Method::Omit => {
-                let keys = self.object_call_keys(args, &members);
+                let keys = self.object_call_keys(args, &receiver);
                 function.result = match call.method {
                     Method::Get => Ty::union(
                         keys.first()
-                            .and_then(|key| crate::object::value_at(&members, key))
+                            .and_then(|key| receiver.value_at(key))
                             .into_iter()
                             .chain([Ty::None]),
                     ),
-                    Method::Pick => crate::object::picked(&members, &keys),
-                    Method::Omit => crate::object::omitted(&members, &keys),
+                    Method::Pick | Method::Omit => receiver.selected(call.method, &keys),
                     _ => function.result,
                 };
             }
@@ -3095,11 +3068,7 @@ impl Checker<'_> {
                     } else {
                         item
                     };
-                    function.result = crate::object::object_of(&[Entry {
-                        key,
-                        value,
-                        present: false,
-                    }]);
+                    function.result = crate::object::from_pairs(vec![(key, value)]);
                 }
             }
             Method::ToObject => {
@@ -3107,11 +3076,9 @@ impl Checker<'_> {
                 let mut pairs = Vec::new();
                 for member in item.unfold().members().iter() {
                     match member.unfold() {
-                        Ty::Tuple(items) if items.len() == 2 => pairs.push(Entry {
-                            key: items[0].clone(),
-                            value: items[1].clone(),
-                            present: false,
-                        }),
+                        Ty::Tuple(items) if items.len() == 2 => {
+                            pairs.push((items[0].clone(), items[1].clone()))
+                        }
                         Ty::Never | Ty::Error => {}
                         other => {
                             self.report(Diagnostic::error(
@@ -3128,14 +3095,14 @@ impl Checker<'_> {
                         }
                     }
                 }
-                if let Some(entry) = pairs
+                if let Some((key, _)) = pairs
                     .iter()
-                    .find(|entry| crate::keys::not_a_key(&entry.key).is_some())
+                    .find(|(key, _)| crate::keys::not_a_key(key).is_some())
                 {
                     self.report(Diagnostic::error(
                         format!(
                             "`toObject` makes keys of the pairs' first items, and a key is a value that can be compared, not {}",
-                            entry.key.with_article()
+                            key.with_article()
                         ),
                         span,
                     ));
@@ -3144,7 +3111,7 @@ impl Checker<'_> {
                         ty: Ty::Error,
                     };
                 }
-                function.result = crate::object::object_of(&pairs);
+                function.result = crate::object::from_pairs(pairs);
             }
         }
         Typed {
@@ -3155,13 +3122,13 @@ impl Checker<'_> {
 
     /// The types of the keys a call of `has`, `get`, `pick` or `omit` is
     /// given in `args`, each checked here for the call to use. A key that
-    /// no field of `members` can have is warned about: the call always
+    /// no field of `receiver` can have is warned about: the call always
     /// gives `none`, `false`, or skips it. A key spread from a list is
     /// taken as any key.
     fn object_call_keys(
         &mut self,
         args: &[gcsl2_syntax::ast::Arg],
-        members: &[Vec<Entry>],
+        receiver: &Receiver,
     ) -> Vec<Ty> {
         use gcsl2_syntax::ast::Arg;
         let mut keys = Vec::new();
@@ -3174,7 +3141,7 @@ impl Checker<'_> {
             let typed = self.arg_value(arg, None);
             let ty = typed.ty.clone();
             self.prechecked.push((expr.syntax().text_range(), typed));
-            if !crate::object::never_found(members, std::slice::from_ref(&ty)).is_empty() {
+            if receiver.never_has(&ty) {
                 let shown = match &ty {
                     Ty::Literal(Literal::String(name)) => quoted(name),
                     other => format!("`[{other}]`"),

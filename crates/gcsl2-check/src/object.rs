@@ -1,10 +1,12 @@
 //! The fields an object type describes, as the methods of every object
 //! see them. See `docs/design/object-methods.md`.
 
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::Ty;
-use crate::ty::{DeclId, Literal, ObjectTy};
+use crate::ty::{DeclId, Literal, ObjectTy, Scalar};
 
 /// One of the fields an object type describes: a named field, a field with
 /// another key, or a type for other fields.
@@ -16,7 +18,7 @@ pub(crate) struct Entry {
     pub(crate) value: Ty,
     /// Whether every object of the type has it: a field the type lists is
     /// there, and one a type for other fields describes may not be.
-    pub(crate) present: bool,
+    present: bool,
 }
 
 /// The object types `ty`'s values are, each as operations on it see it: an
@@ -40,8 +42,30 @@ pub(crate) fn object_members(ty: &Ty) -> Option<Vec<Arc<ObjectTy>>> {
 /// spreads, by the parameter's bound, which lists the fields such a value
 /// is seen to have.
 pub(crate) fn entries(object: &ObjectTy) -> Vec<Entry> {
-    let mut found = Vec::new();
+    let mut found = Vec::with_capacity(object.fields().len() + object.keyed_fields().len());
     entries_into(object, &mut found, &mut Vec::new());
+    if found.len() < 2 {
+        return found;
+    }
+    // A listed field replaces an earlier one in its own position. A
+    // type for other fields neither shadows nor is shadowed. Collect in
+    // spread order first, then keep only the last listing of each key.
+    let mut seen = HashSet::new();
+    let mut other = Vec::new();
+    let mut keep = Vec::with_capacity(found.len());
+    for entry in found.iter().rev() {
+        let retain = !entry.present
+            || match Scalar::of(&entry.key) {
+                Some(key) => seen.insert(key),
+                None if other.contains(&&entry.key) => false,
+                None => {
+                    other.push(&entry.key);
+                    true
+                }
+            };
+        keep.push(retain);
+    }
+    found.retain(|_| keep.pop().expect("one decision per entry"));
     found
 }
 
@@ -118,67 +142,163 @@ impl Method {
     }
 }
 
-/// The type of the keys of `entries`.
-pub(crate) fn keys_of(entries: &[Entry]) -> Ty {
-    Ty::union(entries.iter().map(|entry| entry.key.clone()))
+/// The object types on which a method is called. Only enumerate fields
+/// and infer unions when the method needs them. In particular, checking
+/// `packages.has("curl")` needs only a lookup in each plain object.
+#[derive(Default)]
+pub(crate) struct Receiver {
+    objects: Vec<Arc<ObjectTy>>,
+    entries: OnceCell<Vec<Vec<Entry>>>,
 }
 
-/// The type of the values of `entries`.
-pub(crate) fn values_of(entries: &[Entry]) -> Ty {
-    Ty::union(entries.iter().map(|entry| entry.value.clone()))
-}
+impl Receiver {
+    pub(crate) fn of(ty: &Ty) -> Option<Self> {
+        Some(Self {
+            objects: object_members(ty)?,
+            entries: OnceCell::new(),
+        })
+    }
 
-/// The type of a pair of a key and its value of `entries`: one pair type
-/// for each, so that each key keeps its value's type.
-pub(crate) fn pairs_of(entries: &[Entry]) -> Ty {
-    Ty::union(
-        entries
+    fn members(&self) -> &[Vec<Entry>] {
+        self.entries
+            .get_or_init(|| self.objects.iter().map(|member| entries(member)).collect())
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Entry> {
+        self.members().iter().flatten()
+    }
+
+    pub(crate) fn keys(&self) -> Ty {
+        Ty::union(self.all().map(|entry| entry.key.clone()))
+    }
+
+    pub(crate) fn values(&self) -> Ty {
+        Ty::union(self.all().map(|entry| entry.value.clone()))
+    }
+
+    /// One pair type per entry, so each key keeps its value's type.
+    pub(crate) fn pairs(&self) -> Ty {
+        Ty::union(
+            self.all()
+                .map(|entry| Ty::Tuple(Arc::from([entry.key.clone(), entry.value.clone()]))),
+        )
+    }
+
+    /// Warn only for literals (including `none`) absent in every member.
+    pub(crate) fn never_has(&self, key: &Ty) -> bool {
+        let Some(scalar) = Scalar::of(key) else {
+            return false;
+        };
+        if self.objects.iter().all(|object| object.is_plain()) {
+            return match scalar {
+                Scalar::Literal(Literal::String(name)) => self
+                    .objects
+                    .iter()
+                    .all(|object| object.field(name).is_none()),
+                _ => true,
+            };
+        }
+        !self.all().any(|entry| may_be(key, entry))
+    }
+
+    /// The value types of all fields this key could name.
+    pub(crate) fn value_at(&self, key: &Ty) -> Option<Ty> {
+        let mut values = self
+            .members()
             .iter()
-            .map(|entry| Ty::Tuple(Arc::from([entry.key.clone(), entry.value.clone()]))),
-    )
+            .flat_map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| may_be_among(key, entry, entries))
+            })
+            .map(|entry| entry.value.clone())
+            .peekable();
+        values.peek()?;
+        Some(Ty::union(values))
+    }
+
+    /// Apply a method to each member separately, preserving the order of
+    /// its entries. A method may drop fields or change their value types,
+    /// but never introduces a second present field with the same key.
+    fn transform(&self, each: impl Fn(&Entry, &[Entry]) -> Option<Entry>) -> Ty {
+        Ty::union(
+            self.members()
+                .iter()
+                .map(|entries| object_of(entries.iter().filter_map(|entry| each(entry, entries)))),
+        )
+    }
+
+    pub(crate) fn filtered(&self) -> Ty {
+        self.transform(|entry, _| {
+            Some(Entry {
+                present: false,
+                ..entry.clone()
+            })
+        })
+    }
+
+    pub(crate) fn mapped_values(&self, value: &Ty) -> Ty {
+        self.transform(|entry, _| {
+            Some(Entry {
+                value: value.clone(),
+                ..entry.clone()
+            })
+        })
+    }
+
+    /// A literal selection is a membership test for each listed field.
+    /// Wider keys and types for other fields need intersections instead.
+    pub(crate) fn selected(&self, method: Method, keys: &[Ty]) -> Ty {
+        debug_assert!(matches!(method, Method::Pick | Method::Omit));
+        let indexed = if keys.len() >= 16 {
+            keys.iter().map(Scalar::of).collect::<Option<HashSet<_>>>()
+        } else {
+            None
+        };
+        self.transform(|entry, entries| {
+            if entry.present
+                && let (Some(index), Some(key)) = (&indexed, Scalar::of(&entry.key))
+            {
+                return (index.contains(&key) == (method == Method::Pick)).then(|| entry.clone());
+            }
+            if method == Method::Pick {
+                picked(entry, entries, keys)
+            } else {
+                omitted(entry, keys)
+            }
+        })
+    }
+}
+
+/// Methods that generate keys (`mapKeys`, `group`, `keyed`, `toObject`)
+/// can describe the pairs they produce but cannot promise any are present.
+pub(crate) fn from_pairs(pairs: Vec<(Ty, Ty)>) -> Ty {
+    Ty::Object(Arc::new(ObjectTy::keyed(vec![], vec![], vec![], pairs)))
 }
 
 /// The object type of `entries`: each present one a field, named if its
 /// key is a string, and each other a type for other fields, which may be
-/// absent.
-pub(crate) fn object_of(entries: &[Entry]) -> Ty {
+/// absent. Present fields come from a single member of a receiver,
+/// whose shadowed fields `entries` has already removed.
+fn object_of(entries: impl IntoIterator<Item = Entry>) -> Ty {
     let mut fields: Vec<(Arc<str>, Ty)> = Vec::new();
     let mut keyed: Vec<(Ty, Ty)> = Vec::new();
     let mut rests: Vec<(Ty, Ty)> = Vec::new();
     for entry in entries {
-        match (&entry.key, entry.present) {
-            (Ty::Literal(Literal::String(name)), true) => {
-                match fields.iter_mut().find(|(listed, _)| listed == name) {
-                    Some((_, ty)) => *ty = Ty::union([ty.clone(), entry.value.clone()]),
-                    None => fields.push((name.clone(), entry.value.clone())),
-                }
-            }
-            (key @ (Ty::Literal(_) | Ty::None), true) => {
-                match keyed.iter_mut().find(|(listed, _)| listed == key) {
-                    Some((_, ty)) => *ty = Ty::union([ty.clone(), entry.value.clone()]),
-                    None => keyed.push((key.clone(), entry.value.clone())),
-                }
-            }
-            (key, _) => rests.push((key.clone(), entry.value.clone())),
+        match (entry.key, entry.present) {
+            (Ty::Literal(Literal::String(name)), true) => fields.push((name, entry.value)),
+            (key @ (Ty::Literal(_) | Ty::None), true) => keyed.push((key, entry.value)),
+            (key, _) => rests.push((key, entry.value)),
         }
     }
     Ty::Object(Arc::new(ObjectTy::keyed(Vec::new(), fields, keyed, rests)))
 }
 
-/// The entries of each object type a receiver of type `ty` is: one list
-/// for each. `None` if a value of it can be something other than an
-/// object.
-pub(crate) fn receiver_entries(ty: &Ty) -> Option<Vec<Vec<Entry>>> {
-    Some(
-        object_members(ty)?
-            .iter()
-            .map(|member| entries(member))
-            .collect(),
-    )
-}
-
 /// Whether a key of type `key` can be one of `entry`'s.
 fn may_be(key: &Ty, entry: &Entry) -> bool {
+    if let (Some(a), Some(b)) = (Scalar::of(key), Scalar::of(&entry.key)) {
+        return a == b;
+    }
     key.intersect(&entry.key) != Ty::Never
 }
 
@@ -198,83 +318,38 @@ fn certainly(key: &Ty, entry: &Entry) -> bool {
     matches!(key, Ty::Literal(_) | Ty::None) && *key == entry.key
 }
 
-/// What `pick` gives, for a receiver whose members have `members`, given
-/// keys of the types `keys`: the entries a key can be, each present if a
-/// key is certainly it and it is present. A type for other fields keeps
-/// only the keys it can be given.
-pub(crate) fn picked(members: &[Vec<Entry>], keys: &[Ty]) -> Ty {
-    Ty::union(members.iter().map(|entries| {
-        let mut kept = Vec::new();
-        for entry in entries {
-            let matching: Vec<&Ty> = keys
-                .iter()
-                .filter(|key| may_be_among(key, entry, entries))
-                .collect();
-            if matching.is_empty() {
-                continue;
-            }
-            if entry.present {
-                kept.push(Entry {
-                    present: matching.iter().any(|key| certainly(key, entry)),
-                    ..entry.clone()
-                });
-            } else {
-                kept.push(Entry {
-                    key: Ty::union(matching.iter().map(|key| key.intersect(&entry.key))),
-                    value: entry.value.clone(),
-                    present: false,
-                });
-            }
-        }
-        object_of(&kept)
-    }))
+/// `pick` keeps a listed field if a key may name it, and requires it if
+/// a key certainly does. A type for other fields keeps only matching keys.
+fn picked(entry: &Entry, entries: &[Entry], keys: &[Ty]) -> Option<Entry> {
+    let mut matching = keys
+        .iter()
+        .filter(|key| may_be_among(key, entry, entries))
+        .peekable();
+    matching.peek()?;
+    if entry.present {
+        Some(Entry {
+            present: matching.any(|key| certainly(key, entry)),
+            ..entry.clone()
+        })
+    } else {
+        Some(Entry {
+            key: Ty::union(matching.map(|key| key.intersect(&entry.key))),
+            value: entry.value.clone(),
+            present: false,
+        })
+    }
 }
 
 /// What `omit` gives: each field a key is certainly is left out, and one
 /// a key may be is kept, but may be absent.
-pub(crate) fn omitted(members: &[Vec<Entry>], keys: &[Ty]) -> Ty {
-    Ty::union(members.iter().map(|entries| {
-        let mut kept = Vec::new();
-        for entry in entries {
-            if entry.present && keys.iter().any(|key| certainly(key, entry)) {
-                continue;
-            }
-            let may = keys.iter().any(|key| may_be(key, entry));
-            kept.push(Entry {
-                present: entry.present && !may,
-                ..entry.clone()
-            });
-        }
-        object_of(&kept)
-    }))
-}
-
-/// The keys of `keys` that no entry of any member can be, which a call
-/// that looks for them is warned about: literals, and `none`.
-pub(crate) fn never_found<'k>(members: &[Vec<Entry>], keys: &'k [Ty]) -> Vec<&'k Ty> {
-    keys.iter()
-        .filter(|key| matches!(key, Ty::Literal(_) | Ty::None))
-        .filter(|key| {
-            !members
-                .iter()
-                .any(|entries| entries.iter().any(|entry| may_be(key, entry)))
-        })
-        .collect()
-}
-
-/// The type of the value of a field with a key of type `key`: what each
-/// entry it can be holds. `None` if it can be none.
-pub(crate) fn value_at(members: &[Vec<Entry>], key: &Ty) -> Option<Ty> {
-    let values: Vec<Ty> = members
-        .iter()
-        .flat_map(|entries| {
-            entries
-                .iter()
-                .filter(|entry| may_be_among(key, entry, entries))
-        })
-        .map(|entry| entry.value.clone())
-        .collect();
-    (!values.is_empty()).then(|| Ty::union(values))
+fn omitted(entry: &Entry, keys: &[Ty]) -> Option<Entry> {
+    if entry.present && keys.iter().any(|key| certainly(key, entry)) {
+        return None;
+    }
+    Some(Entry {
+        present: entry.present && !keys.iter().any(|key| may_be(key, entry)),
+        ..entry.clone()
+    })
 }
 
 /// A field a merge replaces with a value whose type does not fit its type
@@ -493,7 +568,6 @@ fn entries_into(object: &ObjectTy, found: &mut Vec<Entry>, seen: &mut Vec<DeclId
     }
     for (name, value) in object.fields() {
         let key = Ty::Literal(Literal::String(name.clone()));
-        found.retain(|entry: &Entry| !(entry.present && entry.key == key));
         found.push(Entry {
             key,
             value: value.clone(),
@@ -501,7 +575,6 @@ fn entries_into(object: &ObjectTy, found: &mut Vec<Entry>, seen: &mut Vec<DeclId
         });
     }
     for (key, value) in object.keyed_fields() {
-        found.retain(|entry: &Entry| !(entry.present && entry.key == *key));
         found.push(Entry {
             key: key.clone(),
             value: value.clone(),
@@ -514,5 +587,88 @@ fn entries_into(object: &ObjectTy, found: &mut Vec<Entry>, seen: &mut Vec<DeclId
             value: value.clone(),
             present: false,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(key: &str) -> Ty {
+        Ty::Literal(Literal::String(key.into()))
+    }
+
+    #[test]
+    fn spreads_keep_last_listing_in_order_and_do_not_shadow_rest_types() {
+        let spread = ObjectTy::keyed(
+            vec![],
+            vec![("x".into(), Ty::Int), ("y".into(), Ty::String)],
+            vec![(Ty::None, Ty::Int)],
+            vec![(name("x"), Ty::Float)],
+        );
+        let object = ObjectTy::keyed(
+            vec![Ty::Object(Arc::new(spread))],
+            vec![
+                ("x".into(), Ty::Bool),
+                ("z".into(), Ty::Int),
+                ("x".into(), Ty::Bytes),
+            ],
+            vec![(Ty::None, Ty::String)],
+            vec![(name("x"), Ty::Range)],
+        );
+        let receiver = Receiver::of(&Ty::Object(Arc::new(object))).unwrap();
+        let field = |key, value, present| Entry {
+            key,
+            value,
+            present,
+        };
+        assert_eq!(
+            receiver.members()[0],
+            [
+                field(name("y"), Ty::String, true),
+                field(name("x"), Ty::Float, false),
+                field(name("z"), Ty::Int, true),
+                field(name("x"), Ty::Bytes, true),
+                field(Ty::None, Ty::String, true),
+                field(name("x"), Ty::Range, false),
+            ]
+        );
+        assert_eq!(receiver.value_at(&name("x")), Some(Ty::Bytes));
+    }
+
+    #[test]
+    fn indexed_selections_match_direct_checks_with_optional_and_non_name_keys() {
+        let object = ObjectTy::keyed(
+            vec![],
+            vec![("x".into(), Ty::Int), ("y".into(), Ty::Bool)],
+            vec![(Ty::None, Ty::Float)],
+            vec![(Ty::String, Ty::Bytes)],
+        );
+        let receiver = Receiver::of(&Ty::Object(Arc::new(object))).unwrap();
+        for keys in [
+            vec![Ty::None, name("x"), name("z")],
+            vec![name("y"), name("x")],
+            vec![name("y"), Ty::String],
+        ] {
+            let repeated: Vec<_> = keys.iter().cycle().take(24).cloned().collect();
+            for method in [Method::Pick, Method::Omit] {
+                assert_eq!(
+                    receiver.selected(method, &repeated),
+                    receiver.selected(method, &keys)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plain_union_membership_uses_each_index_and_only_warns_on_literals() {
+        let row = |key: &str| Ty::Object(Arc::new(ObjectTy::new(vec![(key.into(), Ty::Bool)])));
+        let receiver = Receiver::of(&Ty::union([row("x"), row("y")])).unwrap();
+        assert!(!receiver.never_has(&name("x")));
+        assert!(!receiver.never_has(&name("y")));
+        assert!(!receiver.never_has(&Ty::String));
+        assert!(receiver.never_has(&name("z")));
+        assert!(receiver.never_has(&Ty::None));
+        assert!(receiver.entries.get().is_none());
     }
 }
