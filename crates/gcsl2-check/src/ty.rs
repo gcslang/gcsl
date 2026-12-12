@@ -1761,7 +1761,8 @@ impl Branch {
 }
 
 /// Separate uses of a generic alias expand to fresh records. Within a
-/// walk, the declaration and simple arguments determine the expansion.
+/// walk, the declaration and its arguments determine the expansion. For
+/// compound arguments, only reuse the very same allocation.
 /// Keep the original type alive for the lifetime of the key. In
 /// particular, two substitutions can give the same parameter different
 /// bounds, so its declaration site alone is not enough.
@@ -1777,6 +1778,8 @@ enum SimpleArgument {
     Literal(Literal),
     Parameter(*const TypeVar),
     Declared(*const TypeDef),
+    Shared(Branch),
+    Wrapped(std::mem::Discriminant<Ty>, *const Ty),
 }
 
 impl AppliedAlias {
@@ -1806,6 +1809,12 @@ impl AppliedAlias {
                     | Ty::Never => SimpleArgument::Builtin(std::mem::discriminant(arg)),
                     Ty::Literal(value) => SimpleArgument::Literal(value.clone()),
                     Ty::Var(var) => SimpleArgument::Parameter(Arc::as_ptr(var)),
+                    Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => {
+                        SimpleArgument::Wrapped(std::mem::discriminant(arg), Arc::as_ptr(inner))
+                    }
+                    Ty::Object(_) | Ty::Tuple(_) | Ty::Union(_) | Ty::Function(_) => {
+                        SimpleArgument::Shared(Branch::of(arg)?)
+                    }
                     Ty::Named(inner)
                         if inner.args.is_empty()
                             && !inner.def.is_implicit()

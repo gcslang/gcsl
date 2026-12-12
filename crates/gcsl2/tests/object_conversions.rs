@@ -18,6 +18,13 @@ fn check(source: &str, expected: &str) {
 fn generic_alias_projections_keep_distinct_arguments_and_leave_extra_fields_lazy() {
     check(
         r#"type Box<T> = { value: T }
+fn read(x: { a: Box<List<Int>>; b: Box<List<Float>>; c: Box<{ key: Int }> }) { x }
+let item = { value = [1]; extra = 1 / 0 }
+read({ a = item; b = item; c = { value = { key = 3; extra = 1 / 0 } } })"#,
+        "{ a = { value = [1] }; b = { value = [1.0] }; c = { value = { key = 3 } } }",
+    );
+    check(
+        r#"type Box<T> = { value: T }
 type Pair<T, U> = { a: Box<T>; b: Box<U> }
 fn take(x: Pair<Int, Float>) { x }
 let item = { value = 1; extra = 1 / 0 }

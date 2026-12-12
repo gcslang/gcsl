@@ -1012,7 +1012,19 @@ mod tests {
         let y = applied(Ty::Var(y));
         assert!(AppliedAlias::of(&x).is_some());
         assert!(AppliedAlias::of(&x) != AppliedAlias::of(&y));
-        assert!(AppliedAlias::of(&applied(Ty::empty_object())).is_none());
+
+        // Equal records can have different origins. A compound argument
+        // shares its plan only when the record itself is shared.
+        let row = Ty::empty_object();
+        let x = applied(row.clone());
+        let y = applied(row);
+        let z = applied(Ty::empty_object());
+        assert!(AppliedAlias::of(&x) == AppliedAlias::of(&y));
+        assert!(AppliedAlias::of(&x) != AppliedAlias::of(&z));
+        let item = Arc::new(Ty::Int);
+        let list = applied(Ty::List(item.clone()));
+        let ty = applied(Ty::Type(item));
+        assert!(AppliedAlias::of(&list) != AppliedAlias::of(&ty));
     }
 
     #[test]
