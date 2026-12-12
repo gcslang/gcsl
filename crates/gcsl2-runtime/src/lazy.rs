@@ -288,6 +288,9 @@ pub(crate) enum Kept {
         source: Option<Lazy>,
         coercion: Arc<Coercion>,
     },
+    /// A list's rest needs only the step for identity, not the span or
+    /// another allocation to wrap it in a State.
+    Rest(Option<Box<crate::rest::Step>>),
     /// Another recipe, as its state held it: a call, a binding or an
     /// operation's answer.
     Other(Box<State>),
@@ -306,6 +309,10 @@ impl Kept {
             Kept::Entry => 0,
             Kept::Slot { env, .. } => env.finish_recipe(),
             Kept::Coerce { source, .. } => deepest(source.iter()),
+            Kept::Rest(step) => step
+                .as_ref()
+                .expect("a kept rest has a step")
+                .inputs_depth(),
             Kept::Other(state) => state.inputs_depth(),
         }
     }
@@ -334,7 +341,11 @@ impl State {
                 deepest(source.iter().chain(std::iter::once(object)))
             }
             State::Operation { args, .. } => deepest(args.iter().map(|arg| &arg.0)),
-            State::Rest(making) => making.step.inputs_depth(),
+            State::Rest(making) => making
+                .as_ref()
+                .expect("a new rest has a step")
+                .step
+                .inputs_depth(),
             State::Entry
             | State::Running { .. }
             | State::Suspended { .. }
@@ -347,12 +358,17 @@ impl State {
 
 impl Made {
     /// The lazy values it holds, taken out, for [`dismantle`].
-    fn take_inputs(&mut self) -> Vec<Lazy> {
+    fn take_inputs(&mut self, taken: &mut Vec<Lazy>) {
         match self {
-            Made::Kept(Kept::Slot { env, .. }) => env.take(),
-            Made::Kept(Kept::Coerce { source, .. }) => source.take().into_iter().collect(),
-            Made::Kept(Kept::Other(state)) => state.take_inputs(),
-            Made::Unknown | Made::Unique(_) | Made::Kept(Kept::Entry) | Made::Hash(_) => Vec::new(),
+            Made::Kept(Kept::Slot { env, .. }) => env.take_inputs(taken),
+            Made::Kept(Kept::Coerce { source, .. }) => taken.extend(source.take()),
+            Made::Kept(Kept::Rest(step)) => {
+                if let Some(step) = step.take() {
+                    step.into_inputs(taken);
+                }
+            }
+            Made::Kept(Kept::Other(state)) => state.take_inputs(taken),
+            Made::Unknown | Made::Unique(_) | Made::Kept(Kept::Entry) | Made::Hash(_) => {}
         }
     }
 }
@@ -360,7 +376,9 @@ impl Made {
 impl Drop for Made {
     fn drop(&mut self) {
         if let Made::Kept(_) = self {
-            dismantle(self.take_inputs());
+            let mut taken = Vec::new();
+            self.take_inputs(&mut taken);
+            dismantle(taken);
         }
     }
 }
@@ -466,7 +484,8 @@ pub(crate) enum State {
     },
     /// Not computed: the rest of a list, a list itself, which `making`
     /// finds. See [`crate::rest`].
-    Rest(Box<crate::rest::Making>),
+    /// Taken exactly once, either to run the step or to dismantle it.
+    Rest(Option<Box<crate::rest::Making>>),
     /// Not issued: the answer of a call of operation `op` with `args`,
     /// written at `place`. See [`crate::operation`].
     Operation {
@@ -522,10 +541,9 @@ pub(crate) enum State {
 
 impl State {
     /// The lazy values its recipe holds, taken out, for [`dismantle`].
-    fn take_inputs(&mut self) -> Vec<Lazy> {
-        let mut taken = Vec::new();
+    fn take_inputs(&mut self, taken: &mut Vec<Lazy>) {
         match self {
-            State::Pending { env, .. } => taken.extend(env.take()),
+            State::Pending { env, .. } => env.take_inputs(taken),
             State::Coerce { source, .. } | State::Fold { source, .. } => {
                 taken.extend(source.take())
             }
@@ -541,47 +559,26 @@ impl State {
                 taken.extend(std::mem::take(args).into_iter().map(|arg| arg.0));
             }
             State::Suspended { work, .. } => taken.extend(work.take_next()),
-            State::Rest(making) => taken.extend(making.step.take_inputs()),
+            State::Rest(making) => {
+                if let Some(making) = making.take() {
+                    making.step.into_inputs(taken);
+                }
+            }
             State::Entry
             | State::Running { .. }
             | State::Done
             | State::Failed(_)
             | State::Refused(_) => {}
         }
-        taken
     }
 }
 
 impl Drop for State {
     fn drop(&mut self) {
-        match self {
-            State::Pending { env, .. } => dismantle(env.take()),
-            State::Coerce { source, .. } | State::Fold { source, .. } => {
-                dismantle(source.take().into_iter().collect())
-            }
-            State::Call { inputs, .. } => {
-                dismantle(std::mem::take(inputs).into_iter().flatten().collect());
-            }
-            State::HostCall { callable, args, .. } => {
-                dismantle(
-                    callable
-                        .take()
-                        .into_iter()
-                        .chain(std::mem::take(args).into_iter().map(|(arg, _)| arg))
-                        .collect(),
-                );
-            }
-            State::Bind { source, .. } => dismantle(source.take().into_iter().collect()),
-            State::Operation { args, .. } => {
-                dismantle(std::mem::take(args).into_iter().map(|arg| arg.0).collect());
-            }
-            State::Suspended { work, .. } => dismantle(work.take_next()),
-            State::Rest(making) => dismantle(making.step.take_inputs()),
-            State::Entry
-            | State::Running { .. }
-            | State::Done
-            | State::Failed(_)
-            | State::Refused(_) => {}
+        if !matches!(self, State::Running { .. } | State::Done) {
+            let mut taken = Vec::new();
+            self.take_inputs(&mut taken);
+            dismantle(taken);
         }
     }
 }
@@ -772,7 +769,7 @@ impl Lazy {
     /// made the list; `fails` says whether finding it can fail.
     pub(crate) fn rest(step: crate::rest::Step, span: Span, context: Context, fails: bool) -> Self {
         Self::new(
-            State::Rest(Box::new(crate::rest::Making { step, span })),
+            State::Rest(Some(Box::new(crate::rest::Making { step, span }))),
             context,
             fails,
         )
@@ -1194,7 +1191,7 @@ impl fmt::Debug for Lazy {
 /// before.
 pub(crate) fn dismantle(mut values: Vec<Lazy>) {
     while let Some(value) = values.pop() {
-        let Ok(mut cell) = Arc::try_unwrap(value.0) else {
+        let Some(mut cell) = Arc::into_inner(value.0) else {
             continue;
         };
         if let Some(value) = cell.done.take() {
@@ -1204,32 +1201,8 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
             .state
             .get_mut()
             .expect("a lazy value's lock is never poisoned");
-        values.extend(locked.made.take_inputs());
-        let state = &mut locked.state;
-        match state {
-            State::Pending { env, .. } => values.extend(env.take()),
-            State::Coerce { source, .. } | State::Fold { source, .. } => {
-                values.extend(source.take())
-            }
-            State::Call { inputs, .. } => {
-                values.extend(std::mem::take(inputs).into_iter().flatten())
-            }
-            State::HostCall { callable, args, .. } => {
-                values.extend(callable.take());
-                values.extend(std::mem::take(args).into_iter().map(|(arg, _)| arg));
-            }
-            State::Bind { source, .. } => values.extend(source.take()),
-            State::Operation { args, .. } => {
-                values.extend(std::mem::take(args).into_iter().map(|arg| arg.0));
-            }
-            State::Suspended { work, .. } => values.extend(work.take_next()),
-            State::Rest(making) => values.extend(making.step.take_inputs()),
-            State::Entry
-            | State::Done
-            | State::Running { .. }
-            | State::Failed(_)
-            | State::Refused(_) => {}
-        }
+        locked.made.take_inputs(&mut values);
+        locked.state.take_inputs(&mut values);
     }
 }
 
@@ -1276,10 +1249,11 @@ impl Captured {
     /// Takes them out, to be dropped one at a time, as [`dismantle`]
     /// drops a chain: those that nothing else holds, and none if others
     /// hold them too, which let them go when they are done.
-    pub(crate) fn take(&mut self) -> Vec<Lazy> {
-        match self.0.take() {
-            Some(values) if Arc::strong_count(&values) == 1 => values.iter().cloned().collect(),
-            _ => Vec::new(),
+    pub(crate) fn take_inputs(&mut self, taken: &mut Vec<Lazy>) {
+        if let Some(values) = self.0.take()
+            && Arc::strong_count(&values) == 1
+        {
+            taken.extend_from_slice(&values);
         }
     }
 }
@@ -1293,6 +1267,30 @@ impl From<Arc<[Lazy]>> for Captured {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_and_remembered_list_steps_release_each_input_once() {
+        use gcsl2_diagnostics::{SourceMap, TextRange};
+
+        let span = Span::new(SourceMap::new().add("test", ""), TextRange::default());
+        let source = Lazy::done(Value::None);
+        let weak = source.downgrade();
+        let step = crate::rest::Step::Convert {
+            source,
+            coercion: Arc::new(Coercion::Float),
+        };
+        let mut kept = Made::Kept(Kept::Rest(Some(Box::new(step.clone()))));
+        let mut pending = State::Rest(Some(Box::new(crate::rest::Making { step, span })));
+        let mut inputs = Vec::new();
+        for _ in 0..2 {
+            kept.take_inputs(&mut inputs);
+            pending.take_inputs(&mut inputs);
+        }
+        assert_eq!(inputs.len(), 2);
+        assert!(inputs[0].same(&inputs[1]));
+        dismantle(inputs);
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn only_a_private_buffer_with_an_independent_origin_can_be_freed() {

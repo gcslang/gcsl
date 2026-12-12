@@ -112,6 +112,46 @@ fn abandoning_a_request_does_not_complete_a_shared_container() {
     }
 }
 
+#[test]
+fn a_paused_list_rest_resumes_once_and_keeps_its_identity() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let program = program(
+        "extern fn accept(): Bool\nlet xs = [1, 2, 3].filter(x => x != 2 or accept())\n[xs, xs]",
+        bindings,
+    );
+    let Stop::Finished(Ok(root)) = program.request(Want::Look(program.root())).run() else {
+        panic!("the outer list does not need the filter")
+    };
+    let Some(View::List(items)) = root.view() else {
+        panic!("a pair of lists")
+    };
+    let identity = items[0].identity();
+    let Stop::Waiting(first) = program.request(Want::Complete(items[0].clone())).run() else {
+        panic!("the second item needs the operation")
+    };
+    let mut again = program.request(Want::Complete(items[1].clone()));
+    let Stop::Waiting(next) = again.run() else {
+        panic!("the other list should wait for the same operation")
+    };
+    assert_eq!(first.len(), 1);
+    assert_eq!(next.len(), 1);
+    assert_eq!(first[0].call, next[0].call);
+    first[0].take_fulfil().unwrap().value(Value::Bool(false));
+    let Stop::Finished(Ok(list)) = again.run() else {
+        panic!("the rest should be available")
+    };
+    assert_eq!(Value::from_gcsl(&list).unwrap().to_string(), "[1, 3]");
+    assert_eq!(items[0].identity(), identity);
+    let Stop::Finished(Ok(whole)) = program.request(Want::Complete(root)).run() else {
+        panic!("both uses should share the completed rest")
+    };
+    assert_eq!(
+        Value::from_gcsl(&whole).unwrap().to_string(),
+        "[[1, 3], [1, 3]]"
+    );
+}
+
 fn raw(text: &str) -> Value {
     let origin = program(text, Bindings::nothing());
     let Stop::Finished(Ok(root)) = origin.request(Want::Complete(origin.root())).run() else {

@@ -450,7 +450,7 @@ impl Graph {
                     crate::lazy::State::Operation { args, .. } => {
                         values.extend(args.iter().map(|arg| arg.0.clone()));
                     }
-                    crate::lazy::State::Rest(making) => values.extend(making.step.inputs()),
+                    crate::lazy::State::Rest(Some(making)) => values.extend(making.step.inputs()),
                     crate::lazy::State::Suspended { work, .. } => {
                         work.dependencies(&mut values, &mut calls)
                     }

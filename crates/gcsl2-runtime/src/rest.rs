@@ -129,20 +129,16 @@ impl Step {
 
     /// The lazy values it holds that nothing else holds through it, taken
     /// out, for [`crate::lazy::dismantle`].
-    pub(crate) fn take_inputs(&mut self) -> Vec<Lazy> {
-        let empty = || List::new(Vec::new());
-        let list = |list: &mut List| Value::List(std::mem::replace(list, empty())).into_parts();
-        let lazy = |lazy: &mut Lazy| std::mem::replace(lazy, Lazy::placeholder());
+    pub(crate) fn into_inputs(self, taken: &mut Vec<Lazy>) {
         match self {
-            Step::Map { source, .. } | Step::Convert { source, .. } => vec![lazy(source)],
-            Step::Pull { iterator, .. } => vec![lazy(iterator)],
+            Step::Map { source, .. } | Step::Convert { source, .. } => taken.push(source),
+            Step::Pull { iterator, .. } => taken.push(iterator),
             Step::Filter { source, .. }
             | Step::Window { source, .. }
-            | Step::Chunks { source, .. } => list(source),
-            Step::Join { first, then } => {
-                let mut taken = vec![lazy(first)];
-                then.take_inputs(&mut taken);
-                taken
+            | Step::Chunks { source, .. } => taken.extend(Value::List(source).into_parts()),
+            Step::Join { first, mut then } => {
+                taken.push(first);
+                then.take_inputs(taken);
             }
         }
     }

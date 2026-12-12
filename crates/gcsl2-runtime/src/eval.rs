@@ -752,7 +752,7 @@ impl Strand {
             }
         }
         for env in &mut self.envs {
-            taken.extend(env.values.take());
+            env.values.take_inputs(&mut taken);
         }
         for value in std::mem::take(&mut self.values) {
             taken.extend(value.into_parts());
@@ -2375,8 +2375,7 @@ impl<'p> Machine<'p> {
                 self.force(&callable);
             }
             State::Rest(making) => {
-                // A step holds only shared handles, so it is cheap to copy.
-                let making = (**making).clone();
+                let making = *making.take().expect("a pending rest has a step");
                 *state = State::running(making.span, self.run);
                 drop(state);
                 self.begin_computing(lazy, need);
