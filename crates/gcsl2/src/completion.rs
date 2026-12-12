@@ -1029,7 +1029,7 @@ impl Analysis {
         file: FileId,
         offset: TextSize,
     ) -> Option<Completions> {
-        let token = root.token_at_offset(offset).left_biased()?;
+        let token = token_at(root, offset)?;
         if !matches!(
             token.kind(),
             SyntaxKind::StringOpen | SyntaxKind::StringContent
@@ -1082,9 +1082,7 @@ impl Analysis {
     ) -> Option<(Place, Vec<Candidate>)> {
         let anchor = match &at.name {
             Some(name) => name.parent()?,
-            None => root
-                .token_at_offset(offset)
-                .left_biased()
+            None => token_at(root, offset)
                 .and_then(|token| token.parent())
                 .unwrap_or_else(|| root.clone()),
         };
@@ -1623,7 +1621,7 @@ impl Analysis {
 
 /// The part of a provider word already typed inside its quotes.
 fn extern_provider_at(root: &SyntaxNode, file: FileId, offset: TextSize) -> Option<Span> {
-    let token = root.token_at_offset(offset).left_biased()?;
+    let token = token_at(root, offset)?;
     let parent = token.parent()?;
     let provider = parent
         .ancestors()
@@ -1841,6 +1839,19 @@ fn in_type(anchor: &SyntaxNode, offset: TextSize) -> bool {
     false
 }
 
+/// The token at the cursor, preferring the left one on a boundary.
+/// Rowan scans every sibling for `token_at_offset`. Asking instead which
+/// leaf covers the byte just before the cursor uses a binary search at
+/// each level. No UTF-8 text is sliced at the resulting byte offset.
+fn token_at(root: &SyntaxNode, offset: TextSize) -> Option<SyntaxToken> {
+    if root.text_range().is_empty() {
+        return None;
+    }
+    let start = u32::from(offset).saturating_sub(1);
+    root.covering_element(TextRange::new(start.into(), (start + 1).into()))
+        .into_token()
+}
+
 /// What the syntax says about an offset.
 struct At {
     /// The part of a name typed before the offset.
@@ -1857,7 +1868,7 @@ struct At {
 
 impl At {
     fn new(root: &SyntaxNode, file: FileId, offset: TextSize) -> Self {
-        let token = root.token_at_offset(offset).left_biased();
+        let token = token_at(root, offset);
         let mut inert = false;
         let mut name = None;
         if let Some(token) = &token {
@@ -1892,7 +1903,7 @@ impl At {
             None => TextRange::empty(offset),
         };
         let start = typed.start();
-        let mut before = root.token_at_offset(start).left_biased();
+        let mut before = token;
         while let Some(token) = before
             .clone()
             .filter(|token| token.kind().is_trivia() || token.text_range().end() > start)
@@ -1904,6 +1915,31 @@ impl At {
             inert,
             name,
             before,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_search_agrees_at_every_offset_including_recovered_and_empty_syntax() {
+        for text in [
+            "",
+            "fn f(x: String) { x }\nvalue = f(\"😀\")\n",
+            "# café\n x = { ...a; b = \nvalue.\n",
+            "fn f(, x: Int) { x + )\n",
+        ] {
+            let root = gcsl2_syntax::parse(FileId::from_index(0), text).syntax();
+            for byte in 0..=text.len() {
+                let offset = TextSize::try_from(byte).unwrap();
+                assert_eq!(
+                    token_at(&root, offset),
+                    root.token_at_offset(offset).left_biased(),
+                    "at byte {byte} in {text:?}"
+                );
+            }
         }
     }
 }
