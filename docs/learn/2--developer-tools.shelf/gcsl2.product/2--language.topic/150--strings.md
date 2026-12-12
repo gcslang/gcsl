@@ -144,7 +144,7 @@ cmd"make -j{jobs} {flags} DESTDIR={dir}"
 ```
 
 The tag builds the list without running a command. Shell operators,
-quotes and wildcards are ordinary text. To pass a single argument
+quotes, and wildcards are ordinary text. To pass a single argument
 containing spaces, interpolate it as in the example.
 
 ## Operations

@@ -206,6 +206,12 @@ profile keeps 4,096 sites in order of first observation. Use
 `EvaluationProfile::new(limit)` to choose another limit and
 `profile.omitted()` to see how many events fell outside it.
 
+From the repository root, run `cargo run -p gcsl2 --example why` to
+see which fields of a sample object get computed. Pass a standalone
+script path after `--` to see a profile for that script. The example
+shows file names, line numbers, byte columns, and short excerpts from
+the source. It stops at the first batch of unanswered host calls.
+
 ## Answer an operation
 
 A typed callback can give a value, return a declared error through
