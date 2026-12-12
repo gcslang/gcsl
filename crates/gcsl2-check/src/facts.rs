@@ -1846,10 +1846,10 @@ impl Checker<'_> {
     #[inline(never)]
     fn record_key_read(&mut self, ty: &Ty, key: &Ty, span: Span) {
         let members = key.members();
-        let names: Option<Vec<Arc<str>>> = members
+        let names: Option<Vec<&str>> = members
             .iter()
             .map(|member| match member {
-                Ty::Literal(crate::ty::Literal::String(name)) => Some(name.clone()),
+                Ty::Literal(crate::ty::Literal::String(name)) => Some(name.as_ref()),
                 _ => None,
             })
             .collect();
@@ -1863,15 +1863,20 @@ impl Checker<'_> {
             }
             None => {
                 let operational = ty.operational();
-                let mut names: Vec<Arc<str>> = Vec::new();
-                for member in operational.members().iter() {
+                let objects = operational.members();
+                // field_origins already visits every member. Asking again
+                // for a name common to many rows records the same places
+                // once for each row, only to discard them on finishing.
+                let mut seen = std::collections::HashSet::new();
+                for member in objects.iter() {
                     if let Ty::Object(object) = member {
-                        names.extend(object.fields().iter().map(|(name, _)| name.clone()));
+                        for (name, _) in object.fields() {
+                            if objects.len() == 1 || seen.insert(name) {
+                                let origins = ty.field_origins(name);
+                                self.note_cold_fields(origins, span, Cold::ComputedKey);
+                            }
+                        }
                     }
-                }
-                for name in names {
-                    let origins = ty.field_origins(&name);
-                    self.note_cold_fields(origins, span, Cold::ComputedKey);
                 }
             }
         }

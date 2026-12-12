@@ -1899,6 +1899,30 @@ result = copy.v31 + copy.v32 + copy.v63
 }
 
 #[test]
+fn a_computed_key_reaches_each_origin_even_for_names_shared_across_a_union() {
+    let a = one(
+        "fn choose(x: { tag: \"a\"; value: Int } | { tag: \"b\"; label: String }, key: String) {
+    x[key]
+}
+",
+    );
+    let key = a.find(MOD, "x[key]", "key");
+    for (context, name) in [
+        ("tag: \"a\"", "tag"),
+        ("tag: \"b\"", "tag"),
+        ("value: Int", "value"),
+        ("label: String", "label"),
+    ] {
+        let field = a.symbol(MOD, context, name);
+        let places = a.analysis.cold_places(field);
+        assert_eq!(places.len(), 1, "{context}");
+        assert_eq!(places[0].field, field);
+        assert_eq!(places[0].kind, gcsl2::Cold::ComputedKey);
+        assert_eq!(places[0].span, key);
+    }
+}
+
+#[test]
 fn cold_places_follow_linked_fields_in_order_and_skip_unrelated_fields() {
     let a = one("fn keyOf(item: { key: Int }): Int { item.key }
 alpha = { key = 1 }
