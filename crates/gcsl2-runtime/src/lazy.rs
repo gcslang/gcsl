@@ -1237,8 +1237,19 @@ pub(crate) struct Env {
 /// The lazy values of the slots some code reads, shared, so that the
 /// code computing a value and the record of how the value was made can
 /// both hold them without copying them.
-#[derive(Clone, Default)]
-pub(crate) struct Captured(Option<Arc<[Lazy]>>);
+#[derive(Clone)]
+pub(crate) enum Captured {
+    /// An empty environment or a single slot, as in a parameter load.
+    Inline(Option<Lazy>),
+    /// Several captures share the same array between work and recipe.
+    Shared(Arc<[Lazy]>),
+}
+
+impl Default for Captured {
+    fn default() -> Self {
+        Self::Inline(None)
+    }
+}
 
 impl Captured {
     /// A small result such as a length should not retain a large
@@ -1246,13 +1257,23 @@ impl Captured {
     /// Check for these as we count the depths of the inputs. The slots
     /// are now held by a kept recipe, which needs only their origins.
     fn finish_recipe(&mut self) -> u32 {
+        let values = match self {
+            Self::Inline(input) => {
+                return input.as_mut().map_or(0, |input| {
+                    let depth = input.depth();
+                    input.release_payload();
+                    depth
+                });
+            }
+            Self::Shared(values) => values,
+        };
         let mut depth = 0;
         let mut large = false;
-        for input in self.iter() {
+        for input in values.iter() {
             depth = depth.max(input.depth());
             large |= input.computed().is_some_and(large_payload);
         }
-        if large && let Some(inputs) = self.0.as_mut().and_then(Arc::get_mut) {
+        if large && let Some(inputs) = Arc::get_mut(values) {
             for input in inputs {
                 input.release_payload();
             }
@@ -1264,17 +1285,19 @@ impl Captured {
     /// drops a chain: those that nothing else holds, and none if others
     /// hold them too, which let them go when they are done.
     pub(crate) fn take_inputs(&mut self, taken: &mut Vec<Lazy>) {
-        if let Some(values) = self.0.take()
-            && Arc::strong_count(&values) == 1
-        {
-            taken.extend_from_slice(&values);
+        match std::mem::take(self) {
+            Self::Inline(input) => taken.extend(input),
+            Self::Shared(values) if Arc::strong_count(&values) == 1 => {
+                taken.extend_from_slice(&values)
+            }
+            Self::Shared(_) => {}
         }
     }
 }
 
 impl From<Arc<[Lazy]>> for Captured {
     fn from(values: Arc<[Lazy]>) -> Self {
-        Self(Some(values))
+        Self::Shared(values)
     }
 }
 
@@ -1287,6 +1310,35 @@ mod tests {
     fn a_kept_call_does_not_enlarge_a_lazy_cell() {
         assert!(std::mem::size_of::<Kept>() <= 32);
         assert!(std::mem::size_of::<Made>() <= 40);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn one_inline_capture_takes_no_extra_space() {
+        assert!(std::mem::size_of::<Captured>() <= 16);
+        assert!(std::mem::size_of::<State>() <= 48);
+    }
+
+    #[test]
+    fn a_single_capture_shares_the_slot_until_only_its_recipe_needs_it() {
+        let source = Lazy::done(Value::String("x".repeat(512 * 1024).into()));
+        let origin = [7; 32];
+        source.keep_origin(origin);
+        let captures = [SlotRef::local(Slot::new(0))];
+        let mut inputs = capture(&captures, &[source], &[], &[]);
+        assert!(matches!(inputs, Captured::Inline(Some(_))));
+        let work = inputs.clone();
+        assert!(inputs[0].same(&work[0]));
+        inputs.finish_recipe();
+        assert!(work[0].computed().is_some());
+        let weak = work[0].downgrade();
+        drop(work);
+        inputs.finish_recipe();
+        assert!(weak.upgrade().unwrap().computed().is_some());
+        drop(weak);
+        inputs.finish_recipe();
+        assert!(inputs[0].computed().is_none());
+        assert_eq!(inputs[0].origin(), Some(origin));
     }
 
     #[test]
@@ -1346,7 +1398,7 @@ mod tests {
 
 impl FromIterator<Lazy> for Captured {
     fn from_iter<I: IntoIterator<Item = Lazy>>(values: I) -> Self {
-        Self(Some(values.into_iter().collect()))
+        Self::Shared(values.into_iter().collect())
     }
 }
 
@@ -1354,7 +1406,10 @@ impl std::ops::Deref for Captured {
     type Target = [Lazy];
 
     fn deref(&self) -> &[Lazy] {
-        self.0.as_deref().unwrap_or_default()
+        match self {
+            Self::Inline(input) => input.as_slice(),
+            Self::Shared(values) => values,
+        }
     }
 }
 
@@ -1405,21 +1460,23 @@ pub(crate) fn capture(
     outer_captures: &[SlotRef],
     outer: &[Lazy],
 ) -> Captured {
-    captures
-        .iter()
-        .map(|slot| match slot.up.checked_sub(1) {
-            None => own[slot.slot.index()].clone(),
-            Some(up) => lookup(
-                outer_captures,
-                outer,
-                SlotRef {
-                    up,
-                    slot: slot.slot,
-                },
-            )
-            .clone(),
-        })
-        .collect()
+    let value = |slot: &SlotRef| match slot.up.checked_sub(1) {
+        None => own[slot.slot.index()].clone(),
+        Some(up) => lookup(
+            outer_captures,
+            outer,
+            SlotRef {
+                up,
+                slot: slot.slot,
+            },
+        )
+        .clone(),
+    };
+    match captures {
+        [] => Captured::default(),
+        [slot] => Captured::Inline(Some(value(slot))),
+        slots => slots.iter().map(value).collect(),
+    }
 }
 
 /// Counts of lazy values on this thread, for measuring how much an
