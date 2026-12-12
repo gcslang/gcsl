@@ -1408,6 +1408,14 @@ fn signature_help_maps_each_kind_of_argument() {
         help("fn h(a: Int, c: Int): Int { a }\nx = h(...[1, 2]‸)").as_deref(),
         Some("h([a: Int], c: Int): Int; ...[1, 2] -> a, c; at 0")
     );
+    assert_eq!(
+        help("fn h(a: Int, b: Int, c: Int): Int { a }\nx = h(...[1, 2], ‸").as_deref(),
+        Some("h(a: Int, b: Int, [c: Int]): Int; ...[1, 2] -> a, b")
+    );
+    assert_eq!(
+        help(&format!("{g}x = g(1, 2, 3, ‸")).as_deref(),
+        Some("g(a: Int, b: Int = 2, [...rest: Int]): Int; 1 -> a; 2 -> rest; 3 -> rest")
+    );
     // The block after the arguments fills the last positional parameter,
     // in it and in the parentheses alike.
     let run = "fn run(times: Int, body: (): Int): Int { body() }\n";
@@ -1418,6 +1426,10 @@ fn signature_help_maps_each_kind_of_argument() {
     assert_eq!(
         help(&format!("{run}x = run(‸3) {{ 1 }}")).as_deref(),
         Some("run([times: Int], body: (): Int): Int; 3 -> times; { 1 } -> body; at 0")
+    );
+    assert_eq!(
+        help(&format!("{run}x = run(3, ‸) {{ 1 }}")).as_deref(),
+        Some("run(times: Int, body: (): Int): Int; 3 -> times; { 1 } -> body")
     );
     // The innermost call holds the cursor.
     assert_eq!(

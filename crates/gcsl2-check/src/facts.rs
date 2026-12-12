@@ -2903,15 +2903,11 @@ pub(crate) fn fill_params<'a>(
     trailing: bool,
     spread: impl Fn(&'a gcsl2_syntax::ast::Spread) -> Option<&'a Ty>,
 ) -> (Vec<Vec<usize>>, Option<usize>) {
-    let positional: Vec<usize> = (0..params.len())
+    let mut fill: Vec<usize> = (0..params.len())
         .filter(|&index| params[index].allows_position(index))
         .collect();
     let rest = params.iter().position(|param| param.rest);
-    let block = positional.last().copied().filter(|_| trailing);
-    let fill: Vec<usize> = positional
-        .into_iter()
-        .filter(|index| Some(*index) != block)
-        .collect();
+    let block = if trailing { fill.pop() } else { None };
     let mut given = vec![false; params.len()];
     let mut next = 0;
     let mut named_seen = false;

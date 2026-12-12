@@ -616,15 +616,14 @@ impl Analysis {
                 {
                     return Some((call, None, inside.range.len()));
                 }
-                let (index, block) = call
+                let block = call
                     .arguments
-                    .iter()
-                    .enumerate()
-                    .rfind(|(_, argument)| argument.kind == ArgumentKind::Block)?;
+                    .last()
+                    .filter(|argument| argument.kind == ArgumentKind::Block)?;
                 let range = block.span.range;
                 (range.start() < offset && offset < range.end()).then_some((
                     call,
-                    Some(index),
+                    Some(call.arguments.len() - 1),
                     range.len(),
                 ))
             })
@@ -655,19 +654,15 @@ impl Analysis {
 /// since one given by position cannot follow it.
 fn next_parameter(call: &Call, offset: TextSize) -> Option<usize> {
     let params = &call.signature.params;
-    let positional: Vec<usize> = (0..params.len())
-        .filter(|&index| params[index].allows_position(index))
-        .collect();
-    // The block after the arguments, if there is one, fills the last.
-    let block = positional.last().copied().filter(|_| {
-        call.arguments
-            .iter()
-            .any(|argument| argument.kind == ArgumentKind::Block)
-    });
-    let fill: Vec<usize> = positional
-        .into_iter()
-        .filter(|index| Some(*index) != block)
-        .collect();
+    let mut fill = (0..params.len()).filter(|&index| params[index].allows_position(index));
+    // As in fill_params, reserve the last positional parameter for the block.
+    if call
+        .arguments
+        .last()
+        .is_some_and(|argument| argument.kind == ArgumentKind::Block)
+    {
+        fill.next_back();
+    }
     let mut next = 0;
     for argument in &call.arguments {
         if argument.kind == ArgumentKind::Block || argument.span.range.end() > offset {
@@ -676,14 +671,11 @@ fn next_parameter(call: &Call, offset: TextSize) -> Option<usize> {
         if argument.kind == ArgumentKind::Named {
             return None;
         }
-        next += argument
-            .parameters
-            .iter()
-            .filter(|index| fill.contains(index))
-            .count();
+        // A positional argument or spread fills successive parameters. It
+        // can only reach the rest parameter once this iterator is exhausted.
+        next += argument.parameters.len();
     }
-    fill.get(next)
-        .copied()
+    fill.nth(next)
         .or_else(|| params.iter().position(|param| param.rest))
 }
 
