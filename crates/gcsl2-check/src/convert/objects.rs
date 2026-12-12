@@ -220,7 +220,14 @@ pub(super) fn group<'a>(members: &'a [Ty], inputs: Option<&[Ty]>) -> Cow<'a, [Ty
     let mut groups: HashMap<Vec<Key<'_>>, Vec<(usize, &ObjectTy)>> = HashMap::new();
     for (i, member) in members.iter().enumerate() {
         let Some(row) = closed(member) else { continue };
-        if inputs.is_some_and(|inputs| !inputs.iter().any(|ty| ty.fits_converting(member))) {
+        // A generic argument often keeps the original alternatives in
+        // order, even if their fields need conversion. The same record
+        // always fits itself. Otherwise try every input as usual.
+        if let Some(inputs) = inputs
+            && !matches!((inputs.get(i), member),
+                (Some(Ty::Object(given)), Ty::Object(target)) if Arc::ptr_eq(given, target))
+            && !inputs.iter().any(|ty| ty.fits_converting(member))
+        {
             continue;
         }
         if let Some(keys) = keys(row) {
@@ -270,6 +277,18 @@ pub(super) fn group<'a>(members: &'a [Ty], inputs: Option<&[Ty]>) -> Cow<'a, [Ty
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouping_checks_late_inputs_and_excludes_non_matching_records() {
+        let row = |ty| Ty::Object(Arc::new(ObjectTy::new(vec![("n".into(), ty)])));
+        let members = [row(Ty::String), row(Ty::Float), row(Ty::Bool)];
+        // First input shared, second out of position and needs
+        // conversion, third target absent despite the matching key.
+        let inputs = [members[0].clone(), Ty::None, row(Ty::Int)];
+        let result = group(&members, Some(&inputs));
+        let combined = row(Ty::written_union([Ty::String, Ty::Float]));
+        assert_eq!(result.as_ref(), [combined, members[2].clone()]);
+    }
 
     #[test]
     fn grouped_sequences_skip_only_plain_scalar_items_on_both_sides() {
