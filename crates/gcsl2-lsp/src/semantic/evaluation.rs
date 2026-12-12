@@ -93,6 +93,8 @@ fn labels(kind: EvaluationKind) -> (&'static str, &'static str) {
     match kind {
         Ordered => ("ordered", "[ordered]"),
         OrderedCallback => ("orderedCallback", "[ordered callback]"),
+        Parallel => ("parallel", "[wait for branches]"),
+        Defer => ("defer", "[on exit]"),
         ForwardedCallback => ("forwardedCallback", "[caller decides]"),
         Guard | UnitGuard | ControlGuard => ("guard", "[guard]"),
         Try { guard: true, .. } => ("guardTry", "[guard]"),

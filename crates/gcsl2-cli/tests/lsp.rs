@@ -1378,6 +1378,60 @@ fn evaluation_explanations_are_static_opt_in_and_follow_the_overlay() {
 }
 
 #[test]
+fn evaluation_explains_parallel_and_defer_without_calling_the_host() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = directory.path().join("mod.gcsl");
+    let text = "extern fn write() -> {}\ndefer write()\nresults = parallel { write(); x = 1 }\n";
+    std::fs::write(&path, text).unwrap();
+    let mut server = Server::start(directory.path());
+    server.request(
+        1,
+        "initialize",
+        json!({
+            "capabilities": {},
+            "initializationOptions": {"evaluationHints": true, "evaluationHover": true}
+        }),
+    );
+    server.notify("initialized", json!({}));
+    server.open(&path, text);
+    let request = |line, character| {
+        json!({
+            "textDocument":{"uri":uri(&path)}, "position":{"line":line,"character":character}
+        })
+    };
+    let keyword = "gcsl2/explainEvaluation";
+    let deferred = server.request(2, keyword, request(1, 2));
+    assert_eq!(deferred["steps"][0]["kind"], "defer");
+    assert_eq!(deferred["steps"][1]["kind"], "ordered");
+    let parallel = server.request(3, keyword, request(2, 12));
+    assert_eq!(parallel["steps"][0]["kind"], "parallel");
+    let hints = server.request(
+        4,
+        "textDocument/inlayHint",
+        json!({
+            "textDocument":{"uri":uri(&path)},
+            "range":{"start":{"line":1,"character":0}, "end":{"line":3,"character":0}}
+        }),
+    );
+    let labels = hints
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|hint| hint["label"].as_str())
+        .collect::<Vec<_>>();
+    assert!(labels.contains(&"[on exit]"), "{hints}");
+    assert!(labels.contains(&"[wait for branches]"), "{hints}");
+    let hover = server.request(5, "textDocument/hover", request(1, 2));
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .is_some_and(|text| text.contains("registers cleanup")),
+        "{hover}"
+    );
+    server.stop(6);
+}
+
+#[test]
 fn hover_on_a_write_shows_the_type_given_by_that_assignment() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

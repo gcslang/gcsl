@@ -353,6 +353,51 @@ fn choose(b: Bool) -> List<Int> {
 }
 
 #[test]
+fn evaluation_marks_parallel_join_and_cleanup_and_tracks_result_fields() {
+    use gcsl2::EvaluationKind::*;
+    let a = one(r#"
+extern fn finish() -> {}
+extern fn fetch() -> Int
+fn load() -> Int {
+    defer finish()
+    let results = parallel { left = fetch(); right = fetch() }
+    results.left
+}
+"#);
+    let left = a.symbol(MOD, "left = fetch", "left");
+    let used = a.symbol(MOD, "results.left", "left");
+    assert_eq!(a.analysis.definition(used), left);
+    let rules: Vec<_> = a
+        .analysis
+        .evaluations(a.file(MOD))
+        .iter()
+        .map(|rule| {
+            (
+                &a.sources.file(rule.at.file).text()[rule.at.range],
+                rule.kind,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            ("defer", Defer),
+            ("finish", Ordered),
+            ("parallel", Parallel),
+            ("fetch", Ordered),
+            ("fetch", Ordered)
+        ]
+    );
+    let at = a.find(MOD, "defer finish", "defer");
+    let kinds: Vec<_> = a
+        .analysis
+        .explain_evaluation(at.file, at.range.start())
+        .map(|step| step.kind)
+        .collect();
+    assert_eq!(kinds, [Defer, Ordered]);
+}
+
+#[test]
 fn evaluation_distinguishes_guard_statements_from_block_results() {
     use gcsl2::EvaluationKind::*;
     let a = one(r#"

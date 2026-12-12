@@ -191,6 +191,12 @@ labels next to the code. Look for `[guard]` on a
 `take`. A prefix limits the number of results you ask for. Finding that
 many matches can still take a scan of the whole input.
 
+The `[wait for branches]` hint on
+[`parallel`](~gcsl2/language/functions#independent-work-with-parallel)
+marks the point where the surrounding code waits for independent work.
+The `[on exit]` hint on [`defer`](~gcsl2/language/functions#cleanup-with-defer)
+marks cleanup that runs when the scope ends.
+
 The server checks your unsaved code without running it. It can follow
 list operations through direct calls and immutable local bindings in
 the file. It can't predict which branches you'll take, what a host

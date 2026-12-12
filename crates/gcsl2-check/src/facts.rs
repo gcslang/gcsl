@@ -480,6 +480,10 @@ pub struct EvaluationFact {
 /// the program reaches this expression.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EvaluationKind {
+    /// Independent branches join before the surrounding main line continues.
+    Parallel,
+    /// Register work for the exit of this scope.
+    Defer,
     /// A call of a function with an ordered signature.
     Ordered,
     /// A call given an ordered callback that it runs in place.
@@ -1511,6 +1515,41 @@ impl Checker<'_> {
             kind,
         };
         recorder.evaluations.insert(span, (fact, owner));
+    }
+
+    pub(crate) fn note_parallel_evaluation(&mut self, span: Span, at: Span) {
+        if let Some((recorder, owner)) = self.recording() {
+            let fact = EvaluationFact {
+                span,
+                at,
+                input: None,
+                kind: EvaluationKind::Parallel,
+            };
+            recorder.evaluations.insert(span, (fact, owner));
+        }
+    }
+
+    pub(crate) fn note_defer_evaluation(&mut self, stmt: &gcsl2_syntax::ast::ExprStmt) {
+        if self.recorder.is_none() {
+            return;
+        }
+        let Some(keyword) = stmt.syntax().first_token() else {
+            return;
+        };
+        let span = self.span(stmt.syntax());
+        let at = Span::new(span.file, keyword.text_range());
+        let input = stmt
+            .expr()
+            .map(|expr| self.span(crate::function::unparenthesized(&expr).syntax()));
+        if let Some((recorder, owner)) = self.recording() {
+            let fact = EvaluationFact {
+                span,
+                at,
+                input,
+                kind: EvaluationKind::Defer,
+            };
+            recorder.evaluations.insert(span, (fact, owner));
+        }
     }
 
     /// Record the same ordering decision that lowers this call. The

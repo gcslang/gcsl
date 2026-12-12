@@ -39,7 +39,7 @@ impl Checker<'_> {
         // units of about a kibibyte of a build without optimizations. A
         // lambda's cost is taken where its body is checked.
         let cost = match expr {
-            Expr::For(_) | Expr::While(_) => 18,
+            Expr::For(_) | Expr::While(_) | Expr::Parallel(_) => 18,
             Expr::Call(_) => 12,
             Expr::Match(_) | Expr::Construct(_) => 8,
             Expr::If(_) => 7,
@@ -150,6 +150,7 @@ impl Checker<'_> {
             Expr::Throw(expr) => self.throw_expr(expr),
             Expr::Abort(expr) => self.abort_expr(expr),
             Expr::Try(expr) => self.try_expr(expr),
+            Expr::Parallel(expr) => self.parallel_expr(expr),
             Expr::Assert(expr) => self.assert_expr(expr),
             Expr::KindedName(expr) => self.kinded_name(expr),
             Expr::KindedField(expr) => self.kinded_field(expr),

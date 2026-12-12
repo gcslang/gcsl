@@ -359,6 +359,38 @@ cases! {
 }
 
 #[test]
+fn parallel_is_contextual_and_recovers_at_the_next_declaration() {
+    use gcsl2_syntax::ast::Expr;
+    let parsed = parse_text(
+        "let parallel = true
+let previous = parallel
+{ ordinary = 3 }
+let constructed = parallel{ x = 1 }
+if parallel { parallel { x = 1; run() } }",
+    );
+    assert!(
+        parsed.diagnostics().is_empty(),
+        "{:?}",
+        parsed.diagnostics()
+    );
+    let branches = parsed
+        .syntax()
+        .descendants()
+        .filter_map(|node| match Expr::cast(node)? {
+            Expr::Parallel(branch) => Some(branch),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].keyword().unwrap().text(), "parallel");
+    assert_eq!(branches[0].block().unwrap().statements().count(), 2);
+
+    let parsed = parse_text("parallel { broken = }\nlet after = 3");
+    assert_eq!(parsed.diagnostics().len(), 1);
+    assert_eq!(parsed.syntax().children().count(), 2);
+}
+
+#[test]
 fn abort_parses_and_recovers_at_the_closing_brace() {
     let text = "fn stop() { abort }\nfn choose() { if test { abort \"why\" } else { 1 } }";
     let parsed = parse(SourceMap::new().add("input", text), text);

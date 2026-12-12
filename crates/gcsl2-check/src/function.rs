@@ -329,9 +329,11 @@ pub(crate) struct Callable {
     this: Option<This>,
     /// Whether it is a `static fn`, which has no `this`.
     static_fn: bool,
-    /// Whether it is not a callable but a `try` or its `catch`, which runs
-    /// where it is written but cannot change the bindings around it.
+    /// A `try`, `catch` or `parallel` branch can read outer bindings but
+    /// cannot change them.
     pub(crate) barrier: bool,
+    /// Result names are available for diagnostics, never for lookup.
+    pub(crate) parallel: Option<Arc<HashMap<Arc<str>, Span>>>,
     /// Whether it is a `try`'s body, whose errors its `catch` handles.
     pub(crate) catches: bool,
     /// Calls inside a `typeof` operand cannot propagate errors into this
@@ -354,6 +356,7 @@ impl Callable {
             this: None,
             static_fn: false,
             barrier: true,
+            parallel: None,
             catches,
             unevaluated: false,
             def_id: None,
@@ -1995,6 +1998,15 @@ impl Checker<'_> {
         }
     }
 
+    pub(crate) fn changed_across_parallel(&self, found: usize) -> bool {
+        self.callables
+            .iter()
+            .rev()
+            .take_while(|callable| found < callable.scope)
+            .find(|callable| !callable.in_place)
+            .is_some_and(|callable| callable.parallel.is_some())
+    }
+
     /// Whether the innermost callable that keeps code here from changing a
     /// binding found in scope `found` is a `try` or its `catch`.
     pub(crate) fn changed_across_try(&self, found: usize) -> bool {
@@ -2250,6 +2262,7 @@ impl Checker<'_> {
             this,
             static_fn: spec.static_fn,
             barrier: false,
+            parallel: None,
             catches: false,
             unevaluated: false,
             def_id: spec.def,
@@ -3337,6 +3350,13 @@ impl Checker<'_> {
             Some(value) => self.expr(value),
             None => self.empty_object(span),
         };
+        if self.callables.last().is_some_and(|c| c.parallel.is_some()) {
+            self.report(Diagnostic::error(
+                "`return` cannot leave a `parallel` branch",
+                span,
+            ));
+            return Typed::ERROR;
+        }
         if self.flow.loops.is_empty() && self.trying {
             self.report(
                 Diagnostic::error("`return` cannot leave a `try` or a `catch`", span)

@@ -256,6 +256,57 @@ fn both() -> Int {
 The code inside a lambda isn't run where the lambda is written, but where
 it is called. `typeof` never runs its operand.
 
+### Independent work with parallel
+
+Use `parallel { … }` when several operations can run together. Suppose
+your host provides `fetch` to read a file from a server. The two fetches
+can overlap. The call to `print` after the block waits for both.
+
+```gcsl
+extern fn fetch(path: String) -> String
+let files = parallel {
+    manifest = fetch("package.toml")
+    notes = fetch("README.md")
+}
+print(files.manifest)
+```
+
+Each branch gives a named result, such as `notes = fetch("README.md")`,
+or calls a function for its effect, such as `print("loading")`. A call
+without a name contributes no field. The results form one object with
+the fields in source order, whichever branch finishes first.
+
+The block is ordered. Inside a function, declare the function with `->`.
+The order of calls within one branch still matters, but you can't rely
+on the order between branches. A branch can read outer bindings and use
+local variables of its own. It can't change outer bindings, read another
+branch's result, or use `return`, `break`, or `continue` to leave the
+block. If one result depends on another, use it after the block.
+
+When a branch gives an object, its fields can still be lazy. The block
+waits for the object, even if you never read its fields. If a branch
+fails, the other unfinished branches are canceled. This can't undo
+effects that have already happened.
+
+### Cleanup with defer
+
+`defer` registers work for the end of the enclosing scope. The code below
+prints `working`, then `second`, then `first`.
+
+```gcsl
+fn work() -> {} {
+    defer print("first")
+    defer print("second")
+    print("working")
+}
+work()
+```
+
+Only statements you reach register cleanup. Each iteration of a loop
+has its own scope. Cleanup runs when you leave that scope, including
+when you leave early or an operation fails. An expression after `defer`
+can't change a binding declared outside it.
+
 ## Functions as values
 
 A function is a value: it can be held in a binding, put in a list or an

@@ -121,6 +121,14 @@ fn explain(
 ) -> (&'static str, Demand) {
     use EvaluationKind::*;
     match kind {
+        Defer => (
+            "Reaching this statement registers cleanup for when the enclosing scope exits. The most recently registered cleanup runs first.",
+            Demand::Value,
+        ),
+        Parallel => (
+            "These branches can run together. The next step waits for every branch to give a value. A failure cancels the remaining branches. Fields inside a value can still be lazy.",
+            Demand::Value,
+        ),
         Ordered => (
             "This call runs in source order when execution reaches it, even if its result is unused.",
             Demand::Value,

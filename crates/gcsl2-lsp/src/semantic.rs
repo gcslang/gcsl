@@ -223,9 +223,16 @@ impl View<'_> {
                 name().to_owned()
             };
             (label, documentation, occurrence.span)
-        } else {
-            let (span, ty) = self.analysis.type_at_offset(self.file, at)?;
+        } else if let Some((span, ty)) = self.analysis.type_at_offset(self.file, at) {
             (ty.full.to_string(), None, span)
+        } else if options.evaluation_hover {
+            // A statement such as `defer` has no type of its own, but
+            // still has an explanation at the keyword.
+            let span = self.analysis.explain_evaluation(self.file, at).next()?.at;
+            let keyword = &self.sources.file(span.file).text()[span.range];
+            (keyword.to_owned(), None, span)
+        } else {
+            return None;
         };
         let mut value = if markdown {
             let longest = label.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);

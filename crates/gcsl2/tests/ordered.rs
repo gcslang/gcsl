@@ -51,6 +51,103 @@ fn failure(text: &str) -> String {
 /// Operations for the programs here: `write` is ordered, `compile` not.
 const OPS: &str = "extern fn write(text: String) -> {}\nextern fn compile(text: String): String\n";
 
+#[test]
+fn parallel_results_are_named_in_source_order_and_keep_their_types() {
+    for (text, expected) in [
+        ("parallel {}", "{}"),
+        (
+            "fn bump(x: Int) -> Int { x + 1 }
+let x = 3
+parallel { z = bump(x); bump(7); x: Int = x * 2; a = x }",
+            "{ z = 4; x = 6; a = 3 }",
+        ),
+        (
+            "let out = parallel { answer: 42 = 42; tag = \"red\" }
+let n: 42 = out.answer
+let tag: \"red\" = out.tag
+[n, tag]",
+            "[42, \"red\"]",
+        ),
+        (
+            "let out = parallel { one = { let mut i = 0; i += 1; i }; two = parallel { x = 2 } }
+[out.one, out.two.x]",
+            "[1, 2]",
+        ),
+        (
+            "let parallel = true\nif parallel { parallel { ok = parallel } } else { {} }",
+            "{ ok = true }",
+        ),
+        (
+            "let result = parallel { row = { a = 1; b = abort \"deferred\" } }\nresult.row.a",
+            "1",
+        ),
+        (
+            "fn fail() -> Int { throw \"stopped\" }
+let result = try parallel { fail(); kept = 1 } catch { kept = 2 }
+result.kept",
+            "2",
+        ),
+    ] {
+        assert_eq!(value(text), expected, "{text}");
+    }
+}
+
+#[test]
+fn parallel_has_independent_branches_and_does_not_let_control_escape() {
+    for (text, expected) in [
+        (
+            "parallel { first = 1; next = first }",
+            "is a result of this `parallel` block",
+        ),
+        (
+            "parallel { next = first; first = 1 }",
+            "is a result of this `parallel` block",
+        ),
+        ("parallel { x = 1; x = 2 }", "the result `x`"),
+        ("parallel { wrong: Int = \"a\" }", "declared as `Int`"),
+        (
+            "fn bad(): {} { parallel {} }\nbad()",
+            "not declared ordered",
+        ),
+        (
+            "let mut x = 1\nparallel { y = { x := 2; x } }",
+            "a `parallel` branch cannot change `x`",
+        ),
+        (
+            "let mut x = 0\nparallel { y = [1].each(n => x += n) }",
+            "a `parallel` branch cannot change `x`",
+        ),
+        (
+            "fn f() -> Int { parallel { y = { return 1 } }; 0 }\nf()",
+            "`return` cannot leave a `parallel` branch",
+        ),
+        (
+            "for i in [1] { parallel { y = { break } } }",
+            "`break` cannot leave a `parallel` branch",
+        ),
+    ] {
+        let shown = failure(text);
+        assert!(shown.contains(expected), "{text}: {shown}");
+    }
+    for item in [
+        "1",
+        "let x = 1",
+        "mut x = 1",
+        "a.b = 1",
+        "x := 2",
+        "[1] = 2",
+        "...{ a = 2 }",
+        "fn calc(): Int { 1 }",
+        "defer print(1)",
+    ] {
+        let shown = failure(&format!("parallel {{ {item} }}"));
+        assert!(
+            shown.contains("a `parallel` branch must"),
+            "{item}: {shown}"
+        );
+    }
+}
+
 /// `text` after the operations.
 fn with_ops(text: &str) -> String {
     format!("{OPS}{text}")
