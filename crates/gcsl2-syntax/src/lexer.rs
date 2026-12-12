@@ -160,6 +160,56 @@ enum Mode {
     },
 }
 
+/// Whether the whole text is one identifier. Formatting names is common
+/// enough to avoid allocating a lexer stack and a token vector for each.
+pub(crate) fn is_plain(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(word_start)
+        && chars.all(word_tail)
+        && word_kind(name) == SyntaxKind::Ident
+}
+
+fn word_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+fn word_tail(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+')
+}
+
+fn word_kind(word: &str) -> SyntaxKind {
+    use SyntaxKind as K;
+    match word {
+        "true" => K::TrueKw,
+        "false" => K::FalseKw,
+        "and" => K::AndKw,
+        "or" => K::OrKw,
+        "not" => K::NotKw,
+        "let" => K::LetKw,
+        "mut" => K::MutKw,
+        "if" => K::IfKw,
+        "else" => K::ElseKw,
+        "for" => K::ForKw,
+        "in" => K::InKw,
+        "while" => K::WhileKw,
+        "match" => K::MatchKw,
+        "break" => K::BreakKw,
+        "continue" => K::ContinueKw,
+        "is" => K::IsKw,
+        "none" => K::NoneKw,
+        "fn" => K::FnKw,
+        "return" => K::ReturnKw,
+        "this" => K::ThisKw,
+        "typeof" => K::TypeofKw,
+        "try" => K::TryKw,
+        "catch" => K::CatchKw,
+        "throw" => K::ThrowKw,
+        "abort" => K::AbortKw,
+        "assert" => K::AssertKw,
+        _ => K::Ident,
+    }
+}
+
 struct Lexer<'t> {
     text: &'t str,
     pos: usize,
@@ -208,7 +258,7 @@ impl Lexer<'_> {
                 K::Whitespace
             }
             '0'..='9' => self.number(c),
-            c if c.is_ascii_alphabetic() || c == '_' => self.word(),
+            c if word_start(c) => self.word(),
             '`' => {
                 // A name in backticks runs to the closing backtick, or to the
                 // end of the line if there is none, for the parser to report.
@@ -355,36 +405,8 @@ impl Lexer<'_> {
     fn word(&mut self) -> SyntaxKind {
         use SyntaxKind as K;
         let start = self.pos - 1;
-        self.eat_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'));
-        let kind = match &self.text[start..self.pos] {
-            "true" => K::TrueKw,
-            "false" => K::FalseKw,
-            "and" => K::AndKw,
-            "or" => K::OrKw,
-            "not" => K::NotKw,
-            "let" => K::LetKw,
-            "mut" => K::MutKw,
-            "if" => K::IfKw,
-            "else" => K::ElseKw,
-            "for" => K::ForKw,
-            "in" => K::InKw,
-            "while" => K::WhileKw,
-            "match" => K::MatchKw,
-            "break" => K::BreakKw,
-            "continue" => K::ContinueKw,
-            "is" => K::IsKw,
-            "none" => K::NoneKw,
-            "fn" => K::FnKw,
-            "return" => K::ReturnKw,
-            "this" => K::ThisKw,
-            "typeof" => K::TypeofKw,
-            "try" => K::TryKw,
-            "catch" => K::CatchKw,
-            "throw" => K::ThrowKw,
-            "abort" => K::AbortKw,
-            "assert" => K::AssertKw,
-            _ => K::Ident,
-        };
+        self.eat_while(word_tail);
+        let kind = word_kind(&self.text[start..self.pos]);
         if kind == K::Ident && self.peek(0) == Some('"') {
             self.raw_next = &self.text[start..self.pos] == "r";
             return K::StringTag;

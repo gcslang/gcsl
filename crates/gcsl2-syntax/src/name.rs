@@ -10,12 +10,11 @@
 use std::borrow::Cow;
 
 use crate::SyntaxKind;
-use crate::lexer::lex;
 
 /// Whether `name` can be written without backticks: it reads as exactly one
 /// name, not as a keyword or several tokens.
 pub fn is_plain(name: &str) -> bool {
-    matches!(lex(name)[..], [token] if token.kind == SyntaxKind::Ident)
+    crate::lexer::is_plain(name)
 }
 
 /// `name` as it must be written: plainly if it can be, otherwise in
@@ -66,6 +65,24 @@ pub fn text(kind: SyntaxKind, text: &str) -> Result<&str, QuotedNameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_names_are_exactly_single_identifier_tokens() {
+        let parts = [
+            "", "a", "_", "-", "+", "1", "fn", "let", "and", "c++", "dev-2", ".", ":", "@", "`",
+            "\n", "\r", " ", "λ", "🧩", "\"", "\u{0}", "#",
+        ];
+        for a in parts {
+            for b in parts {
+                for c in parts {
+                    let name = format!("{a}{b}{c}");
+                    let tokens = crate::lexer::lex(&name);
+                    let expected = matches!(tokens[..], [token] if token.kind == SyntaxKind::Ident);
+                    assert_eq!(is_plain(&name), expected, "{name:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn names_that_need_backticks() {
