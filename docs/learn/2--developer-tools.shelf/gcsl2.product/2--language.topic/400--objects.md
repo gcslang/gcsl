@@ -186,6 +186,20 @@ same as `width` there. A lambda inside the function doesn't change what
 `this` is. `this` can only be used in a function in an object, or in a
 method in an [`impl` block](~gcsl2/language/traits-and-methods).
 
+If a local binding hides a field, the bare name reads the local binding.
+Use `this` to read the field. In a copy, the local binding keeps its
+original value even when the field changes.
+
+```gcsl
+let build = {
+    jobs = 4
+    let jobs = 1
+    fn limits() { [this.jobs, jobs] }
+}
+let large = { ...build; jobs = 8 }
+[build.limits(), large.limits()]    # [[4, 1], [8, 1]]
+```
+
 Because a copy can replace a field, a function in an object sees the
 block's fields at their widened types: in `shape`, `width` is an `Int`,
 not `3`. A field computed from others, such as `perimeter = 2 * (width +
