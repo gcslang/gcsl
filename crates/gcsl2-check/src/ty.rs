@@ -378,7 +378,42 @@ impl Head {
                 return None;
             }
         }
+        // For impl<X> Source<X> for X, the meaning of Source<T> is
+        // T itself. If T is bounded by Source<T>, following its bound
+        // would lead straight back to it. Keep the parameter's identity
+        // but use the receiver's own bound for this step. A field or
+        // list containing X guards the recursion and needs no change.
+        for var in &self.vars {
+            let given = &map[var.id()];
+            if !given.holds_var() || !exposes(&self.ty, var) {
+                continue;
+            }
+            let mut locals = HashMap::new();
+            given.any_var(|other| {
+                if exposes(given, other) && other.bound_through(owner) {
+                    let local = other.with_bound(var.bound().vars_as_any());
+                    locals.insert(other.id().clone(), Ty::Var(local));
+                }
+                false
+            });
+            if !locals.is_empty() {
+                map.insert(var.id().clone(), given.substitute(&locals));
+            }
+        }
         Some(self.ty.substitute(&map))
+    }
+}
+
+/// Whether reading the payload of an impl receiver can reach the
+/// parameter without first entering a structure.
+fn exposes(ty: &Ty, var: &TypeVar) -> bool {
+    match ty {
+        Ty::Var(other) => other.id() == var.id(),
+        Ty::Union(members) => members.iter().any(|ty| exposes(ty, var)),
+        Ty::Named(named) if !named.def.is_trait() && named.def.recursion_checked() => {
+            exposes(named.payload(), var)
+        }
+        _ => false,
     }
 }
 
@@ -894,6 +929,66 @@ impl TypeVar {
             .lock()
             .expect("a parameter's bound is never poisoned")
             .get_or_insert(bound);
+    }
+
+    pub(crate) fn with_bound(&self, bound: Ty) -> Arc<Self> {
+        let local = Self::new(self.id.clone(), self.name.clone());
+        local.set_bound(bound);
+        if self.is_spread() {
+            local.set_spread();
+        }
+        if self.is_keyed() {
+            local.set_keyed();
+        }
+        Arc::new(local)
+    }
+
+    /// Does a chain of open trait arguments lead back to this
+    /// parameter through `owner`? Keep following other parameters so
+    /// a dependency such as T: Source<U>, U: Source<Int> stays exact.
+    fn bound_through(&self, owner: &DeclId) -> bool {
+        // A blanket impl can also be reached through another trait's
+        // receiver. Follow the already declared receiver types, never
+        // a trait use whose payload we may be initialising right now.
+        fn reaches(ty: &Ty, owner: &DeclId, seen: &mut HashSet<DeclId>) -> bool {
+            match ty {
+                Ty::Named(named) => {
+                    named.def.id() == owner
+                        || (seen.insert(named.def.id().clone())
+                            && reaches(&named.def.target(), owner, seen))
+                }
+                Ty::Union(members) => members.iter().any(|ty| reaches(ty, owner, seen)),
+                _ => false,
+            }
+        }
+
+        let mut pending = vec![(self.bound(), false)];
+        let mut seen = HashSet::new();
+        while let Some((ty, through)) = pending.pop() {
+            match ty {
+                Ty::Named(ref named) if named.def.is_trait() => {
+                    let through = through || reaches(&ty, owner, &mut HashSet::new());
+                    for arg in &named.args {
+                        arg.any_var(|var| {
+                            pending.push((Ty::Var(var.clone()), through));
+                            false
+                        });
+                    }
+                }
+                Ty::Named(named) if named.def.recursion_checked() => {
+                    pending.push((named.payload().clone(), through));
+                }
+                Ty::Union(members) => {
+                    pending.extend(members.iter().cloned().map(|member| (member, through)));
+                }
+                Ty::Var(var) if through && var.id() == self.id() => return true,
+                Ty::Var(var) if seen.insert((var.id().clone(), through)) => {
+                    pending.push((var.bound(), through));
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Break a cycle discovered when the aliases in a forward bound

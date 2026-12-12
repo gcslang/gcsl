@@ -347,6 +347,62 @@ fn unguarded_parameter_bounds_stop_before_the_function_body() {
 }
 
 #[test]
+fn self_bounds_through_a_blanket_impl_keep_the_parameter_and_stop_unfolding() {
+    let source = "type Source<Item> = trait { fn identity(): Item }
+                  impl<X> Source<X> for X { fn identity(): X { this } }";
+    for declaration in [
+        "fn f<T: Source<T>>(x: T): T { x.identity() }",
+        "fn f<T: Source<T>>(x: Source<T>): T { x }",
+        "fn f<T: Source<T>>(x: T) { x == 1 }",
+        "fn f<T: Source<T>>(x: T) { match x { Int => 1; else => 2 } }",
+        "fn f<T: Source<T>>(x: T) { [x].first() }",
+        "fn f<T: Source<T>>(x: T) { if x is Int { x + 1 } else { 0 } }",
+        "fn f<T: Source<U>, U: Source<V>, V: Int>(x: T): Int { x }",
+        "fn f<T: Source<U>, U: Source<T>>(x: T) { x == 1 }",
+        "type Id<A> = A\nfn f<T: Source<Id<T>>>(x: T) { x == 1 }",
+        "type Bound<T> = Source<T>\nfn f<T: Bound<T>>(x: T) { x == 1 }",
+        "fn f<T: Source<T | Int>>(x: T) { x == 1 }",
+    ] {
+        assert_eq!(value(&format!("{source}\n{declaration}\n1")), "1");
+    }
+    for declaration in [
+        "fn f<T: Source<T>>(x: T) { x + 1 }",
+        "fn f<T: Source<T>>(x: T) { x.value }",
+        "fn f<T: Source<T>>(x: T): Int { x }",
+    ] {
+        assert!(failure(&format!("{source}\n{declaration}\n1")).contains("error:"));
+    }
+    for receiver in ["Id<X>", "X | String"] {
+        let source = format!(
+            "type Id<A> = A\ntype Source<Item> = trait {{ fn identity(): Item }}
+             impl<X> Source<X> for {receiver} {{ fn identity(): X {{ abort \"unused\" }} }}
+             fn inspect<T: Source<T>>(x: T) {{ x == 1 }}\n1"
+        );
+        assert_eq!(value(&source), "1");
+    }
+    let bounded = source.replace("impl<X>", "impl<X: Int>");
+    assert_eq!(
+        value(&format!(
+            "{bounded}\nfn f<T: Source<T>>(x: T): Int {{ x + 1 }}\n1"
+        )),
+        "1"
+    );
+    let indirect = "type Id<T> = trait { fn id(): T }
+                    impl<X> Id<X> for X { fn id(): X { this } }
+                    type Source<T> = trait { fn identity(): T }
+                    impl<X> Source<X> for Id<X> { fn identity(): X { this.id() } }
+                    fn read<T: Source<T>>(x: T) { x == 1 }
+                    1";
+    assert_eq!(value(indirect), "1");
+    assert_eq!(
+        value(&format!(
+            "{source}\nfn f<T>(x: Source<T>): T {{ x }}\nf<Int>(1)"
+        )),
+        "1"
+    );
+}
+
+#[test]
 fn checking_a_generic_argument_follows_guarded_bounds_once() {
     for shape in ["List<$>", "{ next: $? }", "Type<$>", "{ [1]: $ }"] {
         let (bound, other) = (shape.replace('$', "T"), shape.replace('$', "U"));

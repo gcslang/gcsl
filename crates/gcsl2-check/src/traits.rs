@@ -3962,15 +3962,7 @@ impl Checker<'_> {
                 // receiver. Keep the declaration unchanged for other calls.
                 let bound = var.bound();
                 if bound.holds_var() {
-                    let local = TypeVar::new(var.id().clone(), var.name.clone());
-                    local.set_bound(bound.substitute(&map));
-                    if var.is_spread() {
-                        local.set_spread();
-                    }
-                    if var.is_keyed() {
-                        local.set_keyed();
-                    }
-                    *var = Arc::new(local);
+                    *var = var.with_bound(bound.substitute(&map));
                 }
             }
             let signature = Arc::make_mut(&mut function);
