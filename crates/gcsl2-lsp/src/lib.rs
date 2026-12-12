@@ -199,6 +199,7 @@ fn serve_connection(connection: &Connection, disk: Arc<dyn Files>) -> Result<(),
         revision: 0,
         current: Arc::new(()),
         disk_revision: 0,
+        index_revision: 0,
         check_at: None,
     };
     server.run(
@@ -239,6 +240,8 @@ struct Server<'a> {
     revision: u64,
     current: Arc<()>,
     disk_revision: u64,
+    // Revision of the last change other than editing existing documents.
+    index_revision: u64,
     check_at: Option<Instant>,
 }
 
@@ -370,7 +373,13 @@ impl Server<'_> {
                     semantic_worker.finish(result?, self.revision, self.connection)?;
                 }
             }
-            search.start(self.revision, &self.paths, &self.documents, &self.current)?;
+            search.start(
+                self.revision,
+                self.index_revision,
+                &self.paths,
+                &self.documents,
+                &self.current,
+            )?;
             semantic_worker.start(
                 self.connection,
                 self.revision,
@@ -447,7 +456,7 @@ impl Server<'_> {
                         .changed(document.version, change.content_changes, self.encoding)
                         .ok_or("document change falls outside the open text")?;
                     Arc::make_mut(&mut self.documents).insert(path, updated);
-                    self.schedule();
+                    self.schedule_edit();
                 }
             }
             "textDocument/didClose" => {
@@ -524,6 +533,11 @@ impl Server<'_> {
     }
 
     fn schedule(&mut self) {
+        self.schedule_edit();
+        self.index_revision = self.revision;
+    }
+
+    fn schedule_edit(&mut self) {
         self.revision += 1;
         self.current = Arc::new(());
         self.check_at = Some(Instant::now() + EDIT_PAUSE);

@@ -36,6 +36,74 @@ impl Files for SlowDisk {
 }
 
 #[test]
+fn watched_symbol_search_refreshes_only_edited_documents_in_file_order() {
+    let (reading, reads) = bounded(16);
+    let (release, resume) = bounded(0);
+    drop(release);
+    let disk = SlowDisk {
+        files: MemoryHost::new()
+            .with_file("/m/mod.gcsl", "")
+            .with_file("/m/other.gcsl", "item_first = 1")
+            .with_file("/m/z.gcsl", "item_last = 2"),
+        reading,
+        resume,
+    };
+    let mut search = search::Search::new(Arc::new(disk), Encoding::Utf16).unwrap();
+    search.watching = true;
+    let (server, client) = Connection::memory();
+    let current = Arc::new(());
+    let mut query = |revision, index_revision, a: &str, b: &str| {
+        let docs: BTreeMap<_, _> = [("p", a), ("t", b)]
+            .into_iter()
+            .map(|(name, text)| {
+                let path = PathBuf::from(format!("/m/{name}.gcsl"));
+                let uri = source::file_uri(&path).unwrap();
+                (path, Document::new(uri, text.into(), revision as i32))
+            })
+            .collect();
+        let paths = docs.keys().cloned().collect();
+        let request = Request::new(
+            (revision as i32).into(),
+            "workspace/symbol".into(),
+            json!({"query":"item"}),
+        );
+        assert!(search.request(request, revision).is_none());
+        search
+            .start(revision, index_revision, &paths, &Arc::new(docs), &current)
+            .unwrap();
+        let result = search.completed.recv_timeout(TIMEOUT).unwrap();
+        search.finish(result, revision, &server).unwrap();
+        let Message::Response(response) = client.receiver.recv_timeout(TIMEOUT).unwrap() else {
+            panic!("expected workspace symbol response");
+        };
+        response
+            .response_result
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        query(1, 1, "", "item_b = 2"),
+        ["item_first", "item_b", "item_last"]
+    );
+    assert_eq!(reads.try_iter().count(), 1);
+    assert_eq!(
+        query(3, 1, "item_a = 3", ""),
+        ["item_first", "item_a", "item_last"]
+    );
+    assert_eq!(reads.try_iter().count(), 0);
+    // A save followed by another edit before the next search.
+    assert_eq!(
+        query(5, 4, "item_a = 3", "item_c = 4"),
+        ["item_first", "item_a", "item_c", "item_last"]
+    );
+    assert_eq!(reads.try_iter().count(), 1);
+}
+
+#[test]
 fn a_quick_fix_request_rechecks_each_closed_source_once_even_on_mismatch() {
     use crate::analysis::{Fix, FixFile, Report};
 

@@ -1,7 +1,7 @@
 //! On-demand symbol indexing of the programs opened in this LSP session.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -20,7 +20,64 @@ struct Entry {
     symbol: SymbolInformation,
 }
 
-type Index = Vec<Entry>;
+// Keep each open document in its original position, even when it has
+// no declarations. Consecutive disk files share a single list.
+struct Part {
+    open: Option<(PathBuf, i32)>,
+    entries: Vec<Entry>,
+}
+
+#[derive(Default)]
+struct Index {
+    parts: Vec<Part>,
+}
+
+fn entries(symbols: Vec<SymbolInformation>) -> impl Iterator<Item = Entry> {
+    symbols.into_iter().map(|symbol| Entry {
+        name: symbol.name.to_lowercase(),
+        symbol,
+    })
+}
+
+impl Index {
+    fn push(&mut self, path: &Path, open: Option<&Document>, symbols: Vec<SymbolInformation>) {
+        if open.is_none()
+            && let Some(previous) = self.parts.last_mut()
+            && previous.open.is_none()
+        {
+            previous.entries.extend(entries(symbols));
+        } else {
+            self.parts.push(Part {
+                open: open.map(|document| (path.to_owned(), document.version)),
+                entries: entries(symbols).collect(),
+            });
+        }
+    }
+
+    /// A document edit cannot change which paths belong to a module.
+    /// Workspace symbols depend only on the syntax of their own file.
+    fn refresh(&mut self, job: &Job, encoding: Encoding) {
+        for part in &mut self.parts {
+            let Some((path, version)) = &mut part.open else {
+                continue;
+            };
+            if job.current.strong_count() == 0 {
+                break;
+            }
+            let document = &job.documents[path.as_path()];
+            if *version != document.version {
+                part.entries = entries(syntax::workspace_symbols(
+                    &document.syntax(),
+                    &document.text,
+                    &document.uri,
+                    encoding,
+                ))
+                .collect();
+                *version = document.version;
+            }
+        }
+    }
+}
 
 pub(crate) struct Completed {
     revision: u64,
@@ -28,7 +85,7 @@ pub(crate) struct Completed {
 }
 
 pub(crate) struct Search {
-    jobs: Sender<Job>,
+    jobs: Sender<(Job, Option<Index>)>,
     pub(crate) completed: Receiver<Completed>,
     pending: BTreeMap<RequestId, String>,
     busy: bool,
@@ -38,15 +95,21 @@ pub(crate) struct Search {
 
 impl Search {
     pub(crate) fn new(disk: Arc<dyn Files>, encoding: Encoding) -> Result<Self, Failure> {
-        let (jobs, work) = bounded::<Job>(1);
+        let (jobs, work) = bounded::<(Job, Option<Index>)>(1);
         let (answers, completed) = bounded(1);
         std::thread::Builder::new()
             .name("gcsl2-symbols".into())
             .spawn(move || {
-                for job in work {
+                for (job, previous) in work {
                     let result = Completed {
                         revision: job.revision,
-                        index: protect(|| collect(disk.clone(), job, encoding)),
+                        index: protect(|| match previous {
+                            Some(mut index) => {
+                                index.refresh(&job, encoding);
+                                index
+                            }
+                            None => collect(disk.clone(), job, encoding),
+                        }),
                     };
                     if answers.send(result).is_err() {
                         break;
@@ -98,6 +161,7 @@ impl Search {
     pub(crate) fn start(
         &mut self,
         revision: u64,
+        index_revision: u64,
         paths: &BTreeSet<PathBuf>,
         documents: &Documents,
         current: &Arc<()>,
@@ -113,13 +177,23 @@ impl Search {
             self.index = None;
         }
         if !self.busy && !self.pending.is_empty() {
+            // Only watched programs retain an index. Opening, closing,
+            // saving and changes on disk all advance index_revision.
+            let previous = self
+                .index
+                .take()
+                .filter(|old| self.watching && old.revision >= index_revision)
+                .and_then(|old| old.index);
             self.jobs
-                .send(Job {
-                    revision,
-                    paths: paths.clone(),
-                    documents: documents.clone(),
-                    current: Arc::downgrade(current),
-                })
+                .send((
+                    Job {
+                        revision,
+                        paths: paths.clone(),
+                        documents: documents.clone(),
+                        current: Arc::downgrade(current),
+                    },
+                    previous,
+                ))
                 .map_err(|_| "symbol index stopped")?;
             self.busy = true;
         }
@@ -156,7 +230,7 @@ impl Search {
 fn collect(disk: Arc<dyn Files>, job: Job, encoding: Encoding) -> Index {
     let mut session = session(disk.clone(), &job.documents);
     let mut modules = BTreeSet::new();
-    let mut symbols = Vec::new();
+    let mut index = Index::default();
     for path in job.paths {
         if job.current.strong_count() == 0 {
             break;
@@ -174,56 +248,51 @@ fn collect(disk: Arc<dyn Files>, job: Job, encoding: Encoding) -> Index {
                     if job.current.strong_count() == 0 {
                         break;
                     }
-                    let Some(uri) = job
-                        .documents
-                        .get(&file.path)
+                    let open = job.documents.get(&file.path);
+                    let Some(uri) = open
                         .map(|open| open.uri.clone())
                         .or_else(|| file_uri(&file.path))
                     else {
                         continue;
                     };
-                    symbols.extend(syntax::workspace_symbols(
-                        &file.parse.syntax(),
-                        sources.file(file.file).text(),
-                        &uri,
-                        encoding,
-                    ));
+                    index.push(
+                        &file.path,
+                        open,
+                        syntax::workspace_symbols(
+                            &file.parse.syntax(),
+                            sources.file(file.file).text(),
+                            &uri,
+                            encoding,
+                        ),
+                    );
                 }
             }
             Ok(Target::Alone { .. }) => {
                 if let Some(open) = job.documents.get(&path) {
-                    symbols.extend(syntax::workspace_symbols(
-                        &open.syntax(),
-                        &open.text,
-                        &open.uri,
-                        encoding,
-                    ));
+                    index.push(
+                        &path,
+                        Some(open),
+                        syntax::workspace_symbols(&open.syntax(), &open.text, &open.uri, encoding),
+                    );
                 } else if let (Some(uri), Ok(text)) = (file_uri(&path), disk.read_file(&path)) {
                     let file = Document::new(uri, text, 0);
-                    symbols.extend(syntax::workspace_symbols(
-                        &file.syntax(),
-                        &file.text,
-                        &file.uri,
-                        encoding,
-                    ));
+                    index.push(
+                        &path,
+                        None,
+                        syntax::workspace_symbols(&file.syntax(), &file.text, &file.uri, encoding),
+                    );
                 }
             }
             Err(_) => {}
         }
     }
-    symbols
-        .into_iter()
-        .map(|symbol| Entry {
-            name: symbol.name.to_lowercase(),
-            symbol,
-        })
-        .collect()
+    index
 }
 
 fn answer(id: RequestId, index: &Index, query: &str) -> Response {
     let query = query.trim().to_lowercase();
     let mut matches = [Vec::new(), Vec::new(), Vec::new()];
-    for entry in index {
+    for entry in index.parts.iter().flat_map(|part| &part.entries) {
         let rank = if entry.name == query {
             0
         } else if entry.name.starts_with(&query) {
