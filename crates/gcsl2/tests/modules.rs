@@ -84,6 +84,27 @@ fn value(files: &[(&str, &str)], path: &str) -> String {
 }
 
 #[test]
+fn a_lambda_probe_can_be_the_first_reader_of_an_import() {
+    // Inferring the parameter checks the lambda twice. Exercise both a
+    // whole unit and a cycle whose statements are answered separately.
+    for lib in [
+        "limit = 30",
+        "import other\nlimit = 30\nanswer = other.base",
+    ] {
+        let files = [
+            ("/proj/mod.gcsl", ""),
+            ("/proj/lib/a.gcsl", lib),
+            ("/proj/other/a.gcsl", "import lib\nbase = lib.limit"),
+            (
+                "/proj/main.gcsl",
+                "import limit from lib\nfn f(): Int { let add = (x) => x + limit; add(12) }\nf()",
+            ),
+        ];
+        assert_eq!(value(&files, "/proj/main.gcsl"), "42");
+    }
+}
+
+#[test]
 fn a_static_initializer_can_read_a_field_in_another_file_of_its_unit() {
     let files = [
         ("/proj/mod.gcsl", ""),

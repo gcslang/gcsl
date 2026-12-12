@@ -517,7 +517,22 @@ struct SplitSyntax {
 /// What the unit log records, to undo when checking on trial is undone.
 pub(crate) enum Logged {
     /// A unit was begun, and had this scope before.
-    Begun(UnitId, Box<Scope>),
+    Begun(UnitId, Scope),
+    /// A separately checked answer replaced a scope or added a statement.
+    Taken {
+        unit: UnitId,
+        scope: Scope,
+        root: gcsl2_runtime::ir::BodyId,
+        exports: usize,
+        statement: Option<usize>,
+        first: bool,
+    },
+    /// A binding declared before checking acquired a value from an answer.
+    Replaced(BindingId, Box<BindingInfo>),
+    /// First marked as belonging to another computation.
+    Imported(BindingId),
+    /// A discarded global's index can be reused for a different kind of link.
+    External(gcsl2_runtime::ir::GlobalId),
     /// A unit's object was made.
     Made(UnitId),
 }
@@ -1123,6 +1138,7 @@ impl Checker<'_> {
                     return;
                 }
             };
+            self.begin_answer(id, None);
             self.units[id.index()].progress = Progress::Checking;
             self.units[id.index()].root = gcsl2_runtime::ir::BodyId::ROOT;
             let suspended = self.suspend(id);
@@ -1167,14 +1183,8 @@ impl Checker<'_> {
         // So that checking it on trial, as part of a loop's body, can be
         // undone.
         if self.trials.active() {
-            let scope = match self.unit_stack.iter().position(|unit| *unit == id) {
-                Some(at) => self.scopes.scopes[CHAIN_START + at].clone(),
-                None => self.units[id.index()]
-                    .scope
-                    .clone()
-                    .expect("a unit's scope is kept while it is not on the stack"),
-            };
-            self.trials.units.push(Logged::Begun(id, Box::new(scope)));
+            let scope = self.unit_scope(id).clone();
+            self.trials.units.push(Logged::Begun(id, scope));
         }
         let suspended = self.suspend(id);
         let entered = self.enter_chain(id);
@@ -1272,7 +1282,7 @@ impl Checker<'_> {
                 slots.insert(slot, *at);
                 continue;
             }
-            let global = self.builder.external_global();
+            let global = self.external_global();
             self.linked_units.insert(global, (Arc::clone(answer), slot));
             let node = self.add(gcsl2_runtime::ir::NodeKind::Global(global), span);
             self.builder.set_fails(node, fails);
@@ -1298,7 +1308,7 @@ impl Checker<'_> {
                 info.read |= before.read;
                 info.assigned |= before.assigned;
                 info.current.read |= before.current.read;
-                self.scopes.bindings[old.0] = info;
+                self.replace_binding(*old, info);
                 continue;
             }
             made.insert(*old, BindingId(self.scopes.bindings.len()));
@@ -1403,9 +1413,6 @@ impl Checker<'_> {
         answer: &Arc<crate::CheckedUnit>,
         added: bool,
     ) {
-        if self.answering_unit != Some(id) {
-            self.taken_units.insert(id);
-        }
         let span = self.unit_span(id);
         let none = self.add(
             gcsl2_runtime::ir::NodeKind::Const(gcsl2_runtime::Value::None),
@@ -1429,7 +1436,7 @@ impl Checker<'_> {
             let mut info = info.clone();
             info.current.slot = match (info.current.slot, named.get(old)) {
                 (Some(at), Some((name, private))) if !self.imported.contains_key(old) => {
-                    let global = self.builder.external_global();
+                    let global = self.external_global();
                     self.linked_fields.insert(
                         global,
                         crate::Link::Field {
@@ -1454,13 +1461,13 @@ impl Checker<'_> {
             info.current.seq = self.next_seq;
             self.next_seq += 1;
             if old.0 < threshold {
-                self.scopes.bindings[old.0] = info;
-                self.taken_bindings.insert(*old);
+                self.replace_binding(*old, info);
+                self.mark_imported(*old);
                 continue;
             }
             let new = BindingId(self.scopes.bindings.len());
             made.insert(*old, new);
-            self.taken_bindings.insert(new);
+            self.mark_imported(new);
             self.scopes.bindings.push(info);
         }
         let binding = |old: BindingId| {
@@ -1514,6 +1521,7 @@ impl Checker<'_> {
             }
             _ => return false,
         };
+        self.begin_answer(id, Some(at));
         self.split_taken.insert((id, at));
         self.units[id.index()].root = gcsl2_runtime::ir::BodyId::ROOT;
         let suspended = self.suspend(id);
@@ -2499,6 +2507,54 @@ impl Checker<'_> {
         })
     }
 
+    /// A split unit can already have fields from statements taken before
+    /// the trial. Keep that scope and the prefix of exports they supplied.
+    /// The choice to split is a property of the answer and stays cached.
+    fn begin_answer(&mut self, unit: UnitId, statement: Option<usize>) {
+        let first = self.answering_unit != Some(unit) && self.taken_units.insert(unit);
+        if self.trials.active() {
+            let state = &self.units[unit.index()];
+            self.trials.units.push(Logged::Taken {
+                unit,
+                scope: self.unit_scope(unit).clone(),
+                root: state.root,
+                exports: state.exports.len(),
+                statement,
+                first,
+            });
+        }
+    }
+
+    fn replace_binding(&mut self, id: BindingId, info: BindingInfo) {
+        let previous = std::mem::replace(&mut self.scopes.bindings[id.0], info);
+        if self.trials.active() {
+            self.trials
+                .units
+                .push(Logged::Replaced(id, Box::new(previous)));
+        }
+    }
+
+    fn mark_imported(&mut self, id: BindingId) {
+        if self.taken_bindings.insert(id) && self.trials.active() {
+            self.trials.units.push(Logged::Imported(id));
+        }
+    }
+
+    pub(crate) fn external_global(&mut self) -> gcsl2_runtime::ir::GlobalId {
+        let global = self.builder.external_global();
+        if self.trials.active() {
+            self.trials.units.push(Logged::External(global));
+        }
+        global
+    }
+
+    fn restore_scope(&mut self, id: UnitId, scope: Scope) {
+        match self.unit_stack.iter().position(|unit| *unit == id) {
+            Some(at) => self.scopes.scopes[CHAIN_START + at] = scope,
+            None => self.units[id.index()].scope = Some(scope),
+        }
+    }
+
     /// Undoes the checking of units begun since the unit log was `len`
     /// long: they were checked on trial.
     pub(crate) fn restore_units(&mut self, len: usize) {
@@ -2508,7 +2564,43 @@ impl Checker<'_> {
                     self.units[id.index()].object = None;
                     continue;
                 }
-                Logged::Begun(id, scope) => (id, *scope),
+                Logged::External(global) => {
+                    self.linked.remove(&global);
+                    self.linked_units.remove(&global);
+                    self.linked_fields.remove(&global);
+                    continue;
+                }
+                Logged::Imported(id) => {
+                    self.taken_bindings.remove(&id);
+                    continue;
+                }
+                Logged::Replaced(id, info) => {
+                    self.scopes.bindings[id.0] = *info;
+                    continue;
+                }
+                Logged::Taken {
+                    unit,
+                    scope,
+                    root,
+                    exports,
+                    statement,
+                    first,
+                } => {
+                    let state = &mut self.units[unit.index()];
+                    state.root = root;
+                    state.exports.truncate(exports);
+                    if let Some(at) = statement {
+                        self.split_taken.remove(&(unit, at));
+                    } else {
+                        state.progress = Progress::Unchecked;
+                    }
+                    if first {
+                        self.taken_units.remove(&unit);
+                    }
+                    self.restore_scope(unit, scope);
+                    continue;
+                }
+                Logged::Begun(id, scope) => (id, scope),
             };
             self.checking.retain(|unit| *unit != id);
             let state = &mut self.units[id.index()];
@@ -2516,10 +2608,7 @@ impl Checker<'_> {
             state.object = None;
             state.guards.clear();
             state.exports.clear();
-            match self.unit_stack.iter().position(|unit| *unit == id) {
-                Some(at) => self.scopes.scopes[CHAIN_START + at] = scope,
-                None => self.units[id.index()].scope = Some(scope),
-            }
+            self.restore_scope(id, scope);
             let files: Vec<FileId> = self
                 .modules
                 .unit(id)

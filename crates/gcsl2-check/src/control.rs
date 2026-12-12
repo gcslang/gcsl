@@ -469,6 +469,8 @@ pub(crate) struct Checkpoint {
     too_deep: bool,
     /// How many units had been begun.
     units: usize,
+    /// Field links read from answers before this trial.
+    pending_fields: usize,
     /// How many steps the code being checked had gathered.
     steps: usize,
 }
@@ -1400,6 +1402,7 @@ impl Checker<'_> {
             clashes: self.reported_clashes.len(),
             too_deep: self.too_deep,
             units: self.trials.units.len(),
+            pending_fields: self.pending_fields.len(),
             steps: self.steps_gathered(),
         }
     }
@@ -1422,12 +1425,15 @@ impl Checker<'_> {
     pub(crate) fn restore(&mut self, checkpoint: Checkpoint) {
         // Units checked on trial are checked again when next needed.
         self.restore_units(checkpoint.units);
+        self.pending_fields.truncate(checkpoint.pending_fields);
         self.builder.restore(checkpoint.builder);
         self.forget_diagnostics(checkpoint.diagnostics);
-        self.scopes.bindings.truncate(checkpoint.bindings);
         if !self.constants.is_empty() {
-            self.constants.retain(|id, _| id.0 < checkpoint.bindings);
+            for index in checkpoint.bindings..self.scopes.bindings.len() {
+                self.constants.remove(&BindingId(index));
+            }
         }
+        self.scopes.bindings.truncate(checkpoint.bindings);
         self.imported
             .forget_from(&crate::block::BindingId(checkpoint.bindings));
         self.scopes.restore_warned(checkpoint.warned);

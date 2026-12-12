@@ -131,7 +131,7 @@ impl Checker<'_> {
     fn install_answer(&mut self, id: DefId, answer: &Arc<CheckedDefinition>) {
         let state = match &answer.result {
             Ok(ty) => {
-                let global = self.builder.external_global();
+                let global = self.external_global();
                 self.linked.insert(global, (id, answer.clone()));
                 DefState::Checked {
                     body: DefBody::Answered(global),
