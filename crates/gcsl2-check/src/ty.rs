@@ -3817,6 +3817,16 @@ mod tests {
     }
 
     #[test]
+    fn the_display_budget_keeps_all_literal_alternatives() {
+        let ty = Ty::written_union((0..2048).map(int));
+        let expected = (0..2048)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert_eq!(ty.to_string(), expected);
+    }
+
+    #[test]
     fn a_union_of_many_literals_is_quick() {
         let members: Vec<Ty> = (0..20_000).map(|n| string(&format!("item {n}"))).collect();
         let start = std::time::Instant::now();
