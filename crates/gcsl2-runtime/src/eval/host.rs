@@ -218,7 +218,7 @@ impl Machine<'_> {
             // ordered, it can run ahead of it.
             RawAnswer::Pending(pending) => {
                 if let Some(order) = order {
-                    line.pending(order.number);
+                    line.pending(order.number, call);
                     pending.settle().watch(Arc::downgrade(&line), order.number);
                 }
                 if !pending.is_settled() {

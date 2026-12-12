@@ -819,6 +819,34 @@ fn a_late_error_reports_the_files_overtaken_calls_once() {
 }
 
 #[test]
+fn an_earlier_failure_overtakes_a_later_failure_but_not_recovery_work() {
+    let pending = Arc::new(Mutex::new(Vec::new()));
+    let answer = pending.clone();
+    let mut bindings = Bindings::new();
+    bindings.operation("test:write", move |call: &OperationCall<'_>| {
+        let (pending, fulfil) = call.pending();
+        answer.lock().unwrap().push((call.id(), fulfil));
+        Answer::Pending(pending)
+    });
+    let text = "extern fn write() -> {} throws Error::Message\ntry { write(); write() } catch {}\nwrite()\n1";
+    let p = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let mut request = p.test_request(Want::Look(p.root()));
+    assert_eq!(waiting(&mut request).len(), 2);
+    let (later, second) = pending.lock().unwrap().pop().unwrap();
+    let (_, first) = pending.lock().unwrap().pop().unwrap();
+    second.error(message_error(&p));
+    first.error(message_error(&p));
+    let demands = waiting(&mut request);
+    let (after, third) = pending.lock().unwrap().pop().unwrap();
+    assert_eq!(demands.len(), 1);
+    assert_eq!(demands[0].call, after);
+    assert_eq!(request.overtaken(), [later]);
+    third.value(Value::object(std::iter::empty::<(&str, Value)>()));
+    assert_eq!(integer(&finished(&mut request).unwrap()), 1);
+    assert!(request.overtaken().is_empty());
+}
+
+#[test]
 fn a_late_handle_that_fails_reports_overtaken_calls() {
     let pending = Arc::new(Mutex::new(None));
     let answer = pending.clone();
@@ -1302,6 +1330,10 @@ fn earlier_host_cases_agree_across_eight_request_threads() {
         (
             stringify!(a_late_error_reports_the_files_overtaken_calls_once),
             a_late_error_reports_the_files_overtaken_calls_once,
+        ),
+        (
+            stringify!(an_earlier_failure_overtakes_a_later_failure_but_not_recovery_work),
+            an_earlier_failure_overtakes_a_later_failure_but_not_recovery_work,
         ),
         (
             stringify!(a_host_can_give_a_handle_after_a_stop),

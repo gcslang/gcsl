@@ -509,7 +509,6 @@ pub struct LineId(u64);
 #[derive(Debug)]
 pub(crate) struct Line {
     id: LineId,
-    next: AtomicU64,
     steps: Steps,
     record: Mutex<Record>,
 }
@@ -517,13 +516,16 @@ pub(crate) struct Line {
 /// What a line knows of the calls issued on it.
 #[derive(Debug, Default)]
 struct Record {
+    /// Assigned under the same lock as `issued`, so the entries are in
+    /// increasing order even when several requests share the entry line.
+    next: u64,
     /// The numbers of the calls answered with a pending result that was
     /// not yet received.
-    pending: Vec<u64>,
-    /// Those of them that a host gave a failure, an error or a
-    /// [`Given::Failure`], which overtakes every call issued after it
-    /// until it is received.
-    failed: Vec<u64>,
+    pending: HashSet<u64>,
+    /// The first outstanding failure. An earlier failure overtakes a
+    /// later one even if the host has already supplied the later answer.
+    /// Once received, no later failure can affect recovery work.
+    failed: Option<u64>,
     /// The calls issued while one was pending, by number.
     issued: Vec<(u64, CallId)>,
     /// The calls found overtaken and not yet told.
@@ -537,22 +539,15 @@ impl Record {
     /// overtaken: none of them will be answered by a host that keeps the
     /// order, so none is still pending.
     fn overtake_after(&mut self, number: u64) {
-        let Record {
-            pending,
-            issued,
-            overtaken,
-            overtook,
-            ..
-        } = self;
-        issued.retain(|&(after, call)| {
-            if after <= number {
-                return true;
-            }
-            overtaken.push(call);
-            overtook.insert(call);
-            pending.retain(|pending| *pending != after);
-            false
-        });
+        if self.failed.is_some_and(|failed| failed > number) {
+            self.failed = None;
+        }
+        let first = self.issued.partition_point(|&(n, _)| n <= number);
+        for (after, call) in self.issued.drain(first..) {
+            self.overtaken.push(call);
+            self.overtook.insert(call);
+            self.pending.remove(&after);
+        }
     }
 }
 
@@ -562,7 +557,6 @@ impl Line {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Arc::new(Self {
             id: LineId(NEXT.fetch_add(1, Ordering::Relaxed)),
-            next: AtomicU64::new(0),
             steps: Steps::default(),
             record: Mutex::new(Record::default()),
         })
@@ -572,9 +566,10 @@ impl Line {
     /// at once if a call before it was given a failure that is not yet
     /// received.
     pub(crate) fn next(&self, call: CallId) -> Order {
-        let number = self.next.fetch_add(1, Ordering::Relaxed);
         let mut record = self.record();
-        if !record.failed.is_empty() {
+        let number = record.next;
+        record.next = number.wrapping_add(1);
+        if record.failed.is_some() {
             record.overtaken.push(call);
             record.overtook.insert(call);
         } else if !record.pending.is_empty() {
@@ -587,8 +582,13 @@ impl Line {
     }
 
     /// Records that the call `number` was answered with a pending result.
-    pub(crate) fn pending(&self, number: u64) {
-        self.record().pending.push(number);
+    pub(crate) fn pending(&self, number: u64, call: CallId) {
+        let mut record = self.record();
+        // An earlier failure may have overtaken this call while its
+        // callback was running. Its result will never be needed.
+        if !record.overtook.contains(&call) {
+            record.pending.insert(number);
+        }
     }
 
     /// Whether a call on it is answered with a pending result that was not
@@ -603,11 +603,11 @@ impl Line {
     /// host that keeps the order knows it now, and performs none of them.
     pub(crate) fn given_failure(&self, number: u64) {
         let mut record = self.record();
-        if !record.pending.contains(&number) || record.failed.contains(&number) {
+        if !record.pending.contains(&number) || record.failed.is_some_and(|n| n <= number) {
             return;
         }
-        record.failed.push(number);
         record.overtake_after(number);
+        record.failed = Some(number);
     }
 
     /// Records that the pending result of the call `number` was received,
@@ -615,11 +615,12 @@ impl Line {
     /// now was overtaken.
     pub(crate) fn received(&self, number: u64, failed: bool) {
         let mut record = self.record();
-        let Some(at) = record.pending.iter().position(|pending| *pending == number) else {
+        if !record.pending.remove(&number) {
             return;
-        };
-        record.pending.remove(at);
-        record.failed.retain(|given| *given != number);
+        }
+        if record.failed == Some(number) {
+            record.failed = None;
+        }
         if failed {
             record.overtake_after(number);
         }
@@ -674,6 +675,23 @@ pub(crate) mod tests {
     use crate::run::{Run, RunStop};
     use crate::types::{RtImplicit, RtType};
     use crate::value::MarkId;
+
+    #[test]
+    fn a_callback_overtaken_before_it_returns_cannot_reopen_its_wait() {
+        let line = Line::new();
+        let earlier = CallId::new();
+        let first = line.next(earlier).number;
+        line.pending(first, earlier);
+        let later = CallId::new();
+        let second = line.next(later).number;
+        line.given_failure(first);
+        line.pending(second, later);
+        line.received(first, true);
+        line.given_failure(second);
+        assert!(!line.has_pending());
+        line.next(CallId::new());
+        assert_eq!(line.overtaken(), [later]);
+    }
 
     /// The place `at` in a file of the tests.
     pub(crate) fn place(at: u32) -> Span {

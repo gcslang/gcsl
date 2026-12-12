@@ -177,6 +177,11 @@ their answers can still fail the request.
 arrives. Dropping the request leaves shared work available to other
 requests.
 
+When several answers are ready, give them together before running the
+request again. Each stop reports all the calls the request still needs.
+Don't wait for a whole batch to finish before resuming, since some work
+may depend on the request making progress.
+
 A handle keeps its program alive. A binding that keeps a handle of its
 own program, such as a closure that captures one, keeps the program, and
 so the binding, alive for good. Keep such a handle outside the bindings,
@@ -194,6 +199,8 @@ calls. Once you give a call an error or a failure, run the request
 again. If it was waiting for a call that the failure overtook, it goes
 on from the failed call instead, as the program would have, so it never
 waits for a call you skip.
+Once a `catch` handles the failure, calls issued during recovery can run
+even if the host already reported another failure for an overtaken call.
 
 ## Run a callable from the host
 
