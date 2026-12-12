@@ -28,6 +28,7 @@
 //! comes round, and comparing two of its uses that differ does not end:
 //! this is open (PEI-1840).
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -194,62 +195,88 @@ pub enum TypeDefKind {
     Extern(MarkId),
 }
 
+#[derive(Clone, Copy)]
+enum Rewrite<'a> {
+    Substitute(&'a [RtType]),
+    Retable(&'a [u32]),
+}
+
+impl Rewrite<'_> {
+    fn index(self, old: u32) -> u32 {
+        match self {
+            Self::Substitute(_) => old,
+            Self::Retable(types) => types[old as usize],
+        }
+    }
+}
+
+// The input graph stays borrowed and unchanged throughout each walk.
+// Index branching nodes only once the walk outgrows a small signature.
+// Crucially, a type inferred from repeated references can have far more
+// paths than nodes, even when it contains no recursive declarations.
+#[derive(Default)]
+struct Copies {
+    visits: usize,
+    done: HashMap<Branch, RtType>,
+}
+
+// Key the allocation, not the slot referring to it. Otherwise each
+// repeated substitution could double the number of copies of a child.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Branch {
+    Tuple(*const [RtType]),
+    Union(*const [RtType]),
+    Object(*const RtObject),
+    Callable(*const RtCallable),
+    Named(*const RtNamed),
+}
+
+#[derive(Default)]
+struct Comparisons {
+    visits: usize,
+    seen: HashSet<(*const RtType, *const RtType)>,
+}
+
 impl RtType {
     /// The type with each parameter replaced by the type `args` gives it.
     pub fn substitute(&self, args: &[RtType]) -> RtType {
         if args.is_empty() {
             return self.clone();
         }
-        let each = |ty: &RtType| ty.substitute(args);
-        match self {
-            RtType::Param(index) => args.get(*index as usize).cloned().unwrap_or(RtType::Any),
-            RtType::List(element) => RtType::List(Arc::new(each(element))),
-            RtType::StringMap(element) => RtType::StringMap(Arc::new(each(element))),
-            RtType::Tuple(items) => RtType::Tuple(items.iter().map(each).collect()),
-            RtType::Union(members) => RtType::Union(members.iter().map(each).collect()),
-            RtType::Callable(callable) => RtType::Callable(Arc::new(RtCallable {
-                shape: callable.shape.clone(),
-                params: callable.params.iter().map(each).collect(),
-                result: each(&callable.result),
-                written: callable.written.clone(),
-            })),
-            RtType::Implicit(member) => RtType::Implicit(Arc::new(RtImplicit {
-                payload: each(&member.payload),
-                ..(**member).clone()
-            })),
-            RtType::Object(object) => RtType::Object(Arc::new(RtObject {
-                fields: object
-                    .fields
-                    .iter()
-                    .map(|(key, written, ty)| (key.clone(), written.clone(), each(ty)))
-                    .collect(),
-                rests: object
-                    .rests
-                    .iter()
-                    .map(|(key, ty)| (each(key), each(ty)))
-                    .collect(),
-            })),
-            RtType::Named(named) => RtType::Named(Arc::new(RtNamed {
-                def: named.def,
-                name: named.name.clone(),
-                args: named.args.iter().map(each).collect(),
-            })),
-            RtType::Type(inner) => RtType::Type(Arc::new(each(inner))),
-            RtType::Exact(inner) => RtType::Exact(Arc::new(each(inner))),
-            other => other.clone(),
-        }
+        self.rewrite(Rewrite::Substitute(args), &mut Copies::default())
     }
 
-    /// The type with each type declaration it refers to, by its place in a
-    /// fragment's table, given the place `types` gives for it: see
-    /// [`crate::ir::Fragment::retabled`].
+    /// Remap type declarations when moving a fragment to another table.
+    /// See [`crate::ir::Fragment::retabled`].
     pub(crate) fn retabled(&self, types: &[u32]) -> RtType {
-        let each = |ty: &RtType| ty.retabled(types);
-        match self {
+        self.rewrite(Rewrite::Retable(types), &mut Copies::default())
+    }
+
+    fn branch(&self) -> Option<Branch> {
+        Some(match self {
+            Self::Tuple(items) => Branch::Tuple(Arc::as_ptr(items)),
+            Self::Union(items) => Branch::Union(Arc::as_ptr(items)),
+            Self::Object(object) => Branch::Object(Arc::as_ptr(object)),
+            Self::Callable(function) => Branch::Callable(Arc::as_ptr(function)),
+            Self::Named(named) => Branch::Named(Arc::as_ptr(named)),
+            _ => return None,
+        })
+    }
+
+    fn rewrite(&self, rewrite: Rewrite<'_>, copies: &mut Copies) -> RtType {
+        copies.visits += 1;
+        if copies.visits > 32
+            && let Some(key) = self.branch()
+            && let Some(copy) = copies.done.get(&key)
+        {
+            return copy.clone();
+        }
+        let mut each = |ty: &RtType| ty.rewrite(rewrite, copies);
+        let copy = match self {
             RtType::List(element) => RtType::List(Arc::new(each(element))),
             RtType::StringMap(element) => RtType::StringMap(Arc::new(each(element))),
-            RtType::Tuple(items) => RtType::Tuple(items.iter().map(each).collect()),
-            RtType::Union(members) => RtType::Union(members.iter().map(each).collect()),
+            RtType::Tuple(items) => RtType::Tuple(items.iter().map(&mut each).collect()),
+            RtType::Union(members) => RtType::Union(members.iter().map(&mut each).collect()),
             RtType::Object(object) => RtType::Object(Arc::new(RtObject {
                 fields: object
                     .fields
@@ -264,36 +291,37 @@ impl RtType {
             })),
             RtType::Callable(callable) => RtType::Callable(Arc::new(RtCallable {
                 shape: callable.shape.clone(),
-                params: callable.params.iter().map(each).collect(),
+                params: callable.params.iter().map(&mut each).collect(),
                 result: each(&callable.result),
                 written: callable.written.clone(),
             })),
             RtType::Named(named) => RtType::Named(Arc::new(RtNamed {
-                def: types[named.def as usize],
+                def: rewrite.index(named.def),
                 name: named.name.clone(),
-                args: named.args.iter().map(each).collect(),
+                args: named.args.iter().map(&mut each).collect(),
             })),
             RtType::Implicit(member) => RtType::Implicit(Arc::new(RtImplicit {
-                family: types[member.family as usize],
+                family: rewrite.index(member.family),
                 mark: member.mark.clone(),
                 name: member.name.clone(),
                 payload: each(&member.payload),
             })),
             RtType::Type(inner) => RtType::Type(Arc::new(each(inner))),
             RtType::Exact(inner) => RtType::Exact(Arc::new(each(inner))),
-            RtType::Any
-            | RtType::AnyCallable
-            | RtType::Never
-            | RtType::Int
-            | RtType::Float
-            | RtType::Bool
-            | RtType::String
-            | RtType::None
-            | RtType::Range
-            | RtType::Bytes
-            | RtType::Literal(_)
-            | RtType::Param(_) => self.clone(),
+            RtType::Param(index) => match rewrite {
+                Rewrite::Substitute(args) => {
+                    args.get(*index as usize).cloned().unwrap_or(RtType::Any)
+                }
+                Rewrite::Retable(_) => self.clone(),
+            },
+            other => other.clone(),
+        };
+        if copies.visits > 32
+            && let Some(key) = self.branch()
+        {
+            copies.done.insert(key, copy.clone());
         }
+        copy
     }
 
     /// The union of `members`, flattened.
@@ -316,9 +344,20 @@ impl RtType {
     /// the same types, put together the same way. Such types fit each
     /// other; two that are not the same may still have the same values.
     pub fn same(&self, other: &RtType) -> bool {
+        self.same_in(other, &mut Comparisons::default())
+    }
+
+    fn same_in(&self, other: &RtType, compared: &mut Comparisons) -> bool {
         use RtType as T;
-        let all = |mine: &[RtType], theirs: &[RtType]| {
-            mine.len() == theirs.len() && mine.iter().zip(theirs).all(|(a, b)| a.same(b))
+        // All comparisons below are conjunctive. A failed pair ends the
+        // entire walk, so every pair revisited has already succeeded.
+        compared.visits += 1;
+        if compared.visits > 32 && self.branch().is_some() && !compared.seen.insert((self, other)) {
+            return true;
+        }
+        let mut all = |mine: &[RtType], theirs: &[RtType]| {
+            mine.len() == theirs.len()
+                && mine.iter().zip(theirs).all(|(a, b)| a.same_in(b, compared))
         };
         match (self, other) {
             (T::Any, T::Any)
@@ -335,7 +374,7 @@ impl RtType {
             (T::List(mine), T::List(theirs))
             | (T::StringMap(mine), T::StringMap(theirs))
             | (T::Type(mine), T::Type(theirs))
-            | (T::Exact(mine), T::Exact(theirs)) => mine.same(theirs),
+            | (T::Exact(mine), T::Exact(theirs)) => mine.same_in(theirs, compared),
             (T::Tuple(mine), T::Tuple(theirs)) | (T::Union(mine), T::Union(theirs)) => {
                 all(mine, theirs)
             }
@@ -343,22 +382,24 @@ impl RtType {
                 Arc::ptr_eq(mine, theirs)
                     || (mine.fields.len() == theirs.fields.len()
                         && mine.rests.len() == theirs.rests.len()
-                        && mine
-                            .fields
-                            .iter()
-                            .zip(&theirs.fields)
-                            .all(|((mine, _, a), (theirs, _, b))| mine.same(theirs) && a.same(b))
+                        && mine.fields.iter().zip(&theirs.fields).all(
+                            |((mine, _, a), (theirs, _, b))| {
+                                mine.same(theirs) && a.same_in(b, compared)
+                            },
+                        )
                         && mine
                             .rests
                             .iter()
                             .zip(&theirs.rests)
-                            .all(|((mine, a), (theirs, b))| mine.same(theirs) && a.same(b)))
+                            .all(|((mine, a), (theirs, b))| {
+                                mine.same_in(theirs, compared) && a.same_in(b, compared)
+                            }))
             }
             (T::Callable(mine), T::Callable(theirs)) => {
                 Arc::ptr_eq(mine, theirs)
                     || (mine.shape == theirs.shape
                         && all(&mine.params, &theirs.params)
-                        && mine.result.same(&theirs.result))
+                        && mine.result.same_in(&theirs.result, compared))
             }
             (T::Named(mine), T::Named(theirs)) => {
                 mine.def == theirs.def && all(&mine.args, &theirs.args)
@@ -366,7 +407,7 @@ impl RtType {
             (T::Implicit(mine), T::Implicit(theirs)) => {
                 mine.family == theirs.family
                     && mine.mark == theirs.mark
-                    && mine.payload.same(&theirs.payload)
+                    && mine.payload.same_in(&theirs.payload, compared)
             }
             _ => false,
         }
@@ -738,4 +779,45 @@ fn write_args(f: &mut fmt::Formatter<'_>, args: &[RtType]) -> fmt::Result {
         write!(f, "{arg}")?;
     }
     f.write_str(">")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(mut leaf: RtType, depth: usize) -> RtType {
+        for _ in 0..depth {
+            leaf = RtType::Tuple(Arc::new([leaf.clone(), leaf]));
+        }
+        leaf
+    }
+
+    #[test]
+    fn rewriting_and_comparing_shared_types_follows_the_graph() {
+        let kind = |def, arg| {
+            RtType::Named(Arc::new(RtNamed {
+                def,
+                name: "Box".into(),
+                args: vec![arg],
+            }))
+        };
+        let template = shared(kind(0, RtType::Param(0)), 12);
+        let copy = template.retabled(&[7]).substitute(&[RtType::Int]);
+        assert!(copy.same(&shared(kind(7, RtType::Int), 12)));
+        let RtType::Tuple(top) = &copy else {
+            unreachable!()
+        };
+        let [RtType::Tuple(left), RtType::Tuple(right)] = top.as_ref() else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(left, right));
+        let instantiated = shared(copy, 22);
+        let expected = shared(kind(7, RtType::Int), 34);
+        assert!(instantiated.same(&expected));
+        assert!(!instantiated.same(&shared(kind(0, RtType::Int), 34)));
+        let other = shared(kind(7, RtType::Bool), 34);
+        let left = RtType::Tuple(Arc::new([instantiated.clone(), instantiated]));
+        let right = RtType::Tuple(Arc::new([expected, other]));
+        assert!(!left.same(&right));
+    }
 }
