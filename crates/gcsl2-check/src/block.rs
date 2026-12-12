@@ -1760,9 +1760,7 @@ impl Checker<'_> {
             let scope = self.scopes.scopes.len() - 1;
             self.bindable_ok = Some((name.syntax().text_range(), Some(scope)));
         }
-        let value = binding
-            .value()
-            .map_or(Typed::ERROR, |value| self.expr(&value));
+        let (value, annotation) = self.annotated_value(binding);
         self.bindable_ok = outer_bindable;
         self.declaring = outer;
         let (Some(name_node), Some(value_expr)) = (binding.name(), binding.value()) else {
@@ -1778,13 +1776,6 @@ impl Checker<'_> {
 
         // The type it must have: as written, or as a spread gave the field
         // it replaces.
-        let annotation = binding.ty().map(|annotation| {
-            let span = annotation.ty().map_or_else(
-                || self.span(annotation.syntax()),
-                |ty| self.span(ty.syntax()),
-            );
-            (self.annotation(&annotation), span)
-        });
         let replaced = if local {
             None
         } else {
@@ -1832,7 +1823,7 @@ impl Checker<'_> {
                         value_span,
                     )
                     .with_label(*ty_span, format!("declared as `{written}` here"));
-                    if let Some(note) = crate::ty::escaping_note(&typed.ty, expected) {
+                    if let Some(note) = crate::ty::callable_note(&typed.ty, expected) {
                         diagnostic = diagnostic.with_note(note);
                     }
                     self.report(diagnostic);
@@ -2259,6 +2250,33 @@ impl Checker<'_> {
         self.scopes.current().declared.push(id);
     }
 
+    /// A lambda needs the written type while its body is checked, as
+    /// when given directly to a call. Otherwise check the initializer
+    /// before the annotation, in the usual diagnostic order.
+    fn annotated_value(&mut self, binding: &Binding) -> (Typed, Option<(Option<Ty>, Span)>) {
+        let Some(value) = binding.value() else {
+            return (Typed::ERROR, None);
+        };
+        let Some(annotation) = binding.ty() else {
+            return (self.expr(&value), None);
+        };
+        let span = annotation.ty().map_or_else(
+            || self.span(annotation.syntax()),
+            |ty| self.span(ty.syntax()),
+        );
+        let (value, ty) = if matches!(crate::function::unparenthesized(&value), Expr::Lambda(_)) {
+            let ty = self.annotation(&annotation);
+            let value = match &ty {
+                Some(ty) => self.expr_expecting(&value, ty),
+                None => self.expr(&value),
+            };
+            (value, ty)
+        } else {
+            (self.expr(&value), self.annotation(&annotation))
+        };
+        (value, Some((ty, span)))
+    }
+
     /// The type an annotation names; `None`, having reported it, if it
     /// names none.
     pub(crate) fn annotation(&mut self, annotation: &TypeAnnotation) -> Option<Ty> {
@@ -2650,21 +2668,15 @@ impl Checker<'_> {
             (None, None) => None,
         };
         let key = key_expr.as_ref().map_or(Typed::ERROR, |key| self.expr(key));
-        let mut value = binding
-            .value()
-            .map_or(Typed::ERROR, |value| self.expr(&value));
+        let (mut value, annotation) = self.annotated_value(binding);
         let (Some(key_expr), Some(value_expr)) = (key_expr, binding.value()) else {
             return;
         };
         let span = self.span(binding.syntax());
         let key_span = self.span(key_expr.syntax());
         let value_span = self.span(value_expr.syntax());
-        if let Some(annotation) = binding.ty() {
-            let ty_span = annotation.ty().map_or_else(
-                || self.span(annotation.syntax()),
-                |ty| self.span(ty.syntax()),
-            );
-            match self.annotation(&annotation) {
+        if let Some((expected, ty_span)) = annotation {
+            match expected {
                 Some(expected) => match self.convert(value.clone(), &expected, value_span) {
                     Some(converted) => {
                         value = Typed {

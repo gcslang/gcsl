@@ -2628,6 +2628,22 @@ impl Checker<'_> {
         // Each exit must fit the written result. The result is the union
         // of the exits' types if it is not written.
         let exits = context.exits;
+        // A lambda can convert its results where it makes them. Use
+        // the same plan as a written result, including for early
+        // returns. Otherwise keep the precision of the inferred result.
+        let written = written.or_else(|| {
+            let expected = &spec.expected.as_ref()?.result;
+            let mut convert = false;
+            for exit in &exits {
+                if !exit.ty.fits(expected) {
+                    if !exit.ty.fits_converting(expected) {
+                        return None;
+                    }
+                    convert = true;
+                }
+            }
+            convert.then(|| (expected.clone(), None))
+        });
         let result = match &written {
             Some((written, written_span)) => {
                 for exit in &exits {
@@ -4586,7 +4602,7 @@ impl Checker<'_> {
             span,
         )
         .with_primary_label(format!("this is {}", typed.ty.with_article()));
-        let diagnostic = match crate::ty::escaping_note(&typed.ty, &param.ty) {
+        let diagnostic = match crate::ty::callable_note(&typed.ty, &param.ty) {
             Some(note) => diagnostic.with_note(note),
             None => diagnostic,
         };

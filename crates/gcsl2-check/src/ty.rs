@@ -1758,7 +1758,7 @@ impl FnTy {
     /// argument the other takes must fit this one's parameter. This one
     /// may have more parameters, if they have defaults.
     pub(crate) fn fits(&self, other: &FnTy) -> bool {
-        function_fits(self, other, &mut |a, b| a.fits(b))
+        function_fits(self, other, &mut Fitting::default())
     }
 
     /// How a callable of this type is called, as a test of its type can
@@ -1789,11 +1789,11 @@ impl FnTy {
 }
 
 /// Whether a callable of type `mine` can be used where one of type
-/// `theirs` is expected, with `fits` telling whether one type fits
+/// `theirs` is expected, with `fitting` telling whether one type fits
 /// another. Parameters fit the other way round: every argument the other
 /// takes must fit this one's parameter. This one may have more
 /// parameters, if they have defaults.
-fn function_fits(mine: &FnTy, theirs: &FnTy, fits: &mut dyn FnMut(&Ty, &Ty) -> bool) -> bool {
+fn function_fits(mine: &FnTy, theirs: &FnTy, fitting: &mut Fitting) -> bool {
     if mine.ordered && !theirs.ordered {
         return false;
     }
@@ -1815,20 +1815,24 @@ fn function_fits(mine: &FnTy, theirs: &FnTy, fits: &mut dyn FnMut(&Ty, &Ty) -> b
                         && (theirs.name.is_none() || theirs.name == mine.name)
                         && (!theirs.default || mine.default)
                         && (!theirs.allows_position(index) || mine.allows_position(index))
-                        && fits(&theirs.ty, &mine.ty)
+                        && fitting.fits(&theirs.ty, &mine.ty)
                 }
                 // An extra parameter must have a default, and must not take a
                 // state that a call through the other type would not give.
                 None => mine.default && !mine.call_only(),
             });
-    params_fit && fits(&mine.result, &theirs.result) && throws_fit(mine, theirs, fits)
+    // A function converts incoming arguments to its own parameters. It
+    // returns and throws the same values however the caller names it.
+    params_fit
+        && fitting.without_conversion(&mine.result, &theirs.result)
+        && throws_fit(mine, theirs, fitting)
 }
 
 /// Whether what a callable of type `mine` throws fits what one of type
 /// `theirs` may: anything, if `theirs` does not say, and otherwise only
 /// errors it lists. A callable that does not say, or throws what its
 /// callable parameters' arguments do, can throw anything.
-fn throws_fit(mine: &FnTy, theirs: &FnTy, fits: &mut dyn FnMut(&Ty, &Ty) -> bool) -> bool {
+fn throws_fit(mine: &FnTy, theirs: &FnTy, fitting: &mut Fitting) -> bool {
     let Some(theirs) = &theirs.throws else {
         return true;
     };
@@ -1838,15 +1842,15 @@ fn throws_fit(mine: &FnTy, theirs: &FnTy, fits: &mut dyn FnMut(&Ty, &Ty) -> bool
         })
     };
     match &mine.throws {
-        Some(mine) if !mine.calls_parameter() => fits(&mine.errors, &theirs.errors),
+        Some(mine) if !mine.calls_parameter() => {
+            fitting.without_conversion(&mine.errors, &theirs.errors)
+        }
         _ => anything(&theirs.errors),
     }
 }
 
-/// A note on why a callable of type `value` does not fit `expected`, if
-/// it is because a callable parameter of one is `escaping` and the other's
-/// is call-only, or because it is a lambda checked at each call.
-pub(crate) fn escaping_note(value: &Ty, expected: &Ty) -> Option<&'static str> {
+/// A note on why a callable of type `value` does not fit `expected`.
+pub(crate) fn callable_note(value: &Ty, expected: &Ty) -> Option<&'static str> {
     if let Ty::Lambda(_) = value {
         return Some(
             "its body does not decide its parameters' types, so it can only be called, or given where a callable type is written, which decides them",
@@ -1869,9 +1873,15 @@ pub(crate) fn escaping_note(value: &Ty, expected: &Ty) -> Option<&'static str> {
             "a call-only parameter and an `escaping` one are called differently, so a callable with one does not fit a type with the other",
         );
     }
-    pairs.any(|(mine, theirs)| {
+    if pairs.any(|(mine, theirs)| {
         mine.call_only() != theirs.call_only() && !matches!(theirs.ty.unfold(), Ty::Never)
-    }).then_some("a call-only parameter runs its argument in place, so it cannot be exchanged with an ordinary value parameter")
+    }) {
+        return Some(
+            "a call-only parameter runs its argument in place, so it cannot be exchanged with an ordinary value parameter",
+        );
+    }
+    (!value.result.fits(&expected.result) && value.result.fits_converting(&expected.result))
+        .then_some("passing a function leaves its result unchanged. To convert it, write the result type on the function or call it inside a lambda")
 }
 
 /// Whether a value of type `ty` can be, or hold, a lambda checked at each
@@ -2676,9 +2686,7 @@ impl Ty {
         Fitting {
             strict,
             convert,
-            assumed: Vec::new(),
-            alternatives: 0,
-            complete: None,
+            ..Fitting::default()
         }
         .fits(self, other)
     }
@@ -3143,6 +3151,7 @@ impl FitPart {
 type CompletedFits = HashMap<(FitPart, FitPart), (Ty, Ty, bool)>;
 
 /// Working out whether one type fits another.
+#[derive(Default)]
 struct Fitting {
     /// Whether an object only fits an object type with the same fields.
     strict: bool,
@@ -3159,8 +3168,8 @@ struct Fitting {
 }
 
 impl Fitting {
-    /// A type held as a value describes what a test can recognize.
-    /// Testing a value never converts it. Keep proofs and assumptions
+    /// For values we won't convert, such as the ones a type test
+    /// recognizes or a callable returns. Keep proofs and assumptions
     /// made while allowing conversion out of this comparison, including
     /// when a recursive record holds a type describing itself.
     fn without_conversion(&mut self, mine: &Ty, theirs: &Ty) -> bool {
@@ -3467,9 +3476,7 @@ impl Fitting {
                     && self.definitions_fit(mine, theirs)
             }
             (Ty::Function(_) | Ty::Lambda(_), Ty::Callable) => true,
-            (Ty::Function(mine), Ty::Function(theirs)) => {
-                function_fits(mine, theirs, &mut |a, b| self.fits(a, b))
-            }
+            (Ty::Function(mine), Ty::Function(theirs)) => function_fits(mine, theirs, self),
             _ => false,
         }
     }
@@ -4048,13 +4055,9 @@ mod tests {
         let wide = function(&[Ty::Float], Ty::Float, false);
         assert!(!narrow.fits_converting(&wide));
         assert!(!wide.fits_converting(&narrow));
-        assert!(
-            function(&[Ty::Float], ints.clone(), false).fits_converting(&function(
-                &[ints],
-                Ty::Float,
-                false
-            ))
-        );
+        let integer_input = function(std::slice::from_ref(&ints), Ty::Float, false);
+        assert!(wide.fits_converting(&integer_input));
+        assert!(!function(&[Ty::Float], ints, false).fits_converting(&integer_input));
     }
 
     #[test]

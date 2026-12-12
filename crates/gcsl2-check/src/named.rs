@@ -1691,7 +1691,7 @@ impl Checker<'_> {
                 )
                 .with_label(written_span, "the type it is given")
                 .with_note("a type written for an expression must be one it fits");
-                if let Some(note) = crate::ty::escaping_note(&typed.ty, &ty) {
+                if let Some(note) = crate::ty::callable_note(&typed.ty, &ty) {
                     diagnostic = diagnostic.with_note(note);
                 }
                 self.report(self.blame(diagnostic, &[value_span]));

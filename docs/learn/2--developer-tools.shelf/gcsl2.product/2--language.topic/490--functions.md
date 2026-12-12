@@ -275,6 +275,17 @@ twice(increment, 5)    # 7
 A function value holds the values of the bindings its body reads, as they
 were when it was made.
 
+Passing a function around leaves its result unchanged. If `count`
+returns an `Int`, it can't be given directly to a parameter of type
+`(): Float`. A lambda written there can convert the integer when it
+returns, just as a function with a written result type can.
+
+```gcsl
+fn count(): Int { 3 }
+fn half(read: (): Float) { read() / 2.0 }
+half(() => count())    # 1.5
+```
+
 ## Lambdas
 
 A lambda is a function written where it is used, without a name:
