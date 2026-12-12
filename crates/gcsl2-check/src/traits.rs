@@ -184,6 +184,82 @@ impl ImplInfo {
     }
 }
 
+/// An index into the checker's `impl`s in declaration order. A trait's
+/// meaning, generic heads and conflicts all need the same list.
+struct TraitImpls(HashMap<DeclId, Vec<usize>>);
+
+impl TraitImpls {
+    fn new(impls: &[ImplInfo]) -> Self {
+        let mut positions: HashMap<_, Vec<usize>> = HashMap::new();
+        for (index, info) in impls.iter().enumerate() {
+            if let Some(def) = &info.trait_def {
+                positions.entry(def.id().clone()).or_default().push(index);
+            }
+        }
+        Self(positions)
+    }
+
+    fn get(&self, id: &DeclId) -> &[usize] {
+        self.0.get(id).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Earlier `impl`s that can conflict with the next block. Comparisons
+/// still run in declaration order, once per pair, even when two blocks
+/// give several of the same methods.
+#[derive(Default)]
+struct ConflictIndex {
+    by_declaration: HashMap<DeclId, Vec<usize>>,
+    reaching: HashMap<DeclId, Vec<usize>>,
+    others: Vec<usize>,
+    by_member: HashMap<Arc<str>, Vec<usize>>,
+}
+
+impl ConflictIndex {
+    fn insert(&mut self, index: usize, info: &ImplInfo, by_trait: &TraitImpls) -> Vec<usize> {
+        let earlier = if let Some(id) = nominal_declaration(&info.bounded)
+            && let Some(ids) = reached(&info.bounded)
+        {
+            // Two nominal types share values only if one reaches the
+            // other's declaration. Also compare all non-nominal blocks.
+            let found = merged(
+                std::iter::once(&self.others)
+                    .chain(ids.iter().filter_map(|id| self.by_declaration.get(id)))
+                    .chain(self.reaching.get(id)),
+            );
+            self.by_declaration
+                .entry(id.clone())
+                .or_default()
+                .push(index);
+            for reached in ids {
+                self.reaching.entry(reached).or_default().push(index);
+            }
+            found
+        } else {
+            self.others.push(index);
+            // Any earlier type might overlap. But two blocks can only
+            // conflict if they implement the same trait (even without
+            // methods), or share a member name, including a static value.
+            let mut found = info.trait_def.as_ref().map_or_else(Vec::new, |def| {
+                let same = by_trait.get(def.id());
+                same[..same.partition_point(|&i| i < index)].to_vec()
+            });
+            for (name, _, _) in info.member_names() {
+                if let Some(indices) = self.by_member.get(name) {
+                    found.extend_from_slice(indices);
+                }
+            }
+            found.sort_unstable();
+            found.dedup();
+            found
+        };
+        for (name, _, _) in info.member_names() {
+            self.by_member.entry(name.clone()).or_default().push(index);
+        }
+        earlier
+    }
+}
+
 /// A method of an `impl` block.
 #[derive(Clone)]
 pub(crate) struct ImplMethod {
@@ -1208,21 +1284,20 @@ impl Checker<'_> {
     /// that conflict, and the members of enums bounded by traits that do
     /// not implement them.
     pub(crate) fn finish_traits(&mut self) {
+        let by_trait = TraitImpls::new(&self.impls);
         // In the order they are declared, so that what is reported does not
         // depend on a map's order. Which trait of a cycle of them is
         // reported depends on it.
         let ids = self.trait_order.clone();
         for id in &ids {
-            let types: Vec<Ty> = self
-                .impls
+            let types = by_trait
+                .get(id)
                 .iter()
-                .filter(|info| info.trait_def.as_ref().is_some_and(|def| def.id() == id))
-                .map(|info| info.bounded.clone())
-                .collect();
+                .map(|&index| self.impls[index].bounded.clone());
             let def = self.traits[id].def.clone();
             def.set_target(Ty::written_union(types));
         }
-        self.shape_generic_traits(&ids);
+        self.shape_generic_traits(&ids, &by_trait);
         for id in &ids {
             let def = self.traits[id].def.clone();
             if crate::named::unguarded(&def.target(), &mut vec![id.clone()]) {
@@ -1243,7 +1318,7 @@ impl Checker<'_> {
         }
         if !self.traits_ready {
             self.traits_ready = true;
-            self.report_conflicts();
+            self.report_conflicts(&by_trait);
             self.index_methods();
             self.report_statics_named_as_methods();
             self.warn_methods_hidden_by_fields();
@@ -1273,7 +1348,7 @@ impl Checker<'_> {
     /// another trait with type parameters, or itself, so how each is used
     /// is found for every trait together, by a fixed point: each use only
     /// grows, and there are two ways to use each parameter.
-    fn shape_generic_traits(&mut self, ids: &[DeclId]) {
+    fn shape_generic_traits(&mut self, ids: &[DeclId], by_trait: &TraitImpls) {
         let generic: Vec<DeclId> = ids
             .iter()
             .filter(|id| !self.traits[*id].def.params.is_empty())
@@ -1321,14 +1396,9 @@ impl Checker<'_> {
             let def = self.traits[id].def.clone();
             // An `impl` whose type refers back to its trait with arguments
             // that grow would make its meaning unfold without end.
-            for index in 0..self.impls.len() {
+            for &index in by_trait.get(id) {
                 let info = &self.impls[index];
-                if info.broken
-                    || info
-                        .trait_def
-                        .as_ref()
-                        .is_none_or(|trait_def| trait_def.id() != id)
-                {
+                if info.broken {
                     continue;
                 }
                 let Some(growing) = crate::named::growing_head(&info.ty, &def, &info.vars) else {
@@ -1350,16 +1420,11 @@ impl Checker<'_> {
                 );
                 self.impls[index].broken = true;
             }
-            let heads = self
-                .impls
+            let heads = by_trait
+                .get(id)
                 .iter()
-                .filter(|info| {
-                    info.trait_def
-                        .as_ref()
-                        .is_some_and(|trait_def| trait_def.id() == id)
-                        && info.trait_args.len() == def.params.len()
-                        && !info.broken
-                })
+                .map(|&index| &self.impls[index])
+                .filter(|info| info.trait_args.len() == def.params.len() && !info.broken)
                 .map(|info| Head {
                     vars: info.vars.clone(),
                     args: info.trait_args.clone(),
@@ -1592,42 +1657,10 @@ impl Checker<'_> {
     /// Reports `impl`s of one trait that both apply to some value, and
     /// methods of one name in `impl` blocks of types that share values,
     /// neither more specific than the other.
-    fn report_conflicts(&mut self) {
-        // Two `impl`s, each for a distinct type, an enum or a member, share
-        // values only if one's type fits the other's, so only if one's
-        // declaration is reached from the other's type: only those pairs,
-        // and those with any other `impl`, are compared, in the same order.
-        let shapes: Vec<Option<(DeclId, Vec<DeclId>)>> = self
-            .impls
-            .iter()
-            .map(|info| {
-                let id = nominal_declaration(&info.bounded)?.clone();
-                Some((id, reached(&info.bounded)?))
-            })
-            .collect();
-        let mut by_declaration: HashMap<DeclId, Vec<usize>> = HashMap::new();
-        let mut reaching: HashMap<DeclId, Vec<usize>> = HashMap::new();
-        let mut others: Vec<usize> = Vec::new();
-        for (later, shape) in shapes.iter().enumerate() {
-            let earlier_ones = match shape {
-                Some((id, ids)) => {
-                    let found = merged(
-                        std::iter::once(&others)
-                            .chain(ids.iter().filter_map(|id| by_declaration.get(id)))
-                            .chain(reaching.get(id)),
-                    );
-                    by_declaration.entry(id.clone()).or_default().push(later);
-                    for reached in ids {
-                        reaching.entry(reached.clone()).or_default().push(later);
-                    }
-                    found
-                }
-                None => {
-                    others.push(later);
-                    (0..later).collect()
-                }
-            };
-            for earlier in earlier_ones {
+    fn report_conflicts(&mut self, by_trait: &TraitImpls) {
+        let mut index = ConflictIndex::default();
+        for later in 0..self.impls.len() {
+            for earlier in index.insert(later, &self.impls[later], by_trait) {
                 let (a, b) = (&self.impls[earlier], &self.impls[later]);
                 // Two of the language's prelude are the same in every
                 // program, and do not conflict: a test compares them
@@ -1661,7 +1694,7 @@ impl Checker<'_> {
                     continue;
                 }
                 if a.kind == ImplKind::Default {
-                    self.report_overlapping_defaults(earlier, later);
+                    self.report_overlapping_defaults(earlier, later, by_trait);
                     continue;
                 }
                 if (a.global || b.global || a.unit == b.unit)
@@ -1811,7 +1844,7 @@ impl Checker<'_> {
     /// methods for each member, neither more specific. The values both
     /// apply to are worked out by [`meet`]; where it cannot say what they
     /// are, no ordinary `impl` is taken to cover them.
-    fn report_overlapping_defaults(&mut self, earlier: usize, later: usize) {
+    fn report_overlapping_defaults(&mut self, earlier: usize, later: usize, by_trait: &TraitImpls) {
         let (a, b) = (&self.impls[earlier], &self.impls[later]);
         let (Some(x), Some(y)) = (&a.trait_def, &b.trait_def) else {
             return;
@@ -1820,16 +1853,13 @@ impl Checker<'_> {
             return;
         }
         let both = meet(&a.bounded, &b.bounded);
-        let covering: Vec<Ty> = self
-            .impls
+        let covering: Vec<Ty> = by_trait
+            .get(x.id())
             .iter()
+            .map(|&index| &self.impls[index])
             .filter(|info| {
                 info.kind == ImplKind::Written
                     && !info.broken
-                    && info
-                        .trait_def
-                        .as_ref()
-                        .is_some_and(|def| def.id() == x.id())
                     && inputs_overlap_at_all(info, a, &x.variance())
                     && inputs_overlap_at_all(info, b, &x.variance())
             })

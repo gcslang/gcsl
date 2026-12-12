@@ -63,6 +63,36 @@ x",
 }
 
 #[test]
+fn structural_conflicts_include_empty_impls_and_each_shared_member_once() {
+    let diagnostics = failure(
+        "type T = trait { fn fallback(): Int { 7 } }
+impl T for { a: Int } {}
+impl { a: Int } {
+    fn one(): Int { 1 }
+    static two = 2
+}
+impl T for { a: Int } {}
+impl { a: Int } {
+    fn one(): Int { 1 }
+    fn two(): Int { 2 }
+}
+1",
+    );
+    let errors: Vec<_> = diagnostics
+        .lines()
+        .filter_map(|line| line.strip_prefix("error: "))
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "two `impl`s of `T` apply to some of the same values",
+            "two methods `one` apply to some of the same values",
+            "`two` is defined twice for this type",
+        ]
+    );
+}
+
+#[test]
 fn methods_of_a_type() {
     values(&[
         // `impl Type` adds methods, which use `this`.
