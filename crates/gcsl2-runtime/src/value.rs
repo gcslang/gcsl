@@ -1462,8 +1462,15 @@ impl Value {
 
 /// Writes `bytes` in lower-case hex, two digits for each.
 pub(crate) fn write_hex(f: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Result {
-    for byte in bytes {
-        write!(f, "{byte:02x}")?;
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = [0; 128];
+    for chunk in bytes.chunks(text.len() / 2) {
+        for (&byte, pair) in chunk.iter().zip(text.chunks_exact_mut(2)) {
+            pair[0] = DIGITS[usize::from(byte >> 4)];
+            pair[1] = DIGITS[usize::from(byte & 15)];
+        }
+        let hex = std::str::from_utf8(&text[..chunk.len() * 2]).expect("hex digits are ASCII");
+        f.write_str(hex)?;
     }
     Ok(())
 }
@@ -1473,18 +1480,30 @@ pub(crate) fn write_hex(f: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Result {
 /// doubled so that they are not read as interpolations.
 fn write_string_literal(f: &mut impl fmt::Write, text: &str) -> fmt::Result {
     f.write_char('"')?;
-    for c in text.chars() {
-        match c {
-            '"' => f.write_str("\\\"")?,
-            '\\' => f.write_str("\\\\")?,
-            '\n' => f.write_str("\\n")?,
-            '\r' => f.write_str("\\r")?,
-            '\t' => f.write_str("\\t")?,
-            '{' => f.write_str("{{")?,
-            '}' => f.write_str("}}")?,
-            c if c.is_control() => write!(f, "\\u{{{:X}}}", u32::from(c))?,
-            c => f.write_char(c)?,
+    let mut start = 0;
+    for (at, c) in text.char_indices() {
+        let escape = match c {
+            '"' => Some("\\\""),
+            '\\' => Some("\\\\"),
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            '{' => Some("{{"),
+            '}' => Some("}}"),
+            c if c.is_control() => None,
+            _ => continue,
+        };
+        if start < at {
+            f.write_str(&text[start..at])?;
         }
+        match escape {
+            Some(escape) => f.write_str(escape)?,
+            None => write!(f, "\\u{{{:X}}}", u32::from(c))?,
+        }
+        start = at + c.len_utf8();
+    }
+    if start < text.len() {
+        f.write_str(&text[start..])?;
     }
     f.write_char('"')
 }
@@ -1756,6 +1775,27 @@ mod tests {
         assert_eq!(list.len(), None);
         assert_eq!(list.is_empty(), Some(false));
         assert_eq!(Value::List(list).to_string(), "[1, …]");
+    }
+
+    #[test]
+    fn hex_writes_two_lowercase_digits_across_chunk_boundaries() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let expected: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        for len in [0, 1, 63, 64, 65, 127, 128, 129, 255, 256] {
+            let mut actual = String::new();
+            write_hex(&mut actual, &bytes[..len]).unwrap();
+            assert_eq!(actual, expected[..len * 2]);
+        }
+    }
+
+    #[test]
+    fn string_literal_runs_preserve_unicode_around_escapes() {
+        let text = "左\n\t\r\\\"{🦀}\u{0}\u{7f}\u{9f}右";
+        assert_eq!(
+            Value::from(text).to_string(),
+            r#""左\n\t\r\\\"{{🦀}}\u{0}\u{7F}\u{9F}右""#
+        );
+        assert_eq!(Value::from("").to_string(), "\"\"");
     }
 
     #[test]
