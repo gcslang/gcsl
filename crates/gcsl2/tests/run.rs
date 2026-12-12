@@ -969,6 +969,22 @@ fn written_types() {
 fn typed_record_lists() {
     programs(&[
         (
+            r#"let xs: List<{ a: Float; b: Float; label: String }> = [
+    { b = 2.5; label = "x"; a = 1 },
+    { a = 3.5; b = 4; label = "y" },
+]
+[xs[0].a, xs[0].b, xs[1].a, xs[1].b, xs[1].label]"#,
+            r#"[1.0, 2.5, 3.5, 4.0, "y"]"#,
+        ),
+        (
+            r#"let xs = [{ kind = "git"; url = "src" }, { kind = "local"; path = "/" }]
+let ys = [...xs] + [{ kind = "none" }]
+let git: "git" = ys[0].kind
+let local: "local" = ys[-2].kind
+[git, local, ys[0].url, ys[-2].path]"#,
+            r#"["git", "local", "src", "/"]"#,
+        ),
+        (
             r#"let xs: List<{ key: String; active: Bool }> = [
     { key = "a"; active = true },
     { active = false; key = "b" },

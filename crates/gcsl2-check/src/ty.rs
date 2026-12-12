@@ -2016,11 +2016,24 @@ impl Ty {
         }
     }
 
+    /// Whether built-in list operations apply, without joining tuple items.
+    pub(crate) fn is_list(&self) -> bool {
+        let operational = self.operational();
+        let members = operational.members();
+        !members.is_empty()
+            && members
+                .iter()
+                .all(|member| matches!(member, Ty::List(_) | Ty::Tuple(_)))
+    }
+
     /// The type as a list type, if every value of it is a list: its
     /// element type is the union of the members' items. A tuple's literal
     /// types are kept.
     pub fn as_list(&self) -> Option<Ty> {
         let operational = self.operational();
+        if let Ty::Tuple(_) = operational {
+            return operational.element();
+        }
         let elements: Option<Vec<Ty>> = operational.members().iter().map(Ty::element).collect();
         let elements = elements?;
         (!elements.is_empty()).then(|| Ty::union(elements))

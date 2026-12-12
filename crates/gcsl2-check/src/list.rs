@@ -21,8 +21,8 @@ impl Checker<'_> {
     /// every item's type.
     pub(crate) fn list(&mut self, list: &ListExpr) -> Typed {
         let span = self.span(list.syntax());
-        // `None` once a spread of unknown length has been met.
-        let mut tuple: Option<Vec<Ty>> = Some(Vec::new());
+        // Keep the positions until a spread of unknown length requires a union.
+        let mut fixed_length = true;
         let mut element_types = Vec::new();
         let mut spreads = Vec::new();
         let mut items = Vec::new();
@@ -31,10 +31,7 @@ impl Checker<'_> {
             match item {
                 ListItem::Expr(expr) => {
                     let typed = self.expr(&expr);
-                    element_types.push(typed.ty.clone());
-                    if let Some(tuple) = &mut tuple {
-                        tuple.push(typed.ty);
-                    }
+                    element_types.push(typed.ty);
                     match typed.node {
                         Some(node) => {
                             let slot = self.slot(node);
@@ -51,23 +48,14 @@ impl Checker<'_> {
                     let typed = self.expr(&value);
                     let value_span = self.span(value.syntax());
                     let typed = self.spread_iterable(typed, value_span);
-                    match (&typed.ty, typed.ty.as_list()) {
-                        (Ty::Tuple(spread_items), _) => {
-                            element_types.extend(spread_items.iter().cloned());
-                            if let Some(tuple) = &mut tuple {
-                                tuple.extend(spread_items.iter().cloned());
-                            }
-                        }
-                        (_, Some(element)) => {
-                            element_types.push(element);
-                            tuple = None;
-                        }
-                        (Ty::Error, _) => {
-                            ok = false;
-                            continue;
-                        }
-                        (other, None) => {
-                            let value_span = self.span(value.syntax());
+                    if let Ty::Tuple(spread_items) = &typed.ty {
+                        element_types.extend(spread_items.iter().cloned());
+                    } else if let Some(element) = typed.ty.as_list() {
+                        element_types.push(element);
+                        fixed_length = false;
+                    } else {
+                        if typed.ty != Ty::Error {
+                            let other = &typed.ty;
                             self.report(
                                 Diagnostic::error(
                                     format!(
@@ -78,9 +66,9 @@ impl Checker<'_> {
                                 )
                                 .with_primary_label(format!("this is {}", other.with_article())),
                             );
-                            ok = false;
-                            continue;
                         }
+                        ok = false;
+                        continue;
                     }
                     match typed.node {
                         Some(node) => {
@@ -94,9 +82,10 @@ impl Checker<'_> {
                 }
             }
         }
-        let ty = match tuple {
-            Some(items) => Ty::Tuple(items.into()),
-            None => Ty::List(Arc::new(Ty::union(element_types))),
+        let ty = if fixed_length {
+            Ty::Tuple(element_types.into())
+        } else {
+            Ty::List(Arc::new(Ty::union(element_types)))
         };
         if !ok {
             return Typed { node: None, ty };
@@ -168,7 +157,7 @@ impl Checker<'_> {
         if typed.ty == Ty::Error {
             return typed;
         }
-        let through_trait = if typed.ty.as_list().is_some() {
+        let through_trait = if typed.ty.is_list() {
             self.has_own_behavior(&typed.ty, "Iterable", "iterate")
         } else {
             self.behavior_found(&typed.ty, "Iterable", "iterate")
@@ -215,10 +204,9 @@ impl Checker<'_> {
         // and a type those rules do not read from is read by its `Index`.
         let fixed = Self::fixed_behavior(&base.ty);
         if !fixed && let Some(node) = index.node {
-            let reads = match (base.ty.as_list(), base.ty.operational().widen()) {
-                (Some(_), _) | (None, Ty::String | Ty::Error) => false,
-                (None, _) => !base.ty.is_object(),
-            };
+            let reads = !base.ty.is_list()
+                && !matches!(base.ty.operational().widen(), Ty::String | Ty::Error)
+                && !base.ty.is_object();
             let through_trait = if reads {
                 self.behavior_applies_with(&base.ty, "Index", "at", true)
             } else {
@@ -244,39 +232,57 @@ impl Checker<'_> {
                 return typed;
             }
         }
-        let tuple = match &base.ty {
-            Ty::Tuple(items) => Some(items.clone()),
-            _ => None,
-        };
-        let list_element = base.ty.as_list();
-        let (sequence, element) = match (list_element, base.ty.operational().widen()) {
-            (Some(element), _) => (Sequence::List, element),
-            (None, Ty::String) => (Sequence::String, Ty::String),
-            (None, Ty::Error) => return Typed::ERROR,
-            (None, _) if base.ty.is_object() => {
-                let Some(index_expr) = index_expr else {
-                    return Typed::ERROR;
-                };
-                return self.index_object(&base, &index, &index_expr, span);
-            }
-            (None, other) => {
-                let diagnostic = Diagnostic::error(
-                    format!(
-                        "`[…]` reads from a list or a string, not {}",
-                        other.with_article()
-                    ),
-                    span,
-                )
-                .with_label(base.span, format!("this is {}", other.with_article()));
-                self.report(self.blame(diagnostic, &[base.span]));
+        // After custom Index dispatch a fixed position needs just one item.
+        // Joining every record here also loses which field came from where.
+        if let (Ty::Tuple(items), Ty::Literal(LiteralTy::Int(at))) = (&base.ty, &index.ty) {
+            let (Some(index_node), Some(index_expr)) = (index.node, index_expr) else {
                 return Typed::ERROR;
+            };
+            let Some(position) = tuple_position(at, items.len()) else {
+                let index_span = self.span(index_expr.syntax());
+                let count = match items.len() {
+                    1 => "1 item".to_owned(),
+                    len => format!("{len} items"),
+                };
+                self.report(
+                    Diagnostic::error("this index is out of range", index_span)
+                        .with_primary_label(format!("this is {at}, but the list has {count}"))
+                        .with_note("a negative index counts from the end, so `-1` is the last"),
+                );
+                return Typed::ERROR;
+            };
+            let kind = NodeKind::Index(Sequence::List, base.node, index_node);
+            return Typed::new(self.add_known_index(kind, span), items[position].clone());
+        }
+        let (sequence, element) = if let Some(element) = base.ty.as_list() {
+            (Sequence::List, element)
+        } else {
+            match base.ty.operational().widen() {
+                Ty::String => (Sequence::String, Ty::String),
+                Ty::Error => return Typed::ERROR,
+                _ if base.ty.is_object() => {
+                    let Some(index_expr) = index_expr else {
+                        return Typed::ERROR;
+                    };
+                    return self.index_object(&base, &index, &index_expr, span);
+                }
+                other => {
+                    let diagnostic = Diagnostic::error(
+                        format!(
+                            "`[…]` reads from a list or a string, not {}",
+                            other.with_article()
+                        ),
+                        span,
+                    )
+                    .with_label(base.span, format!("this is {}", other.with_article()));
+                    self.report(self.blame(diagnostic, &[base.span]));
+                    return Typed::ERROR;
+                }
             }
         };
         let (Some(index_node), Some(index_expr)) = (index.node, index_expr) else {
             return Typed::ERROR;
         };
-        // Whether the index is a tuple's, known to be in range.
-        let mut known = false;
         let (kind, ty) = match index.ty.widen() {
             Ty::Range => {
                 let ty = match sequence {
@@ -286,37 +292,7 @@ impl Checker<'_> {
                 (NodeKind::Slice(sequence, base.node, index_node), ty)
             }
             ty if ty.num_kind() == Some(NumKind::Int) => {
-                // An index known before the program runs reads a tuple's
-                // item, which must be there.
-                let item = match (&tuple, &index.ty) {
-                    (Some(items), Ty::Literal(LiteralTy::Int(at))) => {
-                        match tuple_position(at, items.len()) {
-                            Some(position) => {
-                                known = true;
-                                items[position].clone()
-                            }
-                            None => {
-                                let index_span = self.span(index_expr.syntax());
-                                let items = match items.len() {
-                                    1 => "1 item".to_owned(),
-                                    len => format!("{len} items"),
-                                };
-                                self.report(
-                                    Diagnostic::error("this index is out of range", index_span)
-                                        .with_primary_label(format!(
-                                            "this is {at}, but the list has {items}"
-                                        ))
-                                        .with_note(
-                                            "a negative index counts from the end, so `-1` is the last",
-                                        ),
-                                );
-                                return Typed::ERROR;
-                            }
-                        }
-                    }
-                    _ => element,
-                };
-                (NodeKind::Index(sequence, base.node, index_node), item)
+                (NodeKind::Index(sequence, base.node, index_node), element)
             }
             other => {
                 let index_span = self.span(index_expr.syntax());
@@ -332,23 +308,17 @@ impl Checker<'_> {
                 return Typed::ERROR;
             }
         };
-        let node = if known {
-            self.add_known_index(kind, span)
-        } else {
-            self.add(kind, span)
-        };
-        Typed::new(node, ty)
+        Typed::new(self.add(kind, span), ty)
     }
 
     /// `+` on two lists.
     /// Two tuples give a tuple of both's items.
     pub(crate) fn join_lists(&mut self, operands: &Operands, span: Span) -> Option<Typed> {
-        let (left, right) = (operands.left.ty.as_list()?, operands.right.ty.as_list()?);
         let ty = match (&operands.left.ty, &operands.right.ty) {
             (Ty::Tuple(left), Ty::Tuple(right)) => {
                 Ty::Tuple(left.iter().chain(right.iter()).cloned().collect())
             }
-            _ => Ty::List(Arc::new(Ty::union([left, right]))),
+            (left, right) => Ty::List(Arc::new(Ty::union([left.as_list()?, right.as_list()?]))),
         };
         let node = self.add(
             NodeKind::Join(JoinKind::List, operands.left.node, operands.right.node),

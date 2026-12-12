@@ -62,11 +62,13 @@ pub(crate) fn loses_mark(source: &Ty, target: &Ty) -> bool {
     false
 }
 
-/// Whether the tuple's items already have the list's exact record shape
-/// and need no field conversion.
-fn record_items_need_no_coercion(source: &Ty, element: &Ty) -> bool {
+/// A uniform conversion for a tuple of scalar records. Each column is
+/// already of its target type or needs only an integer-to-float conversion.
+/// Decide that directly in one pass instead of joining all pairs of rows.
+/// The outer option distinguishes an unsupported shape from no conversion.
+fn record_items(source: &Ty, element: &Ty, strip: bool) -> Option<Option<Coercion>> {
     let (Ty::Tuple(items), Ty::Object(expected)) = (source, element.unfold()) else {
-        return false;
+        return None;
     };
     if !expected.is_plain()
         || !expected.fields().iter().all(|(_, ty)| {
@@ -76,21 +78,38 @@ fn record_items_need_no_coercion(source: &Ty, element: &Ty) -> bool {
             )
         })
     {
-        return false;
+        return None;
     }
-    items.iter().all(|item| {
+    let mut fields = vec![None; expected.fields().len()];
+    for item in items.iter() {
         let Ty::Object(record) = item else {
-            return false;
+            return None;
         };
-        record.is_plain()
-            && record.fields().len() == expected.fields().len()
-            && expected.fields().iter().all(|(name, target)| {
-                record.field(name).is_some_and(|(_, source)| match source {
-                    Ty::Literal(literal) => literal.base() == *target,
-                    other => other == target,
-                })
-            })
-    })
+        if !record.is_plain() || record.fields().len() != expected.fields().len() {
+            return None;
+        }
+        for ((name, target), field) in expected.fields().iter().zip(&mut fields) {
+            let (_, source) = record.field(name)?;
+            let base = match source {
+                Ty::Literal(literal) => literal.base(),
+                other => other.clone(),
+            };
+            if base == *target {
+                continue;
+            }
+            if !strip || base != Ty::Int || *target != Ty::Float {
+                return None;
+            }
+            field.get_or_insert_with(|| Arc::new(Coercion::Float));
+        }
+    }
+    Some(fields.iter().any(Option::is_some).then(|| {
+        Coercion::List(Arc::new(Coercion::Object {
+            shape: Arc::new(expected.shape()),
+            fields,
+            rests: Vec::new(),
+        }))
+    }))
 }
 
 impl Checker<'_> {
@@ -294,10 +313,8 @@ impl Checker<'_> {
             // object it is taken from.
             Ty::Function(_) if strip => Some(Coercion::Method),
             Ty::List(target_element) => {
-                // An exact shape with unchanged scalar fields needs no
-                // conversion, even after the item types are joined.
-                if record_items_need_no_coercion(source, target_element) {
-                    return None;
+                if let Some(plan) = record_items(source, target_element, strip) {
+                    return plan;
                 }
                 let element = source.as_list()?;
                 self.coercion(&element, target_element, strip)
