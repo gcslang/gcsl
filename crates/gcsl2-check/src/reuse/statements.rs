@@ -16,7 +16,7 @@ use gcsl2_diagnostics::{Diagnostic, FileId};
 
 use super::{Baseline, Declared, ProgramAnswers, UnitId};
 use crate::facts::{Facts, ProgramFacts, ScopeAt, SymbolKey};
-use crate::{Answers, Checker};
+use crate::{Answers, Checker, Definition};
 
 /// The result of checking an unlinked module for an editor.
 pub struct ModuleAnalysis {
@@ -283,6 +283,26 @@ impl Groups {
 }
 
 impl Declared {
+    /// Whether the editor can wait to ask for this definition until it
+    /// needs a whole check. Its group is unchanged and the previous check
+    /// found no separate answer for it, as for a function capturing a
+    /// binding of its directory. This is a scheduling hint only. A failed
+    /// reuse attempt must still ask for every deferred definition.
+    pub fn defer_definition(&self, definition: Definition) -> bool {
+        let Some(reused) = &self.reused else {
+            return false;
+        };
+        let (Some(active), Some(saved), Some(unit)) = (
+            &reused.active_groups,
+            &reused.base.statements,
+            self.defs[definition.0].unit(),
+        ) else {
+            return false;
+        };
+        !active[saved.groups.by_unit[unit.index()]]
+            && !reused.base.answers.contains_key(&definition)
+    }
+
     /// Check a whole unlinked module and retain its answers for an editor.
     /// A failed independence check always uses the ordinary whole check.
     pub fn analyze_session(
@@ -291,19 +311,40 @@ impl Declared {
         answers: &dyn Answers,
         found: &ProgramAnswers,
     ) -> ModuleAnalysis {
-        if let Some(reused) = &self.reused
-            && let Some(active) = &reused.active_groups
-            && let Some(saved) = &reused.base.statements
-            && saved.groups.units == units
-            && let Some((facts, reused_units)) = saved.after_edit(self, answers, active)
-        {
-            return ModuleAnalysis {
-                diagnostics: Vec::new(),
-                facts: Some(facts),
-                baseline: reused.base.clone(),
-                reused_units,
-            };
+        self.try_reuse_session(units, answers)
+            .unwrap_or_else(|| self.analyze_full_session(units, answers, found))
+    }
+
+    /// Check the active groups, if any groups can be reused. If this
+    /// fails or checking needed a deferred answer, use
+    /// [`Self::analyze_full_session`] with the complete set of answers.
+    pub fn try_reuse_session(
+        self: &Arc<Self>,
+        units: &[UnitId],
+        answers: &dyn Answers,
+    ) -> Option<ModuleAnalysis> {
+        let reused = self.reused.as_ref()?;
+        let saved = reused.base.statements.as_ref()?;
+        if saved.groups.units != units {
+            return None;
         }
+        let active = reused.active_groups.as_ref()?;
+        let (facts, reused_units) = saved.after_edit(self, answers, active)?;
+        Some(ModuleAnalysis {
+            diagnostics: Vec::new(),
+            facts: Some(facts),
+            baseline: reused.base.clone(),
+            reused_units,
+        })
+    }
+
+    /// Check every unit, including any left out of a failed reuse attempt.
+    pub fn analyze_full_session(
+        self: &Arc<Self>,
+        units: &[UnitId],
+        answers: &dyn Answers,
+        found: &ProgramAnswers,
+    ) -> ModuleAnalysis {
         let mut checker = Checker::over(self, None, false);
         checker.answers = Some(answers);
         checker.check_unit_set(units);

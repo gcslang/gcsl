@@ -332,17 +332,18 @@ impl Answers for Callees<'_, '_> {
 }
 
 /// Gives the engine the program a request loaded, and asks it what the
-/// program declares, and for every top-level definition's answer, as jobs
+/// program declares, and for the top-level definitions' answers, as jobs
 /// that `jobs` runs: so that a request checks the program from them,
 /// taking each definition's answer rather than checking it again. Each is
-/// remembered, for any other request to the program.
+/// remembered, for any other request to the program. An editor may
+/// defer part of the batch until it knows whether it needs a full check.
 pub(crate) fn declare_and_answer(
     front: &mut Front,
     jobs: &dyn Jobs,
     loaded: Loaded,
     entry: Option<UnitId>,
     phases: &mut Phases,
-) -> (Arc<Declared>, ProgramAnswers) {
+) -> (Arc<Declared>, ProgramAnswers, Vec<CheckDefinition>) {
     // A request that records what checking learns, for tools, checks
     // every unit where it is read: see `Declared::check_unit_statements`.
     // So does a run, which checks on one thread, where answers would only
@@ -359,17 +360,26 @@ pub(crate) fn declare_and_answer(
             .map(UnitStatements)
             .collect()
     };
+    let may_defer = loaded.baseline.is_some();
     front.set(&Program, Some(Arc::new(loaded)));
     let declared = front.ask(&ProgramDeclared);
     phases.end(front.env(), "declaring");
-    let definitions = declared.definitions();
-    let questions: Vec<CheckDefinition> = definitions.into_iter().map(CheckDefinition).collect();
-    let answers = front.ask_all(jobs, &questions);
-    let definitions = questions
+    let mut questions: Vec<_> = declared
+        .definitions()
         .into_iter()
-        .zip(answers)
-        .filter_map(|(question, answer)| Some((question.0, answer?)))
+        .map(CheckDefinition)
         .collect();
+    let mut deferred = Vec::new();
+    if may_defer {
+        questions.retain(|question| {
+            let skip = declared.defer_definition(question.0);
+            if skip {
+                deferred.push(question.clone());
+            }
+            !skip
+        });
+    }
+    let definitions = definition_answers(front, jobs, questions).collect();
     phases.end(front.env(), "definitions");
     let answers = front.ask_all(jobs, &units);
     // The statements of each unit answered one at a time.
@@ -400,19 +410,82 @@ pub(crate) fn declare_and_answer(
             units,
             statements,
         },
+        deferred,
     )
+}
+
+fn definition_answers(
+    front: &Front,
+    jobs: &dyn Jobs,
+    questions: Vec<CheckDefinition>,
+) -> impl Iterator<Item = (Definition, Arc<CheckedDefinition>)> {
+    let answers = front.ask_all(jobs, &questions);
+    questions
+        .into_iter()
+        .zip(answers)
+        .filter_map(|(question, answer)| Some((question.0, answer?)))
+}
+
+/// Do not start another checker on the stack of one checking a body. If
+/// an edit needs an omitted definition or fails the independence checks,
+/// first unwind that attempt and ask for the remaining answers as jobs.
+pub(crate) fn analyze_session(
+    front: &Front,
+    jobs: &dyn Jobs,
+    declared: &Arc<Declared>,
+    units: &[UnitId],
+    found: &mut ProgramAnswers,
+    deferred: Vec<CheckDefinition>,
+) -> gcsl2_check::ModuleAnalysis {
+    let mut request = RequestAnswers::new(front, found);
+    if deferred.is_empty() {
+        return declared.analyze_session(units, &request, found);
+    }
+    request.deferred = &deferred;
+    if let Some(result) = declared.try_reuse_session(units, &request)
+        && !request.missed.get()
+    {
+        return result;
+    }
+    found
+        .definitions
+        .extend(definition_answers(front, jobs, deferred));
+    declared.analyze_full_session(units, &RequestAnswers::new(front, found), found)
 }
 
 /// The answers a request found, with its engine, which a computation that
 /// checks the program on the request's thread asks for a unit's answers it
 /// did not ask for as jobs: see [`Answers::units_first`].
 pub(crate) struct RequestAnswers<'a> {
-    pub(crate) found: &'a ProgramAnswers,
-    pub(crate) front: &'a Front,
+    found: &'a ProgramAnswers,
+    front: &'a Front,
+    deferred: &'a [CheckDefinition],
+    missed: Cell<bool>,
+}
+
+impl<'a> RequestAnswers<'a> {
+    pub(crate) fn new(front: &'a Front, found: &'a ProgramAnswers) -> Self {
+        Self {
+            found,
+            front,
+            deferred: &[],
+            missed: Cell::new(false),
+        }
+    }
 }
 
 impl Answers for RequestAnswers<'_> {
     fn answer(&self, definition: Definition) -> Result<Option<Arc<CheckedDefinition>>, Stopped> {
+        // The deferred subset keeps declaration order. Even a speculative
+        // lookup means the partial pass cannot supply the final result.
+        if !self.deferred.is_empty()
+            && self
+                .deferred
+                .binary_search_by_key(&definition, |q| q.0)
+                .is_ok()
+        {
+            self.missed.set(true);
+        }
         self.found.answer(definition)
     }
 

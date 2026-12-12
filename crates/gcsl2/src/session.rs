@@ -413,7 +413,9 @@ impl Session {
     /// in order: loading the program, declaring it, the definitions'
     /// answers, verified or computed, the top-level statements, letting go
     /// of what the request declared, and, for an analysis, the source map
-    /// and merging the facts. Only with the `count-computations` feature.
+    /// and merging the facts. If an edit requires a full check after all,
+    /// the statements phase includes the deferred definition jobs.
+    /// Only with the `count-computations` feature.
     #[cfg(feature = "count-computations")]
     pub fn phases(&self) -> Vec<(&'static str, std::time::Duration)> {
         std::mem::take(
@@ -538,7 +540,7 @@ impl Session {
             }
         }
         phases.end(front.env(), "loading");
-        let (declared, answers) = checked::declare_and_answer(
+        let (declared, answers, _) = checked::declare_and_answer(
             front,
             jobs,
             checked::Loaded {
@@ -551,10 +553,7 @@ impl Session {
             Some(loaded.entry),
             &mut phases,
         );
-        let request = checked::RequestAnswers {
-            found: &answers,
-            front,
-        };
+        let request = checked::RequestAnswers::new(front, &answers);
         let checked = declared.check_program(loaded.entry, loaded.file, Some(&request));
         #[cfg(feature = "path-check")]
         if crate::path_check::enabled() {
@@ -628,7 +627,7 @@ impl Session {
         let mut facts = None;
         phases.end(front.env(), "loading");
         if any_file {
-            let (declared, answers) = checked::declare_and_answer(
+            let (declared, mut answers, deferred) = checked::declare_and_answer(
                 front,
                 jobs,
                 checked::Loaded {
@@ -645,12 +644,15 @@ impl Session {
                 None,
                 &mut phases,
             );
-            let request = checked::RequestAnswers {
-                found: &answers,
-                front,
-            };
             let (found, learned) = if analyze && self.overlay.recording {
-                let result = declared.analyze_session(&loaded.units, &request, &answers);
+                let result = checked::analyze_session(
+                    front,
+                    jobs,
+                    &declared,
+                    &loaded.units,
+                    &mut answers,
+                    deferred,
+                );
                 let had_diagnostics = !result.diagnostics.is_empty();
                 if let Some(saved) = &self.baseline
                     && Arc::ptr_eq(&saved.snapshot, &result.baseline)
@@ -679,6 +681,7 @@ impl Session {
                 }
                 (result.diagnostics, result.facts)
             } else {
+                let request = checked::RequestAnswers::new(front, &answers);
                 declared.analyze_units(&loaded.units, Some(&request))
             };
             #[cfg(feature = "path-check")]

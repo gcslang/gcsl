@@ -880,6 +880,75 @@ fn body_edits_only_recheck_the_affected_units() {
 }
 
 #[test]
+fn edits_defer_unanswered_captures_but_finish_the_batch_on_fallback() {
+    let top = Path::new("/m");
+    let path = Path::new("/m/recipe/main.gcsl");
+    let source = |body: &str| {
+        format!("base = 1\nfn value(): Int {{ {body} }}\nfn read() {{ value() }}\nanswer = read()")
+    };
+    let mut host = MemoryHost::new()
+        .with_file("/m/mod.gcsl", "")
+        .with_file(path, source("base"))
+        .with_file(
+            "/m/cycle/main.gcsl",
+            "limit = 3\n\
+             fn left(n: Int): Int { if n == 0 { limit } else { right(n - 1) } }\n\
+             fn right(n: Int): Int { if n == 0 { limit } else { left(n - 1) } }",
+        )
+        .with_file("/m/other/main.gcsl", "x = 4\nfn get() { x }");
+    let mut session = Session::new(Arc::new(host.clone()), &Options::new());
+    // Removing the capture also makes its caller independently answerable.
+    // An error forces the complete pass, including the untouched cycle.
+    for (body, reused) in [
+        ("base", Some(0)),
+        ("base + 1", Some(2)),
+        ("42", None),
+        ("missing", Some(0)),
+        ("base + 2", Some(2)),
+    ] {
+        let text = source(body);
+        session.set_text(path, text.clone());
+        host = host.with_file(path, text);
+        let actual = session.analyze_module(&Threads(3), top).unwrap();
+        let counts = session.computations();
+        let mut sources = SourceMap::new();
+        let fresh = crate::analyze_module(
+            &mut sources,
+            Arc::new(host.clone()),
+            &Options::new(),
+            &Sequential,
+            top,
+        )
+        .unwrap();
+        assert_eq!(
+            actual.canonical(&session.sources()),
+            fresh.canonical(&sources),
+            "{body}"
+        );
+        // The new answer can change which facts the groups share. Either
+        // path is valid as long as the resulting facts agree.
+        let Some(reused) = reused else { continue };
+        // Starting a definition can restart it when a worker still
+        // needs its callee. Only a full batch asks for the cycle.
+        assert_eq!(
+            counts.contains_key("CheckGroup"),
+            reused == 0,
+            "{body}: {counts:?} {:?}",
+            actual.diagnostics
+        );
+        if reused != 0 {
+            assert!(counts["CheckDefinition"] < 5, "{body}: {counts:?}");
+        }
+        assert_eq!(
+            counts.get("ReusedUnitStatements").copied().unwrap_or(0),
+            reused,
+            "{body}: {counts:?} {:?}",
+            actual.diagnostics
+        );
+    }
+}
+
+#[test]
 fn statement_reuse_preserves_every_fact_across_edits_in_separate_directories() {
     let top = Path::new("/proj");
     let path = Path::new("/proj/a/child/deeper/main.gcsl");
