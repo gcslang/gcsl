@@ -2840,34 +2840,52 @@ impl Ty {
     /// its payload's could have; for a type parameter, where its bound's.
     /// A field an object type lists without saying where is nowhere.
     pub fn field_origins(&self, name: &str) -> Vec<crate::facts::SymbolKey> {
-        fn add(ty: &Ty, name: &str, found: &mut Vec<crate::facts::SymbolKey>, depth: usize) {
+        fn add(
+            ty: &Ty,
+            name: &str,
+            found: &mut Vec<crate::facts::SymbolKey>,
+            seen: &mut HashMap<SharedType, usize>,
+            depth: usize,
+        ) {
             // Aliases that name each other without end are reported where
             // they are declared.
             if depth > 32 {
                 return;
+            }
+            // The result is a set. An alias reached by a shorter route
+            // can still expose origins beyond the first visit's cutoff.
+            if let Ty::Named(named) = ty
+                && matches!(named.payload(), Ty::Union(_))
+                && let Some(key) = SharedType::alias(ty)
+            {
+                let shallowest = seen.entry(key).or_insert(usize::MAX);
+                if *shallowest <= depth {
+                    return;
+                }
+                *shallowest = depth;
             }
             match ty {
                 Ty::Object(object) => match object.field_origins(name) {
                     Some(places) => found.extend(places.iter().cloned()),
                     None if object.field(name).is_none() => {
                         for spread in object.spreads.iter().rev() {
-                            add(spread, name, found, depth + 1);
+                            add(spread, name, found, seen, depth + 1);
                         }
                     }
                     None => {}
                 },
                 Ty::Union(members) => {
                     for member in members.iter() {
-                        add(member, name, found, depth + 1);
+                        add(member, name, found, seen, depth + 1);
                     }
                 }
-                Ty::Named(named) => add(named.payload(), name, found, depth + 1),
-                Ty::Var(var) => add(&var.bound(), name, found, depth + 1),
+                Ty::Named(named) => add(named.payload(), name, found, seen, depth + 1),
+                Ty::Var(var) => add(&var.bound(), name, found, seen, depth + 1),
                 _ => {}
             }
         }
         let mut found = Vec::new();
-        add(self, name, &mut found, 0);
+        add(self, name, &mut found, &mut HashMap::new(), 0);
         found.sort();
         found.dedup();
         found
@@ -4184,6 +4202,25 @@ mod tests {
             throws: None,
             thunk: false,
         }))
+    }
+
+    #[test]
+    fn field_origins_follow_a_shorter_route_to_a_shared_union() {
+        let alias = |ty, i| {
+            let span = Span::new(gcsl2_diagnostics::FileId::from_index(i), Default::default());
+            let id = DeclId::At(span, Role::Type);
+            let def = Arc::new(TypeDef::new(id, "Row".into(), vec![], DefKind::Alias));
+            def.set_target(ty);
+            Ty::Named(Arc::new(NamedTy::new(def, Vec::new())))
+        };
+        let key = crate::facts::SymbolKey::BuiltIn("value".into());
+        let row = ObjectTy::new(vec![("n".into(), Ty::Int)])
+            .with_origins(Some(Arc::from([("n".into(), Arc::from([key.clone()]))])));
+        let shared = alias(Ty::written_union([Ty::Object(Arc::new(row)), Ty::None]), 0);
+        let deep = (1..32).fold(shared.clone(), alias);
+        // The longer path reaches the alias but cannot follow its payload.
+        let both = Ty::written_union([deep, shared]);
+        assert_eq!(both.field_origins("n"), vec![key]);
     }
 
     #[test]

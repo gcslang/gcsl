@@ -135,7 +135,7 @@ impl Checker<'_> {
         }
         // A value that can be `none` has the members of the rest, which
         // `?.` reads.
-        let ty = if optional || ty.members().contains(&Ty::None) {
+        let ty = if optional || ty.test_members().contains(&Ty::None) {
             ty.subtract(&Ty::None)
         } else {
             ty.clone()
