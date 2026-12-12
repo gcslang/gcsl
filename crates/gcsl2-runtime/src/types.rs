@@ -37,6 +37,9 @@ use crate::key::Key;
 use crate::value::{MarkId, Shape, Value};
 
 mod inspect;
+mod signature;
+
+pub use signature::WrittenSignature;
 
 /// A type, as a value.
 #[derive(Clone, Debug)]
@@ -111,7 +114,7 @@ pub struct RtCallable {
     /// The result's type.
     pub result: RtType,
     /// The type as it is written.
-    pub written: Arc<str>,
+    pub written: WrittenSignature,
 }
 
 /// A use of a declared type.
@@ -767,7 +770,7 @@ impl fmt::Display for RtType {
                 }
                 f.write_str(" }")
             }
-            RtType::Callable(callable) => f.write_str(&callable.written),
+            RtType::Callable(callable) => fmt::Display::fmt(&callable.written, f),
             RtType::AnyCallable => f.write_str("Callable"),
             RtType::StringMap(value) => write!(f, "an object of string keys and {value} values"),
             RtType::Union(members) => {

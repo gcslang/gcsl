@@ -94,6 +94,12 @@ gives you the bounds in `bounds` and the step through `by()`. To supply
 a range, call `Range::stepped` with an `Int`. A step of zero gives
 `None`.
 
+For a type value, `Value::Type` holds an `RtType`. If you match
+`RtType::Callable`, the callable's `written` field is a
+`WrittenSignature`. Use Rust's `Display` to write the signature to a
+stream. It can contain many copies of the same record type. Borrowing
+the signature as a `&str` builds and keeps the whole string.
+
 A Rust type can be narrower than the declared one: an `i64` can't hold
 every `Int`. If an argument doesn't convert, the call throws
 `Error::InvalidArgument`, with the parameter's name and the reason, when

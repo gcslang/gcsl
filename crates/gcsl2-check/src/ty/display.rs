@@ -1,10 +1,12 @@
 //! Write a type for a diagnostic, editor, or runtime signature.
 
+use std::collections::HashMap;
 use std::fmt;
 
+use gcsl2_runtime::types::WrittenSignature;
 use gcsl2_syntax::name;
 
-use super::{FnTy, Literal, ObjectTy, Ty};
+use super::{Branch, FnTy, Literal, ObjectTy, Ty};
 
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -21,25 +23,94 @@ impl fmt::Display for FnTy {
 impl FnTy {
     /// Keep the written part of runtime types independent of the editor's
     /// presentation limits and of an object's hidden definitions.
-    pub(crate) fn runtime_signature(&self) -> String {
-        let mut text = String::new();
+    pub(crate) fn runtime_signature(&self) -> WrittenSignature {
+        let mut text = Signature::default();
         Printer {
             out: &mut text,
             remaining: None,
         }
         .function(self)
         .expect("writing to a String");
-        text
+        text.finish()
+    }
+}
+
+trait Output: fmt::Write {
+    fn shared(&mut self, _ty: &Ty) -> Result<bool, fmt::Error> {
+        Ok(false)
+    }
+}
+
+impl Output for fmt::Formatter<'_> {}
+
+/// Most signatures fit in one string. Only separate out a repeated
+/// branch once the signature is large enough to benefit from sharing.
+#[derive(Default)]
+struct Signature {
+    text: String,
+    pieces: Vec<WrittenSignature>,
+    visits: usize,
+    done: HashMap<Branch, (Ty, WrittenSignature)>,
+}
+
+impl Signature {
+    fn flush(&mut self) {
+        if !self.text.is_empty() {
+            self.pieces.push(std::mem::take(&mut self.text).into());
+        }
+    }
+
+    fn finish(mut self) -> WrittenSignature {
+        if self.pieces.is_empty() {
+            return self.text.into();
+        }
+        self.flush();
+        WrittenSignature::join(self.pieces)
+    }
+}
+
+impl fmt::Write for Signature {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
+impl Output for Signature {
+    fn shared(&mut self, ty: &Ty) -> Result<bool, fmt::Error> {
+        self.visits += 1;
+        if self.visits <= 32 {
+            return Ok(false);
+        }
+        let Some(key) = Branch::of(ty) else {
+            return Ok(false);
+        };
+        self.flush();
+        if let Some((_, piece)) = self.done.get(&key) {
+            self.pieces.push(piece.clone());
+            return Ok(true);
+        }
+        let outer = std::mem::take(&mut self.pieces);
+        Printer {
+            out: self,
+            remaining: None,
+        }
+        .inline(ty)?;
+        self.flush();
+        let piece = WrittenSignature::join(std::mem::replace(&mut self.pieces, outer));
+        self.done.insert(key, (ty.clone(), piece.clone()));
+        self.pieces.push(piece);
+        Ok(true)
     }
 }
 
 struct Printer<'a> {
-    out: &'a mut dyn fmt::Write,
+    out: &'a mut dyn Output,
     remaining: Option<usize>,
 }
 
 impl<'a> Printer<'a> {
-    fn for_display(out: &'a mut dyn fmt::Write) -> Self {
+    fn for_display(out: &'a mut dyn Output) -> Self {
         Self {
             out,
             remaining: Some(512),
@@ -51,6 +122,13 @@ impl<'a> Printer<'a> {
     /// diagnostic or hover never has to construct the expanded tree.
     /// Scalars, including the alternatives of a literal union, are free.
     fn ty(&mut self, ty: &Ty) -> fmt::Result {
+        if self.remaining.is_none() && self.out.shared(ty)? {
+            return Ok(());
+        }
+        self.inline(ty)
+    }
+
+    fn inline(&mut self, ty: &Ty) -> fmt::Result {
         let compound = match ty {
             Ty::List(_)
             | Ty::Tuple(_)

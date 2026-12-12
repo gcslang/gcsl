@@ -21,6 +21,20 @@ fn check(source: &str, expected: &str) {
 }
 
 #[test]
+fn a_runtime_signature_prints_every_occurrence_of_shared_fields() {
+    use std::fmt::Write;
+
+    let mut text = String::from("let v0 = { key = 1 }\n");
+    let mut written = String::from("{ key: 1 }");
+    for i in 0..10 {
+        writeln!(text, "let v{} = {{ left = v{i}; right = v{i} }}", i + 1).unwrap();
+        written = format!("{{ left: {written}; right: {written} }}");
+    }
+    text.push_str("let f = (_foo: typeof v10) => 1\ntypeof f");
+    check(&text, &format!("(_foo: {written}): 1"));
+}
+
+#[test]
 fn a_bounded_enum_and_its_members_implement_the_applied_trait() {
     check(
         "type Source<T> = trait { fn first(): T }
