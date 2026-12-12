@@ -1,5 +1,6 @@
 //! Compare the static metadata a host reads with ordinary GCSL values.
 
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -27,6 +28,10 @@ fn metadata(text: &str) -> String {
 }
 
 fn loaded_metadata(loaded: Loaded) -> String {
+    property_value(loaded).to_string()
+}
+
+fn property_value(loaded: Loaded) -> Value {
     assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
     let program = loaded.program.expect("checked");
     let Stop::Finished(Ok(handle)) = program.request(Want::Look(program.root())).run() else {
@@ -39,7 +44,7 @@ fn loaded_metadata(loaded: Loaded) -> String {
     let [(_, value)] = definition.properties() else {
         panic!("expected one property")
     };
-    value.to_string()
+    value.clone()
 }
 
 fn rejected(text: &str, message: &str) {
@@ -143,6 +148,26 @@ fn a_property_preserves_member_marks_and_converts_union_payloads() {
         ),
         "{ x = B{ b = 3 } }"
     );
+}
+
+#[test]
+fn property_lowering_handles_long_chains_of_annotated_constants() {
+    let mut source = String::from("property p(x: Any)\nlet n0: Any = 1\n");
+    for i in 0..2000 {
+        writeln!(source, "let n{}: Any = [n{i}]", i + 1).unwrap();
+    }
+    source.push_str("#[p(n2000)] fn f(): Int { 1 }\nf");
+    let Value::Object(fields) = property_value(load(&source)) else {
+        panic!("expected a record")
+    };
+    let mut item = fields.get("x").unwrap();
+    for _ in 0..2000 {
+        let Value::List(list) = item else {
+            panic!("expected a list")
+        };
+        item = list.get(0).unwrap();
+    }
+    assert_eq!(item.to_string(), "1");
 }
 
 #[test]

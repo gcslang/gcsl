@@ -254,6 +254,8 @@ pub struct DefinitionProperties {
     /// Each property's key, as `lib:timeout`, and whether it is
     /// `repeated`, in the order `values` gives them.
     pub keys: Box<[(Arc<str>, bool)]>,
+    /// Where each property was declared, in the same order as `keys`.
+    pub declarations: Box<[Span]>,
     /// A body of the definition's fragment, of no inputs, that reads
     /// nothing around it, whose entry gives a list of the properties'
     /// values, in the order of `keys`: each the object of its arguments,
@@ -3346,6 +3348,7 @@ impl ProgramBuilder {
         for (owner, properties) in std::mem::take(&mut self.properties) {
             let properties = Arc::new(DefinitionProperties {
                 keys: properties.keys.clone(),
+                declarations: properties.declarations.clone(),
                 values: body(properties.values),
             });
             fragments[fragment_of(owner).index()]

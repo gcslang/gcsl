@@ -146,12 +146,36 @@ impl fmt::Debug for ExternValue {
 #[derive(Debug)]
 pub struct PropertyData {
     key: Arc<str>,
+    repeated: bool,
+    place: Option<gcsl2_diagnostics::Span>,
 }
 
 impl PropertyData {
     /// The declaration whose key is `key`.
     pub fn new(key: Arc<str>) -> Self {
-        Self { key }
+        Self {
+            key,
+            repeated: false,
+            place: None,
+        }
+    }
+
+    /// A source declaration. Two local declarations can have the same
+    /// public key but give differently typed records.
+    pub fn declaration(key: Arc<str>, repeated: bool, place: gcsl2_diagnostics::Span) -> Self {
+        Self {
+            key,
+            repeated,
+            place: Some(place),
+        }
+    }
+
+    pub(crate) fn place(&self) -> Option<gcsl2_diagnostics::Span> {
+        self.place
+    }
+
+    pub(crate) fn repeated(&self) -> bool {
+        self.repeated
     }
 
     /// Its key, as `lib:timeout`.

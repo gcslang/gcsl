@@ -199,7 +199,11 @@ impl Checker<'_> {
             return Typed::ERROR;
         };
         let mark = self.runtime_mark(named);
-        let data = Arc::new(PropertyData::new(self.property_key(id)));
+        let data = Arc::new(PropertyData::declaration(
+            self.property_key(id),
+            self.property_repeated(id),
+            self.scopes.bindings[self.defs[id.0].binding().0].name_span,
+        ));
         let value = Value::Extern(ExternValue::new_checked_elsewhere(mark, data));
         let node = self.add(NodeKind::Const(value), span);
         Typed::new(node, ty)
@@ -229,6 +233,7 @@ impl Checker<'_> {
         let body = self.builder.begin_body(0);
         let mut lowered = Lowered::new();
         let mut keys = Vec::with_capacity(groups.len());
+        let mut declarations = Vec::with_capacity(groups.len());
         let mut items = Vec::with_capacity(groups.len());
         let mut ok = true;
         for (def, uses) in groups {
@@ -252,6 +257,7 @@ impl Checker<'_> {
                 objects[0]
             };
             keys.push((self.property_key(def), repeated));
+            declarations.push(self.scopes.bindings[self.defs[def.0].binding().0].name_span);
             items.push(value);
         }
         let entry = self.list_of(&items, span);
@@ -260,6 +266,7 @@ impl Checker<'_> {
         ok.then(|| {
             Arc::new(DefinitionProperties {
                 keys: keys.into(),
+                declarations: declarations.into(),
                 values: body,
             })
         })
@@ -286,23 +293,25 @@ impl Checker<'_> {
             let value = property
                 .args
                 .get(index)
-                .cloned()
-                .flatten()
-                .or_else(|| defaults.get(index).cloned().flatten());
+                .and_then(Option::as_ref)
+                .or_else(|| defaults.get(index).and_then(Option::as_ref));
+            let name = param.name.clone()?;
             // A rest parameter left empty is given an empty list.
-            let value = match value {
-                Some(value) => value,
-                None if param.rest => Arc::new(ConstantValue::List(Vec::new())),
-                None => return None,
+            let Some(value) = value else {
+                if !param.rest {
+                    return None;
+                }
+                let node = self.list_of(&[], span);
+                fields.push((name, self.slot(node)));
+                continue;
             };
             let target = if param.rest {
                 Ty::List(Arc::new(param.ty.clone()))
             } else {
                 param.ty.clone()
             };
-            let (slot, source) = self.lower_constant(&value, span, lowered)?;
+            let (slot, source) = self.lower_constant(value, span, lowered)?;
             let node = self.constant_as(slot, &source, &target, span);
-            let name = param.name.clone()?;
             fields.push((name, self.slot(node)));
         }
         let named: Vec<(&str, SlotAt)> =
@@ -329,12 +338,44 @@ impl Checker<'_> {
         span: Span,
         lowered: &mut Lowered,
     ) -> Option<(SlotAt, Ty)> {
-        let shared = Arc::strong_count(value) > 1;
-        let key = Arc::as_ptr(value);
-        if shared && let Some(made) = lowered.get(&key) {
-            return Some(made.clone());
+        // A chain of bindings has no syntactic nesting limit. Visit each
+        // value after its inputs, without recursing through that chain.
+        let mut pending = vec![(value, false)];
+        while let Some((next, ready)) = pending.pop() {
+            let key = Arc::as_ptr(next);
+            if lowered.contains_key(&key) {
+                continue;
+            }
+            if !ready && !matches!(&**next, ConstantValue::Type(_) | ConstantValue::Literal(_)) {
+                pending.push((next, true));
+                match &**next {
+                    ConstantValue::List(items) => {
+                        pending.extend(items.iter().rev().map(|item| (item, false)));
+                    }
+                    ConstantValue::Object(fields) => {
+                        pending.extend(fields.iter().rev().map(|(_, item)| (item, false)));
+                    }
+                    ConstantValue::Mark(_, item) | ConstantValue::Convert(item, _) => {
+                        pending.push((item, false));
+                    }
+                    ConstantValue::Type(_) | ConstantValue::Literal(_) => {}
+                }
+                continue;
+            }
+            let made = self.lower_ready(next, span, lowered)?;
+            lowered.insert(key, made);
         }
-        let (node, ty) = match &**value {
+        lowered.get(&Arc::as_ptr(value)).cloned()
+    }
+
+    fn lower_ready(
+        &mut self,
+        value: &ConstantValue,
+        span: Span,
+        lowered: &Lowered,
+    ) -> Option<(SlotAt, Ty)> {
+        let input = |item: &Constant| lowered[&Arc::as_ptr(item)].clone();
+        let (node, ty) = match value {
             ConstantValue::Literal(literal) => {
                 let ty = match literal {
                     Value::Int(n) => Ty::Literal(crate::Literal::Int(n.clone())),
@@ -355,7 +396,7 @@ impl Checker<'_> {
                 let mut slots = Vec::with_capacity(items.len());
                 let mut types = Vec::with_capacity(items.len());
                 for item in items {
-                    let (slot, ty) = self.lower_constant(item, span, lowered)?;
+                    let (slot, ty) = input(item);
                     slots.push(slot);
                     types.push(ty);
                 }
@@ -365,7 +406,7 @@ impl Checker<'_> {
                 let mut slots = Vec::with_capacity(fields.len());
                 let mut types = Vec::with_capacity(fields.len());
                 for (name, item) in fields {
-                    let (slot, ty) = self.lower_constant(item, span, lowered)?;
+                    let (slot, ty) = input(item);
                     slots.push((&**name, slot));
                     types.push((name.clone(), ty));
                 }
@@ -375,7 +416,7 @@ impl Checker<'_> {
                 )
             }
             ConstantValue::Mark(named, value) => {
-                let (slot, source) = self.lower_constant(value, span, lowered)?;
+                let (slot, source) = input(value);
                 let node = self.constant_as(slot, &source, named.payload(), span);
                 let mark = self.runtime_mark(named);
                 (
@@ -384,18 +425,14 @@ impl Checker<'_> {
                 )
             }
             ConstantValue::Convert(value, target) => {
-                let (slot, source) = self.lower_constant(value, span, lowered)?;
+                let (slot, source) = input(value);
                 (
                     self.constant_as(slot, &source, target, span),
                     target.clone(),
                 )
             }
         };
-        let made = (self.slot(node), ty);
-        if shared {
-            lowered.insert(key, made.clone());
-        }
-        Some(made)
+        Some((self.slot(node), ty))
     }
 
     /// A list of the values in `items`, slots of the body being built.
@@ -760,6 +797,7 @@ impl Checker<'_> {
         expr: &Expr,
         node: NodeId,
         ty: &Ty,
+        written: bool,
     ) -> Option<Constant> {
         // A literal, a type or a member: the constant it was made as.
         if let NodeKind::Const(value) = self.builder.kind(node) {
@@ -799,11 +837,13 @@ impl Checker<'_> {
         let recorder = self.recorder.take();
         let constant = self.constant(expr).ok();
         self.recorder = recorder;
-        match self.builder.kind(node) {
-            NodeKind::IntToFloat(_) | NodeKind::Coerce(_, _) => {
-                Some(Arc::new(ConstantValue::Convert(constant?, ty.clone())))
-            }
-            _ => constant,
+        // Keep even a conversion that is a no-op at runtime. Otherwise
+        // each annotated list of an earlier list (say, as `Any`) would
+        // add another level to the type rebuilt during lowering.
+        if written {
+            Some(Arc::new(ConstantValue::Convert(constant?, ty.clone())))
+        } else {
+            constant
         }
     }
 
