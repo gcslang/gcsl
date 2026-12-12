@@ -2,14 +2,21 @@
 
 use gcsl2_syntax::literal::parse_number;
 
-/// The most separators a name is split at, beyond which splitting is not
-/// tried: each one doubles the ways to split it.
+/// The most separators a name is split at and ways to show in a diagnostic.
 const MAX_SEPARATORS: usize = 10;
+const MAX_SUGGESTIONS: usize = 3;
+
+#[derive(Default)]
+pub(crate) struct Splits<'a> {
+    pub suggestions: Vec<String>,
+    /// The words of *all* valid splits, including ones not displayed, for
+    /// suppressing unused-binding warnings. Repetitions do not matter.
+    pub words: Vec<&'a str>,
+}
 
 /// The ways to read `name` as operands joined by `+` and `-`, such as `i+1`
 /// as `i + 1`, in which every operand is a number or satisfies `is_known`.
-/// Each way is the text with spaces around the operators.
-pub(crate) fn splits(name: &str, is_known: impl Fn(&str) -> bool) -> Vec<String> {
+pub(crate) fn splits(name: &str, is_known: impl Fn(&str) -> bool) -> Splits<'_> {
     // Where a `+` or `-` could be an operator: not first, since a name
     // cannot start with one.
     let mut separators = [0; MAX_SEPARATORS];
@@ -17,7 +24,7 @@ pub(crate) fn splits(name: &str, is_known: impl Fn(&str) -> bool) -> Vec<String>
     for (at, c) in name.char_indices().skip(1) {
         if matches!(c, '+' | '-') {
             if len == MAX_SEPARATORS {
-                return Vec::new();
+                return Splits::default();
             }
             separators[len] = at;
             len += 1;
@@ -29,42 +36,72 @@ pub(crate) fn splits(name: &str, is_known: impl Fn(&str) -> bool) -> Vec<String>
         |part: &str| part.starts_with(|c: char| c.is_ascii_digit()) && parse_number(part).is_ok();
     let is_operand = |part: &str| !part.is_empty() && (is_known(part) || is_number(part));
     match separators {
-        [] => return Vec::new(),
-        [at] => {
-            return if is_operand(&name[..*at]) && is_operand(&name[at + 1..]) {
-                vec![spaced(name, separators, 1)]
+        [] => return Splits::default(),
+        &[at] => {
+            let (left, right) = (&name[..at], &name[at + 1..]);
+            return if is_operand(left) && is_operand(right) {
+                Splits {
+                    suggestions: vec![spaced(name, separators, 1)],
+                    words: vec![left, &name[at..=at], right],
+                }
             } else {
-                Vec::new()
+                Splits::default()
             };
         }
         _ => {}
     }
 
-    let mut found = Vec::new();
+    let mut found = Splits::default();
     // Keep only valid prefixes. Each separator owns a range of choices
     // ending there, so every possible operand is checked at most once.
     // Grouping by the last (highest) bit keeps suggestions in mask order.
     let mut choices = Vec::new();
     let mut ranges = [const { 0..0 }; MAX_SEPARATORS];
+    // Only the first three choices of a prefix can reach the first three
+    // suggestions. Separately track which operators occur on *any* path
+    // to it, so we can recover all the words without expanding every path.
+    let mut operators = [0u16; MAX_SEPARATORS];
+    let mut operands = Vec::new();
+    let mut used = 0;
     for (bit, &at) in separators.iter().enumerate() {
         let mark = 1u16 << bit;
+        operators[bit] = mark;
         let first = choices.len();
         if is_operand(&name[..at]) {
             choices.push(mark);
+            operands.push((mark, &name[..at]));
         }
         for (previous, &start) in separators[..bit].iter().enumerate() {
             let range = ranges[previous].clone();
             if !range.is_empty() && is_operand(&name[start + 1..at]) {
-                for i in range {
+                operands.push((mark, &name[start + 1..at]));
+                operators[bit] |= operators[previous];
+                for i in range.take(MAX_SUGGESTIONS - (choices.len() - first)) {
                     choices.push(choices[i] | mark);
                 }
             }
         }
         ranges[bit] = first..choices.len();
         if first < choices.len() && is_operand(&name[at + 1..]) {
-            for &choice in &choices[first..] {
-                found.push(spaced(name, &separators[..=bit], choice));
+            used |= operators[bit];
+            found.words.push(&name[at + 1..]);
+            let left = MAX_SUGGESTIONS - found.suggestions.len();
+            for &choice in choices[first..].iter().take(left) {
+                found
+                    .suggestions
+                    .push(spaced(name, &separators[..=bit], choice));
             }
+        }
+    }
+    // Any valid operand ending at a used operator can join the same suffix.
+    for (mark, operand) in operands {
+        if used & mark != 0 {
+            found.words.push(operand);
+        }
+    }
+    for (bit, &at) in separators.iter().enumerate() {
+        if used & (1 << bit) != 0 {
+            found.words.push(&name[at..=at]);
         }
     }
     found
@@ -212,19 +249,27 @@ mod tests {
 
     #[test]
     fn splits_into_known_names_and_numbers() {
-        let known = |name: &str| matches!(name, "i" | "total" | "count" | "total-count");
-        assert_eq!(splits("i+1", known), ["i + 1"]);
+        let suggestions = |name| {
+            splits(name, |part| {
+                matches!(part, "i" | "total" | "count" | "total-count")
+            })
+            .suggestions
+        };
+        assert_eq!(suggestions("i+1"), ["i + 1"]);
         assert_eq!(
-            splits("total-count-1", known),
+            suggestions("total-count-1"),
             ["total-count - 1", "total - count - 1"]
         );
-        assert_eq!(splits("x-1", known), Vec::<String>::new());
-        assert_eq!(splits("i-x", known), Vec::<String>::new());
-        assert_eq!(splits("i+0x1f", known), ["i + 0x1f"]);
-        assert_eq!(splits("i+1e-3", known), ["i + 1e-3"]);
-        assert_eq!(splits("γ-1+2", |part| part == "γ"), ["γ - 1 + 2"]);
-        assert_eq!(splits("i-", known), Vec::<String>::new());
-        assert_eq!(splits("i", known), Vec::<String>::new());
+        assert!(suggestions("x-1").is_empty());
+        assert!(suggestions("i-x").is_empty());
+        assert_eq!(suggestions("i+0x1f"), ["i + 0x1f"]);
+        assert_eq!(suggestions("i+1e-3"), ["i + 1e-3"]);
+        assert_eq!(
+            splits("γ-1+2", |part| part == "γ").suggestions,
+            ["γ - 1 + 2"]
+        );
+        assert!(suggestions("i-").is_empty());
+        assert!(suggestions("i").is_empty());
     }
 
     #[test]
@@ -256,7 +301,22 @@ mod tests {
                     })
                 })
                 .collect();
-            assert_eq!(splits(name, known), expected, "{name:?}");
+            let found = splits(name, known);
+            assert_eq!(
+                found.suggestions,
+                expected[..expected.len().min(3)],
+                "{name:?}"
+            );
+            let words = expected.iter().flat_map(|text| text.split(' '));
+            let expected_words = words.collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                found
+                    .words
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>(),
+                expected_words,
+                "{name:?}"
+            );
             if name.len() < 6 {
                 for c in ['x', '1', '-', '+'] {
                     check(&format!("{name}{c}"));
@@ -264,6 +324,8 @@ mod tests {
             }
         }
         check("");
+        check("x-x-x-x-x-x-x-x-x-x-x");
+        check("x+1-x+x-x+1-x+x+1-x");
     }
 
     #[test]
@@ -274,11 +336,13 @@ mod tests {
             true
         };
         let name = "x-x-x-x-x-x-x-x-x-x-x";
-        assert_eq!(splits(name, known).len(), 1023);
+        let found = splits(name, known);
+        assert_eq!(found.suggestions.len(), 3);
+        assert!(found.words.contains(&"x-x-x-x-x-x-x-x"));
         // Every contiguous range of operands except the name itself.
         assert!(calls.get() < 11 * 12 / 2);
         calls.set(0);
-        assert!(splits(&format!("{name}-x"), known).is_empty());
+        assert!(splits(&format!("{name}-x"), known).suggestions.is_empty());
         assert_eq!(calls.get(), 0);
     }
 

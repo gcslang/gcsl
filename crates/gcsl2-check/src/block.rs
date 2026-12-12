@@ -3321,9 +3321,9 @@ impl Checker<'_> {
         let found = if name_ref.token().kind() == SyntaxKind::Ident {
             splits(name, |part| self.scopes.lookup(part).is_some())
         } else {
-            Vec::new()
+            Default::default()
         };
-        if !found.is_empty() {
+        if !found.suggestions.is_empty() {
             diagnostic = diagnostic.with_note(format!(
                 "names can contain `-` and `+`, so {} is one name",
                 quoted(name)
@@ -3331,8 +3331,8 @@ impl Checker<'_> {
         }
         // A binding the author most likely meant is used, as far as warnings
         // about unused bindings go: they would only add noise.
-        let mut meant = Vec::new();
-        match &found[..] {
+        let mut typo = None;
+        match &found.suggestions[..] {
             [] => {
                 if let Some(similar) = similar(name, self.scopes.names()) {
                     diagnostic = diagnostic.with_possible_suggestion(
@@ -3340,7 +3340,7 @@ impl Checker<'_> {
                         span,
                         name::display(similar),
                     );
-                    meant.push(similar.to_owned());
+                    typo = Some(similar.to_owned());
                 }
             }
             [only] => {
@@ -3349,22 +3349,15 @@ impl Checker<'_> {
                     span,
                     only,
                 );
-                meant.extend(only.split(' ').map(str::to_owned));
             }
             several => {
-                for split in several.iter().take(3) {
+                for split in several {
                     diagnostic = diagnostic.with_possible_suggestion(
                         format!("perhaps `{split}`"),
                         span,
                         split,
                     );
                 }
-                meant.extend(
-                    several
-                        .iter()
-                        .flat_map(|split| split.split(' '))
-                        .map(str::to_owned),
-                );
             }
         }
         diagnostic = self.explain_undeclared(name, diagnostic);
@@ -3374,8 +3367,8 @@ impl Checker<'_> {
                 quoted(name)
             ));
         }
-        for name in meant {
-            if let Some((id, _)) = self.scopes.lookup(&name) {
+        for name in found.words.into_iter().chain(typo.as_deref()) {
+            if let Some((id, _)) = self.scopes.lookup(name) {
                 self.scopes.bindings[id.0].read = true;
             }
         }
