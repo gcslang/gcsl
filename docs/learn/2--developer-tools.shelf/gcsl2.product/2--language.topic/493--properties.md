@@ -1,9 +1,8 @@
 ---
 title: Properties
 type: concept
-description: How a GCSL 2 property, declared with property, attaches
-  constant metadata to a declaration with #[name(…)], for kinds, tools and
-  hosts to read without running the program.
+description: How to attach constant metadata to a GCSL 2 declaration so
+  that kinds, tools, and hosts can read it without running the program.
 related:
   - gcsl2/language/kinds
   - gcsl2/language/functions
