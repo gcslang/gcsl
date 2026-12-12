@@ -2313,10 +2313,11 @@ impl<'p> Machine<'p> {
             .iter()
             .map(|slot| env.slot(program, *slot).clone())
             .collect();
-        if let Some(plan) = Fold::plan(env.fragment, self.code(), node, &items) {
-            let initial = carried.pop().expect("one accumulator");
-            let fails = self.code().body(node.body).slot_fails(plan.slot);
-            carried.push(Lazy::fold(plan, initial, self.context.clone(), fails));
+        if let Some(plans) = Fold::plan(env.fragment, self.code(), node, &items) {
+            for (slot, plan) in carried.iter_mut().zip(plans) {
+                let fails = self.code().body(node.body).slot_fails(plan.slot);
+                *slot = Lazy::fold(plan, slot.clone(), self.context.clone(), fails);
+            }
             self.loop_result(node, carried, Vec::new(), None);
             return Ok(());
         }

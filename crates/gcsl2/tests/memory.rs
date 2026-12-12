@@ -128,6 +128,19 @@ fn range_arithmetic_keeps_one_recipe_for_the_reduction() {
 }
 
 #[test]
+fn independent_updates_on_a_descending_range_keep_one_recipe_each() {
+    let program = |n| {
+        format!(
+            "let mut a = 0\nlet mut b = 0\nfor i in ({n}..=0).step(-3) {{ a += i; b += 1 }}\n[a, b]"
+        )
+    };
+    let (small, _) = measure(&program(100));
+    let (large, left) = measure(&program(300_000));
+    assert!(large <= small + KEPT, "kept {small} then {large}");
+    assert_eq!(left, 0);
+}
+
+#[test]
 fn an_iteration_frees_what_its_collected_values_do_not_need() {
     // Each item keeps only the slots its value reads: `{ v = b }` needs `b`,
     // which needs `a` and `i`, but not `unused`.

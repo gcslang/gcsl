@@ -3,8 +3,6 @@
 //! produces a lazy field. Only forcing that field needs the initial value,
 //! and only asking for its identity hashes the intermediate recipes.
 
-use std::ops::RangeInclusive;
-
 use super::{
     ArithOp, BodyId, EvalError, ExitKind, Fragment, FragmentId, Int, Items, NodeId, NodeKind,
     NumKind, Slot, SlotRef, Span, TraceStep, Value, int_arith, record,
@@ -15,10 +13,39 @@ pub(crate) struct Fold {
     pub(crate) fragment: FragmentId,
     pub(crate) body: BodyId,
     pub(crate) slot: Slot,
-    pub(crate) items: RangeInclusive<i64>,
+    items: Steps,
     pub(super) span: Span,
     pub(super) read: Span,
     code: Vec<Instruction>,
+}
+
+/// A nonempty finite progression. The last value is an actual item,
+/// even if the written end is exclusive or the step jumps over it.
+#[derive(Clone, Copy)]
+struct Steps {
+    first: i64,
+    last: i64,
+    by: i64,
+}
+
+impl Steps {
+    fn new(range: &crate::SteppedRange) -> Option<Self> {
+        let (first, end) = range.ends().ok()?;
+        let (first, end, by) = (first.to_i64()?, end.to_i64()?, range.by().to_i64()?);
+        if (by > 0 && first > end) || (by < 0 && first < end) {
+            return None;
+        }
+        let distance = first
+            .abs_diff(end)
+            .checked_sub(u64::from(!range.bounds.inclusive))?;
+        let offset = distance - distance % by.unsigned_abs();
+        let last = if by > 0 {
+            first.checked_add_unsigned(offset)?
+        } else {
+            first.checked_sub_unsigned(offset)?
+        };
+        Some(Self { first, last, by })
+    }
 }
 
 enum Instruction {
@@ -28,6 +55,15 @@ enum Instruction {
 }
 
 impl Fold {
+    pub(crate) fn items(&self) -> impl Iterator<Item = i64> {
+        let Steps { first, last, by } = self.items;
+        std::iter::successors(Some(first), move |&item| (item != last).then(|| item + by))
+    }
+
+    pub(crate) fn last(&self) -> i64 {
+        self.items.last
+    }
+
     /// Accept only an unconditional update which reads the previous value
     /// first. A call, a conversion, another capture or any choice of exit
     /// needs the ordinary loop machinery.
@@ -36,46 +72,58 @@ impl Fold {
         code: &Fragment,
         node: &LoopNode,
         items: &Items,
-    ) -> Option<Self> {
+    ) -> Option<Vec<Self>> {
         let Items::Range(range) = items else {
             return None;
         };
-        if range.by().to_i64() != Some(1) {
-            return None;
-        }
-        let (next, end) = range.ends().ok()?;
-        let last = end
-            .to_i64()?
-            .checked_sub(i64::from(!range.bounds.inclusive))?;
-        let items = next.to_i64()?..=last;
         let [exit] = node.exits.as_slice() else {
             return None;
         };
-        let [slot] = exit.carried.as_slice() else {
-            return None;
-        };
+        let count = node.initial.len();
         let body = code.body(node.body);
-        if items.is_empty()
-            || node.collect
+        if node.collect
             || node.returns
-            || node.initial.len() != 1
+            || count == 0
+            || exit.carried.len() != count
             || exit.kind != ExitKind::Next
             || exit.value.is_some()
             || !matches!(&code.node(node.control).kind, NodeKind::Const(Value::Int(n)) if n.to_i64() == Some(0))
-            || body.input_count() != 2
-            || body.slot_count() != 3
-            || body.is_step(*slot)
+            || body.input_count() != 1 + count
+            || body.slot_count() != 1 + 2 * count
         {
             return None;
         }
-        let root = body.initializer(*slot)?;
+        // Each accumulator must read only its own previous input and
+        // the current item. Build all plans before replacing any slot.
+        let items = Steps::new(range)?;
+        exit.carried
+            .iter()
+            .enumerate()
+            .map(|(i, &slot)| {
+                Self::update(fragment, code, node.body, items, slot, Slot::new(1 + i))
+            })
+            .collect()
+    }
+
+    fn update(
+        fragment: FragmentId,
+        code: &Fragment,
+        body: BodyId,
+        items: Steps,
+        slot: Slot,
+        input: Slot,
+    ) -> Option<Self> {
+        if code.body(body).is_step(slot) {
+            return None;
+        }
+        let root = code.body(body).initializer(slot)?;
         let NodeKind::Arith(op, NumKind::Int, lhs, rhs) = code.node(root).kind else {
             return None;
         };
         let NodeKind::Load(previous) = code.node(lhs).kind else {
             return None;
         };
-        if previous != SlotRef::local(Slot::new(1)) || op == ArithOp::Div {
+        if previous != SlotRef::local(input) || op == ArithOp::Div {
             return None;
         }
         let mut operations = Vec::new();
@@ -83,8 +131,8 @@ impl Fold {
         operations.push(Instruction::Apply(op, root, rhs));
         Some(Self {
             fragment,
-            body: node.body,
-            slot: *slot,
+            body,
+            slot,
             items,
             span: code.node(root).span,
             read: code.node(lhs).span,
@@ -122,7 +170,7 @@ impl Fold {
     pub(super) fn run(&self, code: &Fragment, initial: Int) -> Result<Value, EvalError> {
         let mut stack = Vec::with_capacity(self.code.len() + 1);
         stack.push(initial);
-        for item in self.items.clone() {
+        for item in self.items() {
             for instruction in &self.code {
                 match instruction {
                     Instruction::Item => stack.push(Int::from(item)),
@@ -134,7 +182,7 @@ impl Fold {
                             let mut error = super::arithmetic_error(code, kind, id, rhs);
                             // Every later iteration needs this one at the
                             // same span. The trace records that step once.
-                            if item != *self.items.end() {
+                            if item != self.last() {
                                 record(&mut error, TraceStep::Value(self.read));
                             }
                             error
@@ -161,19 +209,25 @@ mod tests {
 
     #[test]
     fn a_fold_keeps_the_chain_identity_before_and_after_it_runs() {
-        for reads_item in [true, false] {
+        for (first, end, by, reads_item) in [
+            (-2, 100, 1, true),
+            (-2, 100, 1, false),
+            (100, -2, -4, true),
+            (100, -2, -4, false),
+            (i64::MAX, i64::MIN, i64::MIN, true),
+            (i64::MIN, i64::MAX, i64::MAX, true),
+        ] {
             let span = Span::new(FileId::from_index(0), TextRange::default());
             let mut builder = ProgramBuilder::new();
             let seed = builder.add(NodeKind::Const(Value::from(1)), span);
             let initial = builder.slot(seed);
-            let iterable = builder.add(
-                NodeKind::Const(Value::Range(Range {
-                    start: Some(Int::from(-2)),
-                    end: Some(Int::from(100)),
-                    inclusive: true,
-                })),
-                span,
-            );
+            let bounds = Range {
+                start: Some(Int::from(first)),
+                end: Some(Int::from(end)),
+                inclusive: true,
+            };
+            let range = bounds.stepped(Int::from(by)).unwrap();
+            let iterable = builder.add(NodeKind::Const(range.clone()), span);
             let body = builder.begin_body(2);
             let left = builder.add(NodeKind::Load(SlotRef::local(builder.input(1))), span);
             let right = if reads_item {
@@ -215,7 +269,8 @@ mod tests {
                 .root(fragment)
                 .slot(program, SlotRef::local(initial))
                 .clone();
-            for i in -2..=100 {
+            let mut ordinary = range.into_range();
+            while let Some(i) = ordinary.pop() {
                 let inputs = vec![Some(Lazy::done(Value::from(i))), Some(previous)];
                 let (slots, _) = run(program, fragment, body, inputs, &[], &None);
                 previous = slots[slot.index()].clone();
@@ -231,6 +286,9 @@ mod tests {
                     panic!()
                 };
                 let value = &result.fields()[0];
+                if before {
+                    assert!(matches!(&*value.lock(), crate::lazy::State::Fold { .. }));
+                }
                 assert_eq!(value.computed().is_none(), before);
                 assert_eq!(graph.identities.of(value, Need::Lazy), expected);
             }

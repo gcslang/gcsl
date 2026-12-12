@@ -534,14 +534,14 @@ impl ValueIdentities {
         let inputs = body.captures(plan.slot).len();
         // The input slots are sorted. The item comes before the accumulator.
         debug_assert!(inputs == 1 || inputs == 2);
-        for item in plan.items.clone() {
+        for item in plan.items() {
             let mut step = self.slot_prefix(plan.fragment, plan.body, plan.slot, inputs);
             if inputs == 2 {
                 let value = self.contents(&Value::from(item), Need::Lazy);
                 step.hash.write_hash(&value.hash.finish());
             }
             step.hash.write_hash(&previous);
-            if item == *plan.items.end() {
+            if item == plan.last() {
                 return step.hash;
             }
             previous = step.hash.finish();
