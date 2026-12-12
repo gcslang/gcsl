@@ -1,0 +1,14 @@
+# Values that documents can represent without a conversion.
+type Data = None | Bool | Int | Float | String | List<Data> | { [String]: Data }
+
+type ToData = trait {
+    fn toData(): Data
+}
+
+type Error::Syntax = { format: String; line: Int; column: Int; reason: String }
+type Error::Mismatch = { path: String; expected: String; found: String }
+type Error::NotData = { path: String; found: String }
+
+impl ToData for Bytes {
+    fn toData(): Data { this.base64() }
+}

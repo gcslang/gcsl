@@ -91,6 +91,7 @@
 //! and if one of them fails, that failure is the one caught, or the run's:
 //! the step was written first. An abort waits for nothing.
 
+mod data;
 mod equality;
 mod explain;
 mod fold;
@@ -3823,6 +3824,15 @@ impl<'p> Machine<'p> {
             ) => {
                 let value = self.pop();
                 Ok(self.inspect_type(*builtin, value))
+            }
+            NodeKind::BuiltinMany(crate::Builtin::DataDecode, _) => {
+                let allow_extra = boolean(self.pop());
+                let Value::Type(ty) = self.pop().plain() else {
+                    unreachable!("the target is a type")
+                };
+                let value = self.pop();
+                data::decode(self.program, &value, &ty, allow_extra)
+                    .map_err(|error| error.error(self.program, node.span))
             }
             NodeKind::BuiltinMany(crate::Builtin::InspectImplements, _) => {
                 let (trait_ty, ty) = (self.pop(), self.pop());

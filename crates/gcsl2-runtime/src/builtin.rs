@@ -1,6 +1,7 @@
 //! The primitives and types supplied by the runtime.
 
 mod bytes;
+mod json;
 mod number;
 mod text;
 mod time;
@@ -81,6 +82,17 @@ impl BuiltinType {
 use RtType::{Any, Bool, Bytes, Float as FloatType, Int as IntType, Range, String as StringType};
 
 primitives! {
+    /// JSON data or the location and reason of a syntax error.
+    JsonRead: "jsonRead"(StringType) -> RtType::union([
+        RtType::Tuple([Any].into()),
+        record([("line", IntType), ("column", IntType), ("reason", StringType)]),
+    ]), &[], json::read;
+    /// JSON text or the path and kind of a value that cannot be written.
+    JsonWrite: "jsonWrite"(Any, optional(IntType), Bool) -> RtType::union([
+        StringType, record([("path", StringType), ("found", StringType)]),
+    ]), &[0], json::write;
+    /// Check and convert a decoded document against its target type.
+    DataDecode: "dataDecode"(Any, type_arg(), Bool) -> Any, &[0], by_machine;
     /// A number of nanoseconds scaled once, rounding to the nearest nanosecond.
     ScaleNanos: "scaleNanos"(IntType, RtType::union([IntType, FloatType]), Bool) -> IntType,
         &[], time::scale;

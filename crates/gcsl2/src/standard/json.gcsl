@@ -1,0 +1,20 @@
+import Data, ToData from "data"
+
+let extern "builtin" fn jsonRead(text: String): [Any] | { line: Int; column: Int; reason: String }
+let extern "builtin" fn jsonWrite(value: Any, indent: Int?, sortKeys: Bool): String | { path: String; found: String }
+let extern "builtin" fn dataDecode<T>(value: Any, into: Type<T>, allowExtra: Bool): T throws Error::Mismatch
+
+# Read a JSON document, optionally checking and converting it to a particular type.
+fn parse<T>(text: String, into: Type<T> = Data, allowExtra: Bool = false): T throws Error::Syntax | Error::Mismatch {
+    let result = jsonRead(text)
+    if result is [Any] { return dataDecode(result[0], into, allowExtra) }
+    throw Error::Syntax{ format = "json"; line = result.line; column = result.column; reason = result.reason }
+}
+
+# Write one line of JSON unless indentation is requested.
+fn write(value: Any, indent: Int? = none, sortKeys: Bool = false): String throws Error::NotData {
+    let converted = if value is ToData { value.toData() } else { value }
+    let result = jsonWrite(converted, indent, sortKeys)
+    if result is String { return result }
+    throw Error::NotData{ path = result.path; found = result.found }
+}

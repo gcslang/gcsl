@@ -367,6 +367,8 @@ dependencies = [
  "num-integer",
  "num-rational",
  "num-traits",
+ "serde",
+ "serde_json",
  "sha1",
  "sha2",
 ]
