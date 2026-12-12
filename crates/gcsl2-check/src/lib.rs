@@ -386,10 +386,9 @@ fn what_the_prelude_reads_after_a_dot_needs_no_file_loaded_by_need() {
     // Each read elsewhere, by the file, the definition it is read in and
     // the name, as many times as it is read: `String`'s `isEmpty` and
     // `len`, `List<T>`'s `len`, `filter` and `isEmpty` (an iterable's),
-    // and `Range`'s `len` in `iterable.gcsl`, none of them an object's,
+    // none of them an object's,
     // which is all `objects.gcsl` gives them to.
     let mut known = vec![
-        ("iterable.gcsl", "get", "len"),
         ("iterable.gcsl", "get", "len"),
         ("iterable.gcsl", "joined", "len"),
         ("iterable.gcsl", "mergeSorted", "len"),
