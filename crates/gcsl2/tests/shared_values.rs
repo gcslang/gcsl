@@ -1,5 +1,6 @@
 //! Completion and host validation of shared containers.
 
+use std::fmt::Write;
 use std::sync::Arc;
 
 use gcsl2::{
@@ -21,6 +22,45 @@ fn program(text: &str, bindings: Bindings) -> Program {
     );
     assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
     loaded.program.expect("a program")
+}
+
+#[test]
+fn equality_waits_for_a_shared_field_and_still_checks_the_last_pair() {
+    let mut text = String::from("extern fn read(): Int\nlet v0 = { a = read(); b = 1 }\n");
+    for i in 0..48 {
+        writeln!(text, "let v{} = {{ left = v{i}; right = v{i} }}", i + 1).unwrap();
+    }
+    text.push_str("[v48 == v48, [v48, v0] != [v48, { a = 9; b = 2 }]]");
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let program = program(&text, bindings);
+    let mut request = program.request(Want::Complete(program.root()));
+    let Stop::Waiting(calls) = request.run() else {
+        panic!("the first field must be read")
+    };
+    assert_eq!(calls.len(), 1);
+    calls[0]
+        .take_fulfil()
+        .unwrap()
+        .value(Value::Int(Int::from(9)));
+    let Stop::Finished(Ok(root)) = request.run() else {
+        panic!("one answer should suffice")
+    };
+    assert_eq!(Value::from_gcsl(&root).unwrap().to_string(), "[true, true]");
+}
+
+#[test]
+fn equality_cannot_skip_a_failing_field_or_read_past_a_mismatch() {
+    let text = "let x = { first = 1; bad = 1 // 0 }\n";
+    assert!(matches!(
+        raw(&format!("{text}x == {{ bad = 1 // 0; first = 2 }}")),
+        Value::Bool(false)
+    ));
+    let program = program(&format!("{text}x == x"), Bindings::nothing());
+    let Stop::Finished(Err(failure)) = program.request(Want::Complete(program.root())).run() else {
+        panic!("a pair of references to x must still read bad")
+    };
+    assert!(failure.diagnostic.message.contains("zero"));
 }
 
 #[test]

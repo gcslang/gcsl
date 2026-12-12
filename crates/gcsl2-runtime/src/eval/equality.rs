@@ -3,6 +3,7 @@
 //! Pairs are stacked in reverse so the first items are compared first.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::Span;
@@ -26,6 +27,10 @@ pub(super) struct Equal {
     /// the number of pairs there were below its projections: a pair met
     /// above them is part of comparing them.
     projecting: Vec<(MarkId, usize)>,
+    /// Small comparisons need no index. An ordinary comparison can
+    /// revisit a shared subtree once for every path leading to it.
+    unindexed: u8,
+    compared: Option<Box<Compared>>,
 }
 
 impl Equal {
@@ -38,6 +43,65 @@ impl Equal {
             negate,
             by,
             projecting: Vec::new(),
+            unindexed: 32,
+            compared: None,
+        }
+    }
+
+    /// Only skip pairs whose children have all compared equal. In
+    /// particular, even two references to the same object must force
+    /// its fields the first time. A field can fail or wait for the host.
+    fn reused(&mut self, left: &Value, right: &Value) -> bool {
+        // An equalBy projection can run user code on every comparison.
+        if self.by.is_some() || self.pairs.is_empty() {
+            return false;
+        }
+        if self.unindexed > 0 {
+            self.unindexed -= 1;
+            return false;
+        }
+        let compared = self.compared.get_or_insert_default();
+        let pair = Compared::key(left, right);
+        if compared.done.contains_key(&pair) {
+            return true;
+        }
+        compared
+            .open
+            .push((self.pairs.len(), left.clone(), right.clone()));
+        false
+    }
+}
+
+/// Every entry owns the containers that supply its addresses. A pair
+/// remains open until the stack returns to its original length. A
+/// mismatch or failure discards the whole comparison before that point.
+#[derive(Default)]
+struct Compared {
+    open: Vec<(usize, Value, Value)>,
+    done: HashMap<(usize, usize), (Value, Value)>,
+}
+
+impl Compared {
+    fn key(left: &Value, right: &Value) -> (usize, usize) {
+        (
+            left.container_address().expect("a container"),
+            right.container_address().expect("a container"),
+        )
+    }
+
+    fn finish(&mut self, remaining: usize) {
+        while self
+            .open
+            .last()
+            .is_some_and(|(below, _, _)| *below == remaining)
+        {
+            let (_, left, right) = self.open.pop().expect("an open comparison");
+            // A long flat list of unrelated records should not retain
+            // its entire prefix just to detect shared subtrees.
+            if self.done.len() == 4096 {
+                self.done.clear();
+            }
+            self.done.insert(Self::key(&left, &right), (left, right));
         }
     }
 }
@@ -87,6 +151,9 @@ impl Machine<'_> {
     }
 
     pub(super) fn next_pair(&mut self, mut equal: Equal) {
+        if let Some(compared) = &mut equal.compared {
+            compared.finish(equal.pairs.len());
+        }
         match equal.pairs.pop() {
             Some((left, right)) => {
                 // The projections whose pairs are all compared are
@@ -251,25 +318,36 @@ impl Machine<'_> {
             (Value::Type(left), Value::Type(right)) => self.program.same_type(left, right),
             // Objects are equal when they have the same keys, in any order,
             // with equal values.
+            (Value::Object(object), Value::Object(_))
+                if object.fields().len() > 1 && equal.reused(&left, &right) =>
+            {
+                true
+            }
             (Value::Object(left), Value::Object(right)) => {
                 if left.fields().len() == right.fields().len() {
-                    let mut pairs = Vec::with_capacity(left.fields().len());
+                    equal.pairs.reserve(left.fields().len());
                     let mut same = true;
-                    for (name, value) in left.shape().fields().iter().zip(left.fields()) {
+                    for (name, value) in left.shape().fields().iter().zip(left.fields()).rev() {
                         match right.shape().position(&name.key) {
-                            Some(at) => pairs.push((value.clone(), right.fields()[at].clone())),
+                            Some(at) => equal
+                                .pairs
+                                .push((value.clone(), right.fields()[at].clone())),
                             None => {
                                 same = false;
                                 break;
                             }
                         }
                     }
-                    // The first fields are compared first.
-                    equal.pairs.extend(pairs.into_iter().rev());
                     same
                 } else {
                     false
                 }
+            }
+            (Value::List(items), Value::List(_))
+                if (items.known_len() > 1 || items.rest().is_some())
+                    && equal.reused(&left, &right) =>
+            {
+                true
             }
             (Value::List(left), Value::List(right)) => match (left.finished(), right.finished()) {
                 (Some(left), Some(right)) => {
@@ -344,5 +422,41 @@ pub(crate) fn values_equal(left: &Value, right: &Value) -> bool {
         (Value::Function(a), Value::Function(b)) => a.same(b),
         (Value::Extern(a), Value::Extern(b)) => a.same(b),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Graph;
+    use crate::value::List;
+
+    #[test]
+    fn comparing_shared_lists_takes_linear_work_and_checks_both_sides() {
+        let mut builder = crate::ir::ProgramBuilder::new();
+        let root = crate::operation::tests::int(&mut builder, 1);
+        let graph = Graph::new(Arc::new(builder.finish(root)));
+        let mut machine = Machine::new(&graph, false);
+        const DEPTH: usize = 64;
+        let tree = |leaf| {
+            let mut value = Lazy::done(Value::Bool(leaf));
+            for _ in 0..DEPTH {
+                value = Lazy::done(Value::List(List::new([value.clone(), value])));
+            }
+            value
+        };
+        let a = tree(true);
+        let pairs = vec![(a.clone(), tree(false)), (a, tree(true))];
+        machine.tasks.clear();
+        machine
+            .tasks
+            .push(Task::Equal(Equal::new(pairs, false, None)));
+        let mut steps = 0;
+        while let Some(task) = machine.tasks.pop() {
+            steps += 1;
+            assert!(steps < DEPTH * 40, "repeated a shared list comparison");
+            machine.step(task).unwrap();
+        }
+        assert!(matches!(machine.values.as_slice(), [Value::Bool(false)]));
     }
 }
