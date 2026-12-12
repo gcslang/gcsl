@@ -940,6 +940,17 @@ impl Mark {
     }
 }
 
+/// A task for a helper, borrowed so sizing the queue needs no extra
+/// reference to the value. Completion can only remove such a need.
+fn task_need(task: &Task) -> Option<(&Lazy, Need, Option<Span>)> {
+    match task {
+        Task::CompleteLazy(lazy) if !lazy.complete() => Some((lazy, Need::Complete, None)),
+        Task::Look(lazy, need, _) => Some((lazy, Need::Look, *need)),
+        Task::Prepare(lazy, parts) => Some((lazy, Need::Parts(parts), None)),
+        _ => None,
+    }
+}
+
 /// What `tasks` say of where the strand running them is, from the top:
 /// what needed each value being computed, the value a piece of work cut
 /// from a strand needs next, and each call under way, as steps of a trace;
@@ -951,17 +962,12 @@ fn marks(tasks: &[Task]) -> impl DoubleEndedIterator<Item = Mark> + '_ {
         }
         | Task::Resume(_, Some(span), _) => Some(Mark::Step(TraceStep::Value(*span))),
         Task::Return(span) => Some(Mark::Step(TraceStep::Call(*span))),
-        Task::CompleteLazy(lazy) if !lazy.complete() => {
-            Some(Mark::Needed(lazy.clone(), Need::Complete, None))
-        }
-        Task::Look(lazy, need, _) => Some(Mark::Needed(lazy.clone(), Need::Look, *need)),
-        Task::Prepare(lazy, parts) => Some(Mark::Needed(lazy.clone(), Need::Parts(parts), None)),
         Task::EndEntry(entry) => Some(Mark::Awaits(Awaiter::Entry(entry.clone()))),
         Task::TryEnd(frame) => Some(Mark::Awaits(Awaiter::Try(frame.activation.clone()))),
         Task::Unwinding(unwinding) => Some(Mark::Awaits(Awaiter::Try(
             unwinding.frame.activation.clone(),
         ))),
-        _ => None,
+        _ => task_need(task).map(|(lazy, prepare, need)| Mark::Needed(lazy.clone(), prepare, need)),
     })
 }
 
@@ -974,29 +980,48 @@ fn prepare(lazy: Lazy, need: Need) -> Option<Task> {
     }
 }
 
-/// The values `marks`, a stopped strand's from the top, say it will need,
-/// the next first, each with what needed it: the steps of `marks` below it,
-/// then those `below` the strand. `calls` is how many calls are under way
-/// below every mark.
-fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below, calls: usize) -> Vec<Needed> {
-    let mut steps = Vec::new();
-    let mut found = Vec::new();
-    let mut calls_above = 0;
-    for mark in marks {
+/// What a stopped strand will need, next first. Its own call depth
+/// includes the returns on `tasks`, but not calls in the suspended work
+/// above them. Count those while sizing the queue for repeated waits.
+fn needed(suspended: Vec<Mark>, tasks: &[Task], below: &Below, mut calls: usize) -> Vec<Needed> {
+    let mut count = tasks
+        .iter()
+        .filter(|task| task_need(task).is_some())
+        .count();
+    for mark in &suspended {
         match mark {
-            // A step above the first need contributes to no helper's
-            // trace or call depth. Often there is no helper at all.
-            Mark::Step(_) if found.is_empty() => {}
+            Mark::Step(TraceStep::Call(_) | TraceStep::DefinedCall { .. }) => calls += 1,
+            Mark::Needed(..) => count += 1,
+            _ => {}
+        }
+    }
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut steps = Vec::new();
+    let mut found = Vec::with_capacity(count);
+    for mark in suspended.into_iter().chain(marks(tasks)) {
+        match mark {
             Mark::Step(step) => {
-                calls_above += usize::from(matches!(
-                    step,
-                    TraceStep::Call(_) | TraceStep::DefinedCall { .. }
-                ));
-                steps.push(step);
+                if matches!(step, TraceStep::Call(_) | TraceStep::DefinedCall { .. }) {
+                    calls -= 1;
+                }
+                // Only steps below a need contribute to a helper's trace.
+                if !found.is_empty() {
+                    steps.push(step);
+                }
             }
-            Mark::Needed(lazy, prepare, need) => {
-                found.push((lazy, prepare, need, steps.len(), calls_above));
-            }
+            Mark::Needed(lazy, prepare, need) => found.push(Needed {
+                lazy,
+                prepare,
+                need,
+                calls,
+                // The following marks supply the rest of this trace.
+                below: Below {
+                    steps: None,
+                    start: steps.len(),
+                },
+            }),
             Mark::Awaits(_) => {}
         }
     }
@@ -1012,19 +1037,11 @@ fn needed(marks: impl IntoIterator<Item = Mark>, below: &Below, calls: usize) ->
             start: 0,
         }
     };
+    for wanted in &mut found {
+        wanted.below.steps = shared.steps.clone();
+        wanted.below.start += shared.start;
+    }
     found
-        .into_iter()
-        .map(|(lazy, prepare, need, start, above)| Needed {
-            lazy,
-            prepare,
-            need,
-            calls: calls + calls_above - above,
-            below: Below {
-                steps: shared.steps.clone(),
-                start: shared.start + start,
-            },
-        })
-        .collect()
 }
 
 /// Runs a [`Strand`] of a graph's program, which it borrows while it runs.
@@ -1413,17 +1430,12 @@ impl<'p> Machine<'p> {
     /// value's work in the value; with what was found in the work set aside
     /// that it waits for, above its own tasks.
     fn needed(&mut self) -> Vec<Needed> {
-        // Each call under way has its `Return` on the stack, but those the
-        // strand began with.
-        let returns = self
-            .tasks
-            .iter()
-            .filter(|task| matches!(task, Task::Return(_)))
-            .count();
-        let marks = std::mem::take(&mut self.found)
-            .into_iter()
-            .chain(marks(&self.tasks));
-        needed(marks, &self.below, self.calls - returns)
+        needed(
+            std::mem::take(&mut self.found),
+            &self.tasks,
+            &self.below,
+            self.calls,
+        )
     }
 
     /// Arranges for each of `steps`, steps of ordered code set aside, to be
@@ -4951,8 +4963,13 @@ impl Needed {
     /// If a helper strand would only report one pending call, report it
     /// directly. An awaiter or a further need may reveal other calls, so
     /// leave those to the machine.
-    pub(crate) fn waiting(&self, line: &Line, entry: &Line) -> Option<RawDemand> {
-        let mut steps = Vec::new();
+    pub(crate) fn waiting(
+        &self,
+        line: &Line,
+        entry: &Line,
+        steps: &mut Vec<TraceStep>,
+    ) -> Option<RawDemand> {
+        steps.clear();
         let (call, settle, place, ordered) =
             follow_wait(Wait::Value(self.lazy.clone()), |_, work| {
                 // Pieces are reached outermost first. Reverse the steps in
@@ -4971,7 +4988,8 @@ impl Needed {
             return None;
         }
         let steps = steps
-            .into_iter()
+            .iter()
+            .copied()
             .rev()
             .chain(self.need.map(TraceStep::Value))
             .chain(self.below.steps());
@@ -5375,23 +5393,29 @@ mod tests {
             steps: Some(Arc::from([value(10), call(20), value(30)])),
             start: 1,
         };
-        let marks = [
+        let suspended = vec![
             Mark::Step(call(1)),
             want(),
             Mark::Step(call(2)),
             Mark::Step(value(3)),
-            want(),
         ];
-        let helpers = needed(marks, &below, 7);
+        let tasks = [
+            Task::Look(Lazy::done(Value::None), None, false),
+            Task::Return(place(4)),
+        ];
+        let helpers = needed(suspended, &tasks, &below, 7);
         let trace = |h: &Needed| h.below.steps().collect::<Vec<_>>();
         assert_eq!(helpers[0].calls, 8);
-        assert_eq!(trace(&helpers[0]), [call(2), value(3), call(20), value(30)]);
-        assert_eq!(helpers[1].calls, 7);
+        assert_eq!(
+            trace(&helpers[0]),
+            [call(2), value(3), call(4), call(20), value(30)]
+        );
+        assert_eq!(helpers[1].calls, 6);
         assert_eq!(trace(&helpers[1]), [call(20), value(30)]);
 
         // The second helper finds another need with no intervening steps.
-        let nested = needed([Mark::Step(call(4)), want()], &helpers[1].below, 7);
-        assert_eq!(nested[0].calls, 7);
+        let nested = needed(vec![Mark::Step(call(5)), want()], &[], &helpers[1].below, 6);
+        assert_eq!(nested[0].calls, 6);
         assert_eq!(trace(&nested[0]), trace(&helpers[1]));
     }
 

@@ -178,6 +178,8 @@ impl Run {
     fn help(&self, mut needed: Vec<Needed>, demands: &mut Vec<RawDemand>) {
         let mut begun = HashSet::with_capacity(needed.len());
         let mut demands = Demands::new(demands);
+        // One scratch trace for this stop, shared by all simple waits.
+        let mut steps = Vec::new();
         let mut next = 0;
         while let Some(wanted) = needed.get(next) {
             next += 1;
@@ -189,7 +191,7 @@ impl Run {
             // An already suspended value may still wait on the same
             // pending call, with nothing else to discover. No new
             // strand is needed just to repeat that demand.
-            if let Some(demand) = wanted.waiting(&self.line, self.graph.entry_line()) {
+            if let Some(demand) = wanted.waiting(&self.line, self.graph.entry_line(), &mut steps) {
                 demands.add(demand.call, || demand);
                 continue;
             }
