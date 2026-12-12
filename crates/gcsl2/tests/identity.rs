@@ -467,6 +467,21 @@ choose";
 }
 
 #[test]
+fn an_accepted_mark_in_a_union_is_part_of_conversion_identity() {
+    let text = "type Tag = distinct Int
+fn choose(x: Tag | Float): Any { x }
+choose";
+    let loaded = loaded_identity(text);
+    let direct = program_of(text, 5, true);
+    assert_eq!(
+        loaded,
+        definition(&mut CodeIdentities::new(direct), "choose")
+    );
+    assert_eq!(loaded, loaded_identity(&format!("\n\n{text}")));
+    assert_ne!(loaded, loaded_identity(&text.replace("Tag", "Other")));
+}
+
+#[test]
 fn a_definition_checked_by_the_engine_has_its_in_place_identity() {
     let checked = gcsl2::check_definitions(
         &mut SourceMap::new(),

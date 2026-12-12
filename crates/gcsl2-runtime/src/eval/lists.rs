@@ -897,23 +897,25 @@ pub(super) fn slice_target(range: &Range, by: &Int) -> usize {
 
 /// Whether converting with `coercion` can choose a tuple, which needs a
 /// list's length.
-pub(super) fn converts_to_tuple(program: &Program, coercion: &Coercion) -> bool {
-    fn direct(coercion: &Coercion) -> bool {
+pub(super) fn converts_to_tuple(program: &Program, coercion: &Coercion, value: &Value) -> bool {
+    fn visit(program: &Program, coercion: &Coercion, value: &Value, follow: bool) -> bool {
         match coercion {
             Coercion::Tuple(_) => true,
-            Coercion::Union(members) => members.iter().any(direct),
-            Coercion::Plain(Some(inner)) => direct(inner),
+            Coercion::Union(members) => members
+                .iter()
+                .any(|member| visit(program, member, value, follow)),
+            Coercion::Plain(Some(inner)) => visit(program, inner, value.plain_ref(), follow),
+            Coercion::Recursive(index) if follow => {
+                visit(program, program.coercion(*index), value, false)
+            }
+            Coercion::UnlessMarked { tests, otherwise } => {
+                !super::keeps_mark(program, tests, value)
+                    && visit(program, otherwise, value, follow)
+            }
             _ => false,
         }
     }
-    match coercion {
-        Coercion::Recursive(index) => direct(program.coercion(*index)),
-        Coercion::Union(members) => members.iter().any(|member| match member {
-            Coercion::Recursive(index) => direct(program.coercion(*index)),
-            member => direct(member),
-        }),
-        coercion => direct(coercion),
-    }
+    visit(program, coercion, value, true)
 }
 
 /// The items of `list` from `from`, which it has been reached as far as,

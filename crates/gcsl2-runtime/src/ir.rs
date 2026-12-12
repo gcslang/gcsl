@@ -993,6 +993,14 @@ pub enum Coercion {
     /// keeps no mark for it, as its payload's: its payload, unmarked, then
     /// converted, if it says how.
     Plain(Option<Arc<Coercion>>),
+    /// A union that accepts some distinct types or enum members unchanged.
+    /// Check their marks before selecting a conversion by the payload.
+    UnlessMarked {
+        /// The accepted marks or enum families.
+        tests: Arc<[TypeTest]>,
+        /// The conversion for any other value.
+        otherwise: Arc<Coercion>,
+    },
 }
 
 /// Which of an object's other fields a conversion keeps, and how: those
@@ -1929,6 +1937,7 @@ impl Coercion {
                 }),
                 Coercion::Keep(fields) => fields.iter().any(|(_, field)| child(field)),
                 Coercion::Plain(inner) => inner.as_ref().is_some_and(child),
+                Coercion::UnlessMarked { otherwise, .. } => child(otherwise),
             }
         }
         visit(self, program, &mut HashSet::new())
@@ -2015,6 +2024,11 @@ impl Coercion {
                     .collect(),
             ),
             Coercion::Plain(payload) => Coercion::Plain(payload.as_ref().map(each)),
+            Coercion::UnlessMarked { tests, otherwise } => Coercion::UnlessMarked {
+                // Marks and families refer to declarations, not table slots.
+                tests: tests.clone(),
+                otherwise: each(otherwise),
+            },
             Coercion::Float | Coercion::Method => self.clone(),
         }
     }

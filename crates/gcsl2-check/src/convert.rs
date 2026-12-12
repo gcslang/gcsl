@@ -186,6 +186,31 @@ fn union_plan(members: &[Ty], mut plans: Vec<Coercion>) -> Option<Coercion> {
     }
 }
 
+/// An explicit nominal alternative wins before converting its payload
+/// for another alternative. For example, in `Version | Float` an integer
+/// carried by a `Version` stays there. Other integers become floats.
+fn preserve_marks(target: &Ty, plan: Coercion) -> Coercion {
+    if !matches!(target.unfold(), Ty::Union(_)) {
+        return plan;
+    }
+    let tests: Vec<_> = target
+        .members()
+        .iter()
+        .filter_map(|member| match member {
+            Ty::Named(named) => Some(named.mark_test()),
+            _ => None,
+        })
+        .collect();
+    if tests.is_empty() {
+        plan
+    } else {
+        Coercion::UnlessMarked {
+            tests: tests.into(),
+            otherwise: Arc::new(plan),
+        }
+    }
+}
+
 /// Whether a value of type `source`, given type `target`, loses its mark:
 /// whether it can be of a distinct type or an enum's member that `target`
 /// does not hold as itself, as its enum, or as a trait, a type parameter or
@@ -329,15 +354,25 @@ impl Checker<'_> {
         plans: &mut FieldPlans,
     ) -> Option<Coercion> {
         let inner = self.marked_coercion(source, target, strip, plans);
-        if strip
+        let plan = if strip
             && (loses_mark(source, target)
                 || (inner.is_none()
                     && (plans.through_bound || matches!(source.unfold(), Ty::Var(_)))
                     && plain_payload(target)))
         {
-            return Some(Coercion::Plain(inner.map(Arc::new)));
-        }
-        inner
+            Coercion::Plain(inner.map(Arc::new))
+        } else {
+            inner?
+        };
+        // A mixed input can need unmarking on just one branch. Test
+        // for the marks it keeps before even the outer Plain conversion.
+        Some(
+            if matches!(source, Ty::Named(_) | Ty::Var(_) | Ty::Union(_)) {
+                preserve_marks(target, plan)
+            } else {
+                plan
+            },
+        )
     }
 
     /// A pair of declarations can occur repeatedly below the same
@@ -881,7 +916,8 @@ impl Checker<'_> {
                     }
                     coercions.extend(self.full_plan(member, aliases).map(Arc::unwrap_or_clone));
                 }
-                let plan = union_plan(&members, coercions).map(Arc::new);
+                let plan =
+                    union_plan(&members, coercions).map(|plan| Arc::new(preserve_marks(ty, plan)));
                 if let Some(key) = group {
                     aliases.groups.insert(key, plan.clone());
                 }

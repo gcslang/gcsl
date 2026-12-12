@@ -1766,6 +1766,11 @@ impl CodeIdentities {
                 }
                 self.maybe_coercion(frame, fallback.as_deref());
             }
+            Coercion::UnlessMarked { tests, otherwise } => {
+                frame.out.push(10);
+                self.type_tests(frame, tests);
+                self.coercion(frame, otherwise);
+            }
         }
     }
 

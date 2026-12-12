@@ -1608,9 +1608,10 @@ impl<'p> Machine<'p> {
             Task::Convert(coercion, span) => {
                 // A list converted to a tuple, or to a union that has one,
                 // has its length found first, which chooses the tuple.
-                if let Some(Value::List(list)) = self.values.last().map(Value::plain_ref)
+                if let Some(value) = self.values.last()
+                    && let Value::List(list) = value.plain_ref()
                     && list.len().is_none()
-                    && lists::converts_to_tuple(self.program, &coercion)
+                    && lists::converts_to_tuple(self.program, &coercion, value)
                 {
                     let cursor = Box::new(Cursor::new(list));
                     self.tasks.push(Task::Convert(coercion, span));
@@ -4788,6 +4789,12 @@ fn convert(
     // A value given a type it fits loses the mark of its own type, with the
     // fields it loses.
     let value = match (coercion, value) {
+        (Coercion::UnlessMarked { tests, otherwise }, value) => {
+            if keeps_mark(program, tests, &value) {
+                return Ok(value);
+            }
+            return convert(program, otherwise, value, span, context);
+        }
         (Coercion::Recursive(_) | Coercion::Union(_) | Coercion::ByShape { .. }, value) => value,
         (_, value) => value.plain(),
     };
@@ -5440,6 +5447,11 @@ fn arith(op: ArithOp, kind: NumKind, left: Value, right: Value) -> Result<Value,
         ArithOp::Pow => a.pow(b),
     };
     result.map(Value::Float)
+}
+
+fn keeps_mark(program: &Program, tests: &[TypeTest], value: &Value) -> bool {
+    matches!(value, Value::Marked(_) | Value::Extern(_))
+        && tests.iter().any(|test| passes(program, test, value))
 }
 
 /// Whether `value`, a value of `program`, passes `test`.
