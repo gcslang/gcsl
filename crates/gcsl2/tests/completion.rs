@@ -2003,14 +2003,6 @@ fn members_listed_are_exactly_those_a_lookup_finds() {
         let found = ask(&files).completions();
         let listed = names(&found.candidates);
         for name in every {
-            // A method that takes a rest, or a callable it only calls, can
-            // only be called through a type, not read: it is listed, to be
-            // called.
-            let only_called = ["each", "filter", "pick", "omit", "mapValues", "mapKeys"];
-            if receiver == "Size" && only_called.contains(&name) {
-                assert!(listed.contains(&name), "`{receiver}.{name}`");
-                continue;
-            }
             assert_eq!(
                 listed.contains(&name),
                 finds(&format!("{receiver}.{name}")),

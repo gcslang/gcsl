@@ -93,9 +93,19 @@ apply(Version.major, Version{ "1.2" })    # 1
 ```
 
 Such a function takes every argument, including those the method gives
-defaults to. A method that is ordered, takes a rest parameter, takes a
-callable that is only called, or is one of several chosen by their
-arguments can only be called through its type, not read without a call.
+defaults to. It keeps rest parameters and call-only parameters. Reading
+an ordered method does nothing ordered. Calling it runs it in order.
+
+```gcsl
+impl Int { fn apply(f: (Int): Int): Int { f(this) } }
+let apply = Int.apply
+let mut total = 3
+let result = apply(2, n => { total += n; total })
+[result, total]    # [5, 5]
+```
+
+When several methods have the same name and their arguments choose
+between them, write the call directly so the checker can choose.
 
 A generic type can be named without its type arguments, which come from
 the value: `List.len([1, 2])` is `2`. Through a trait, the method is the

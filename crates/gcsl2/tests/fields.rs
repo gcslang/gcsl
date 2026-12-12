@@ -284,6 +284,48 @@ let d = Duration{ 2 }
 }
 
 #[test]
+fn a_method_value_forwards_rest_arguments_order_and_callback_state() {
+    values(&[
+        ("let abs: (Int): Float = Float.abs\nabs(-2) + 1.0", "3.0"),
+        (
+            "impl Float { fn plus(x: Float): Float { this + x } }\nlet add: (Int, Int): Float = Float.plus\nadd(2, 3)",
+            "5.0",
+        ),
+        (
+            "impl Int { fn plus(...xs: Int): Int { this + xs.len() } }\nlet plus = Int.plus\n[plus(2), plus(2, 1, 4)]",
+            "[2, 4]",
+        ),
+        (
+            "impl Int { fn next() -> Int { this + 1 } }\nlet step = Int.next\nstep(3)",
+            "4",
+        ),
+        (
+            r#"impl Int { fn apply(f: (Int): Int): Int { f(this) } }
+let apply = Int.apply
+let mut n = 3
+let result = apply(2, x => { n += x; n })
+[result, n]"#,
+            "[5, 5]",
+        ),
+        (
+            r#"impl Int { fn apply(f: (Int): Int, g: (Int): Int, ...items: Int): Int { g(f(this)) + items.len() } }
+let apply = Int.apply
+let mut a = 2
+let mut b = 3
+let result = apply(4, x => { a += x; a }, y => { b += y; b }, 7, 8)
+[result, a, b]"#,
+            "[11, 6, 9]",
+        ),
+        (
+            r#"impl Int { fn apply(f: (Int): Int): Int { f(this) } }
+let apply = Int.apply
+try apply(1, _x => throw "bad") catch 7"#,
+            "7",
+        ),
+    ]);
+}
+
+#[test]
 fn a_method_through_a_trait_uses_the_values_own_impl() {
     values(&[
         (

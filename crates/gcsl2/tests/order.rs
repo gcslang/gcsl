@@ -57,6 +57,8 @@ macro_rules! first_failures {
 }
 
 first_failures! {
+    an_ordered_method_value_runs_at_its_call: "impl Int { fn stop() -> Int { f(\"method\") } }\nlet stop = Int.stop\nlet _ignored = stop(1)\nf(\"later\")" => "method",
+    an_ordered_method_callback_keeps_its_position_after_the_receiver: "impl Int { fn apply(use: (Int) -> Int): Int { use(this) } }\nlet apply = Int.apply\nlet _ignored = apply(1, _x => f(\"callback\"))\nf(\"later\")" => "callback",
     // Statements of a block, whose values nothing uses.
     statements_at_the_top_level: "f(\"a\")\nf(\"b\")\nx = 1" => "a",
     statements_in_a_definition: "fn g() -> Int {\n    f(\"a\")\n    f(\"b\")\n    1\n}\ng()" => "a",

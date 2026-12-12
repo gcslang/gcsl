@@ -560,11 +560,29 @@ pub(crate) fn with_receiver(function: &Arc<FnTy>, receiver: &Ty) -> Arc<FnTy> {
     let mut params = Vec::with_capacity(function.params.len() + 1);
     params.push(ParamTy {
         name: Some("this".into()),
+        // A callable receiver is an ordinary value. The method can
+        // capture it and never expects a hidden state for it.
+        escaping: receiver.is_callback(),
         ..ParamTy::positional(receiver.clone())
     });
     params.extend(function.params.iter().cloned());
+    // The wrapper's argument zero is the receiver. All dependencies on
+    // a method argument, including those of a returned closure, shift.
+    let mut throws = function.throws.clone();
+    if let Some(dependencies) = &mut throws
+        && (!dependencies.params.is_empty() || !dependencies.returned.is_empty())
+    {
+        let dependencies = Arc::make_mut(dependencies);
+        for index in &mut dependencies.params {
+            *index += 1;
+        }
+        for (_, index) in &mut dependencies.returned {
+            *index += 1;
+        }
+    }
     Arc::new(FnTy {
         params,
+        throws,
         ..(**function).clone()
     })
 }
@@ -3478,22 +3496,6 @@ impl Checker<'_> {
             }
             _ => return None,
         };
-        let unsupported = if function.ordered {
-            Some("it is ordered")
-        } else if function.params.iter().any(|param| param.rest) {
-            Some("it takes a rest parameter")
-        } else if function.params.iter().any(ParamTy::call_only) {
-            Some("it takes a callable that is only called")
-        } else {
-            None
-        };
-        if let Some(reason) = unsupported {
-            self.report(
-                Diagnostic::error(format!("`{shown}` can only be called here"), span)
-                    .with_note(format!("{reason}, so it cannot be a value of its own yet")),
-            );
-            return None;
-        }
         // Every argument is given: the function cannot leave one out for
         // the method to supply.
         let mut callable = (*with_receiver(&function, &inner)).clone();
@@ -3503,17 +3505,39 @@ impl Checker<'_> {
         // Its body: the method found on its first input, called with the
         // others.
         self.begin_errors();
-        let body = self.builder.begin_body(callable.params.len());
+        let states = function.params.iter().filter(|p| p.call_only()).count();
+        let inputs = callable.params.len() + states;
+        let body = self.builder.begin_body(inputs);
         if !self.unlinked() {
             self.builder.set_shape(body, Arc::new(callable.shape()));
             self.record_signature(body, &callable);
             self.record_host_signature(body, &callable);
         }
         let depth = self.builder.depth();
-        let input =
-            |this: &Self, index: usize| SlotAt::at(&this.builder, depth, this.builder.input(index));
+        let mut input = |index: usize| {
+            let slot = SlotAt::at(&self.builder, depth, self.builder.input(index));
+            // As in an ordinary function, a call through a narrower
+            // signature can still need conversion here. In particular
+            // the receiver of Float.abs can arrive as an integer.
+            let Some(param) = callable.params.get(index) else {
+                return slot; // Hidden state.
+            };
+            let ty = if param.rest {
+                Ty::List(Arc::new(param.ty.clone()))
+            } else {
+                param.ty.clone()
+            };
+            let Some(plan) = self.full_coercion(&ty) else {
+                return slot;
+            };
+            let read = self.load(slot, span);
+            let converted = self.add(NodeKind::Coerce(read, Arc::new(plan)), span);
+            self.slot(converted)
+        };
+        let receiver = input(0);
+        let arguments: Vec<_> = (1..inputs).map(input).collect();
         let receiver = Operand {
-            node: self.load(input(self, 0), span),
+            node: self.load(receiver, span),
             ty: inner,
             span,
         };
@@ -3522,17 +3546,22 @@ impl Checker<'_> {
         self.method_callee = outer;
         let dispatch = self.take_dispatch(span);
         let checked = dispatch.is_some();
-        if let (Some(callee), false) = (callee, checked) {
-            let given: Vec<(usize, Ty, SlotAt, Span)> = function
-                .params
-                .iter()
-                .enumerate()
-                .map(|(index, param)| (index, param.ty.clone(), input(self, index + 1), span))
+        if let (Some(callee), false) = (callee.and_then(|value| value.node), checked) {
+            // The caller has already bundled a rest and supplied the
+            // state of each call-only parameter.
+            // Forward those slots and the complete result (states too).
+            // Ordering belongs to the call of the wrapper, never its read.
+            let args = arguments
+                .into_iter()
+                .map(|slot| Some(self.slot_ref(slot)))
                 .collect();
-            let call = self.call_with_operands(callee, &given, None, &shown, span);
-            if let Some(node) = call.node {
-                self.builder.set_entry(body, node);
-            }
+            let node = self.add(NodeKind::Call { callee, args }, span);
+            let fails = function
+                .throws
+                .as_ref()
+                .is_none_or(|throws| throws.errors != Ty::Never || throws.calls_parameter());
+            self.mark_fails(node, fails);
+            self.builder.set_entry(body, node);
         }
         self.builder.end_body();
         self.end_errors();
