@@ -74,7 +74,8 @@ pub struct Session {
 
 struct Snapshot {
     path: PathBuf,
-    module: bool,
+    /// A module's directory units, as opposed to a file analysis.
+    units: Option<Vec<gcsl2_check::UnitId>>,
     revision: u64,
     analysis: Arc<Analysis>,
     sources: Arc<SourceMap>,
@@ -127,7 +128,6 @@ impl Session {
     pub fn set_text(&mut self, path: &Path, text: impl Into<Arc<str>>) {
         let path = normalize(path);
         let text: Arc<str> = text.into();
-        self.last_analysis = None;
         let added = self.overlay.texts().insert(path.clone(), text.clone());
         self.front.set(&Text(Source::Path(path.clone())), Ok(text));
         // A file that was not given before may not be on disk, and is now
@@ -144,20 +144,8 @@ impl Session {
         if self.overlay.texts().remove(&path).is_none() {
             return;
         }
-        self.last_analysis = None;
-        self.retire(&path);
+        self.front.invalidate(&Text(Source::Path(path.clone())));
         self.invalidate_dirs_above(&path);
-    }
-
-    // File identifiers live for the entire session. The lossless syntax
-    // tree of a retired file need not. Requests that still hold a parse or
-    // a source snapshot retain their own references.
-    fn retire(&mut self, path: &Path) {
-        let source = Source::Path(path.to_owned());
-        if let Some(file) = self.front.env().known_file(&source) {
-            self.front.evict(&files::Parsed(file));
-        }
-        self.front.invalidate(&Text(source));
     }
 
     /// Says that the file or directory at `path` on disk changed, was made
@@ -167,7 +155,6 @@ impl Session {
     /// disk: a tool tells it. A file whose text a tool has given is read
     /// from that text until it is cleared.
     pub fn disk_changed(&mut self, path: &Path) {
-        self.last_analysis = None;
         let path = normalize(path);
         let (files, dirs) = {
             let read = self.overlay.read();
@@ -180,7 +167,7 @@ impl Session {
             (files, dirs)
         };
         for file in files {
-            self.retire(&file);
+            self.front.invalidate(&Text(Source::Path(file)));
         }
         for dir in dirs {
             self.front.invalidate(&Entries(dir));
@@ -276,14 +263,41 @@ impl Session {
         if let Some(answer) = self.cached(path, true) {
             return Ok(answer);
         }
-        let checked = self.module_checked(jobs, path, true);
+        let phases = Phases::start();
+        let top = match crate::module_top(&self.front, path) {
+            Ok(top) => top,
+            Err(error) => {
+                self.last_analysis = None;
+                self.sources = Arc::new(self.snapshot());
+                return Err(error);
+            }
+        };
+        let loaded = load::load_module(&self.front, jobs, &top, true);
+        // An edit may have touched only files outside this module. Check
+        // the loaded trees and import decisions, not just the set of paths.
+        // Rebuild the source map even on a hit: it includes retired files.
+        if let Some(last) = self.last_analysis.take()
+            && last.path == path
+            && last.units.as_ref() == Some(&loaded.units)
+            && Arc::ptr_eq(&last.sources, &self.sources)
+            && last.analysis.diagnostics.is_empty()
+            && loaded.diagnostics.is_empty()
+            && let Some(program) = self.front.ask(&checked::Program)
+            && program.analyze
+            && !program.link
+            && program.modules.same(&loaded.modules)
+        {
+            self.sources = Arc::new(self.snapshot());
+            return Ok(self.remember(path, last.units, last.analysis));
+        }
+        let units = loaded.units.clone();
+        let (checked, facts) = self.check_module_loaded(jobs, top, loaded, true, phases);
         let mut phases = Phases::start();
         self.sources = Arc::new(self.snapshot());
         phases.end(self.front.env(), "source map");
-        let (checked, facts) = checked?;
         let analysis = Arc::new(Analysis::new(checked.diagnostics, facts, &self.sources));
         phases.end(self.front.env(), "merging facts");
-        Ok(self.remember(path, true, analysis))
+        Ok(self.remember(path, Some(units), analysis))
     }
 
     /// Checks the program that running `path` would load, keeping what
@@ -305,26 +319,31 @@ impl Session {
             checked.facts,
             &self.sources,
         ));
-        Ok(self.remember(path, false, analysis))
+        Ok(self.remember(path, None, analysis))
     }
 
     fn cached(&mut self, path: &Path, module: bool) -> Option<Arc<Analysis>> {
         let last = self.last_analysis.as_ref()?;
         if last.revision == self.front.revision()
-            && last.module == module
+            && last.units.is_some() == module
             && last.path == path
             && Arc::ptr_eq(&last.sources, &self.sources)
+            && self.sources.len() == self.front.env().file_count()
         {
             return Some(last.analysis.clone());
         }
-        self.last_analysis = None;
         None
     }
 
-    fn remember(&mut self, path: &Path, module: bool, analysis: Arc<Analysis>) -> Arc<Analysis> {
+    fn remember(
+        &mut self,
+        path: &Path,
+        units: Option<Vec<gcsl2_check::UnitId>>,
+        analysis: Arc<Analysis>,
+    ) -> Arc<Analysis> {
         self.last_analysis = Some(Snapshot {
             path: path.to_owned(),
-            module,
+            units,
             revision: self.front.revision(),
             analysis: analysis.clone(),
             sources: self.sources.clone(),
@@ -415,9 +434,13 @@ impl Session {
     }
 
     /// Every file found, as the engine has them now.
-    fn snapshot(&self) -> SourceMap {
+    fn snapshot(&mut self) -> SourceMap {
         let mut sources = SourceMap::new();
-        files::add_files(&self.front, &mut sources);
+        // A broad disk notification does not imply every file changed.
+        // Keep stable file numbers, but release the trees of absent files.
+        for file in files::add_files(&self.front, &mut sources) {
+            self.front.evict(&files::Parsed(file));
+        }
         sources
     }
 
@@ -537,10 +560,22 @@ impl Session {
         path: &Path,
         analyze: bool,
     ) -> io::Result<(CheckedModule, Option<ProgramFacts>)> {
-        let mut phases = Phases::start();
+        let phases = Phases::start();
         let front = &mut self.front;
         let top = crate::module_top(front, path)?;
         let loaded = load::load_module(front, jobs, &top, analyze);
+        Ok(self.check_module_loaded(jobs, top, loaded, analyze, phases))
+    }
+
+    fn check_module_loaded(
+        &mut self,
+        jobs: &dyn Jobs,
+        top: PathBuf,
+        loaded: load::LoadedModule,
+        analyze: bool,
+        mut phases: Phases,
+    ) -> (CheckedModule, Option<ProgramFacts>) {
+        let front = &mut self.front;
         let (prelude_file, prelude) = files::language_prelude(front);
         let mut diagnostics: Vec<Diagnostic> = loaded.diagnostics;
         for (_, unit) in loaded.modules.units() {
@@ -589,7 +624,7 @@ impl Session {
             phases.end(front.env(), "dropping");
         }
         crate::sort_diagnostics(&mut diagnostics, &order);
-        Ok((CheckedModule { top, diagnostics }, facts))
+        (CheckedModule { top, diagnostics }, facts)
     }
 }
 

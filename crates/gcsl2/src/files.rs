@@ -181,6 +181,10 @@ impl Env {
         self.files().library.clone()
     }
 
+    pub(crate) fn file_count(&self) -> usize {
+        self.files().found.len()
+    }
+
     /// The files backed by paths, by source identifier.
     pub(crate) fn paths(&self) -> HashMap<FileId, PathBuf> {
         self.files()
@@ -281,12 +285,18 @@ impl Phases {
 
 /// Adds every file `front` has found to `sources`, in the order of their
 /// identifiers, which follow those `sources` held when it was made.
-pub(crate) fn add_files(front: &Front, sources: &mut SourceMap) {
+pub(crate) fn add_files(front: &Front, sources: &mut SourceMap) -> Vec<FileId> {
     let found = front.env().files().found.clone();
+    let mut absent = Vec::new();
     for (source, name) in found {
-        let text = front.ask(&Text(source)).unwrap_or_else(|_| Arc::from(""));
-        sources.add(name, text);
+        match front.ask(&Text(source)) {
+            Ok(text) => {
+                sources.add(name, text);
+            }
+            Err(_) => absent.push(sources.add(name, "")),
+        }
     }
+    absent
 }
 
 /// The language's prelude, parsed, and its file: asked for once a request

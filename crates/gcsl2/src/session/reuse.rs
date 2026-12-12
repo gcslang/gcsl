@@ -160,7 +160,6 @@ cold: 0 diagnostics
   Text: 68
 nothing changed: 0 diagnostics
 a file the module does not load changed: 0 diagnostics
-  (restarts): 1
   Entries: 2
 a body changed in place: 0 diagnostics
   (restarts): 1
