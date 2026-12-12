@@ -36,6 +36,9 @@ pub use gcsl2_check::facts::{
 use gcsl2_check::facts::{Facts, ProgramFacts, SpanKey, SymbolKey};
 use gcsl2_diagnostics::{Diagnostic, FileId, SourceMap, Span, TextSize};
 
+mod evaluation;
+pub use evaluation::{EvaluationFact, EvaluationKind, EvaluationStep};
+
 /// What checking a program learned: its diagnostics, and the facts tools
 /// need about what its code names and computes, made by
 /// [`analyze_module`](crate::analyze_module) and
@@ -74,6 +77,8 @@ pub struct Analysis {
     impls: Vec<Impl>,
     /// Each file's calls, in order of where they are.
     calls: BTreeMap<FileId, Vec<Call>>,
+    /// Static demand and ordering rules, indexed for editor queries.
+    evaluations: evaluation::Evaluations,
     /// What completion needs: see [`crate::completion`].
     pub(crate) tables: crate::completion::Tables,
 }
@@ -324,6 +329,7 @@ impl Analysis {
             hints: merged_hints(&all),
             impls,
             calls: BTreeMap::new(),
+            evaluations: evaluation::Evaluations::new(&all),
             tables: crate::completion::Tables::new(&all, &id),
         };
         analysis.kind_uses(&all);

@@ -53,9 +53,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use analysis::{
-    Access, Analysis, Argument, ArgumentKind, Call, CallAt, Cold, ColdPlace, HintKind,
-    Implementation, InlayHint, Occurrence, Param, Role, Signature, Symbol, SymbolId, Throws,
-    TypeText,
+    Access, Analysis, Argument, ArgumentKind, Call, CallAt, Cold, ColdPlace, EvaluationFact,
+    EvaluationKind, EvaluationStep, HintKind, Implementation, InlayHint, Occurrence, Param, Role,
+    Signature, Symbol, SymbolId, Throws, TypeText,
 };
 pub use completion::{Candidate, Completions, Origin, Place};
 pub use conversion::{

@@ -229,6 +229,152 @@ impl Analyzed {
 }
 
 #[test]
+fn evaluation_explains_how_a_list_is_consumed() {
+    use gcsl2::EvaluationKind::*;
+    let a = one(r#"
+fn check(n: Int): Bool {
+    if n == 3 { throw "three" }
+    n > 1
+}
+let xs = [1, 2, 3, 4]
+whole = try xs.filter(check) catch []
+both = try xs.filter(check)
+single = try xs.filter(check).first() catch none
+let hits = xs.filter(n => n > 0)
+let values = hits.map(n => n * n)
+count = values.len()
+pair = values.take(2).len()
+least = values.sort().first()
+even = values.first(n => n % 2 == 0)
+"#);
+    let explain = |context, name| {
+        let at = a.find(MOD, context, name);
+        let steps: Vec<_> = a
+            .analysis
+            .explain_evaluation(at.file, at.range.start())
+            .collect();
+        assert_eq!(steps.first().map(|step| step.at), Some(at));
+        assert!(
+            a.analysis
+                .explain_evaluation(at.file, at.range.end())
+                .eq(steps.iter().copied())
+        );
+        steps.iter().map(|step| step.kind).collect::<Vec<_>>()
+    };
+    assert_eq!(explain("both = try", "try"), explain("whole = try", "try"));
+    assert_eq!(
+        explain("whole = try", "try"),
+        [
+            Try {
+                ordered: false,
+                guard: false,
+                fallible: true,
+                list: true
+            },
+            FallibleFilter
+        ]
+    );
+    assert_eq!(
+        explain("single = try", "try"),
+        [
+            Try {
+                ordered: false,
+                guard: false,
+                fallible: true,
+                list: false
+            },
+            First,
+            FallibleFilter
+        ]
+    );
+    assert_eq!(explain("values.len", "len"), [Length, Map, Filter]);
+    assert_eq!(explain("take(2).len", "len"), [Length, Take, Map, Filter]);
+    assert_eq!(explain("sort().first", "first"), [First, Sort, Map, Filter]);
+    assert_eq!(
+        explain("values.first", "first"),
+        [FirstMatching, Map, Filter]
+    );
+}
+
+#[test]
+fn evaluation_uses_the_checked_callee_and_order_at_the_call() {
+    use gcsl2::EvaluationKind::*;
+    let a = one(r#"
+extern fn write(text: String) -> {}
+fn run(f: () -> {}): {} { f() }
+fn filter(): Int { 1 }
+fn order() -> {} { run(() => write("now")) }
+fn pure(): {} { run(() => {}) }
+type Box = {}
+impl Box { fn take(n: Int): Int { n } }
+calls = [filter(), Box{}.take(2), "hi".len()]
+"#);
+    let rules: Vec<_> = a
+        .analysis
+        .evaluations(a.file(MOD))
+        .iter()
+        .map(|rule| {
+            (
+                &a.sources.file(rule.at.file).text()[rule.at.range],
+                rule.kind,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            ("f", ForwardedCallback),
+            ("run", OrderedCallback),
+            ("write", Ordered)
+        ]
+    );
+}
+
+#[test]
+fn evaluation_distinguishes_guard_statements_from_block_results() {
+    use gcsl2::EvaluationKind::*;
+    let a = one(r#"
+fn check(n: Int): {} { assert n > 0; {} }
+fn guarded(n: Int): Int {
+    check(n)
+    if n == 1 { check(n); {} }
+    try check(n) catch {}
+    1
+}
+fn result(n: Int): {} { check(n) }
+"#);
+    let rules: Vec<_> = a
+        .analysis
+        .evaluations(a.file(MOD))
+        .iter()
+        .map(|rule| {
+            (
+                &a.sources.file(rule.at.file).text()[rule.at.range],
+                rule.kind,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            ("assert", Guard),
+            ("check", UnitGuard),
+            ("if", ControlGuard),
+            ("check", UnitGuard),
+            (
+                "try",
+                Try {
+                    ordered: false,
+                    guard: true,
+                    fallible: true,
+                    list: false
+                }
+            )
+        ]
+    );
+}
+
+#[test]
 fn locals_and_shadowing() {
     let a = one("x = 1
 fn shadow(): String {
