@@ -46,6 +46,24 @@ impl Steps {
         };
         Some(Self { first, last, by })
     }
+
+    // Up to 2^64 signed 64-bit terms. Their total, including the sum
+    // of 2^64 copies of i64::MIN, always fits in i128.
+    fn count(self) -> i128 {
+        i128::from(self.first.abs_diff(self.last) / self.by.unsigned_abs()) + 1
+    }
+
+    fn sum(self) -> i128 {
+        let count = self.count();
+        let ends = i128::from(self.first) + i128::from(self.last);
+        // Divide the even factor before multiplying. For an odd count
+        // the two endpoints differ by an even number of steps.
+        if count % 2 == 0 {
+            (count / 2) * ends
+        } else {
+            count * (ends / 2)
+        }
+    }
 }
 
 enum Instruction {
@@ -167,7 +185,37 @@ impl Fold {
         Some(())
     }
 
+    /// Sum additions and subtractions directly only when no intermediate
+    /// update could exceed the integer limit. A seed at the limit may fail
+    /// before later terms cancel, so keep the original evaluation then.
+    fn summed(&self, initial: &Int) -> Option<Int> {
+        const { assert!(crate::MAX_INT_BITS > 128) };
+        let [
+            term,
+            Instruction::Apply(op @ (ArithOp::Add | ArithOp::Sub), _, _),
+        ] = self.code.as_slice()
+        else {
+            return None;
+        };
+        if initial.bits() == crate::MAX_INT_BITS {
+            return None;
+        }
+        let total = match term {
+            Instruction::Item => self.items.sum(),
+            Instruction::Literal(n) => i128::from(n.to_i64()?) * self.items.count(),
+            Instruction::Apply(..) => return None,
+        };
+        let change = match i64::try_from(total) {
+            Ok(small) => Int::from(small),
+            Err(_) => Int::from_big(total.into()).ok()?,
+        };
+        int_arith(*op, initial, &change).ok()
+    }
+
     pub(super) fn run(&self, code: &Fragment, initial: Int) -> Result<Value, EvalError> {
+        if let Some(sum) = self.summed(&initial) {
+            return Ok(Value::Int(sum));
+        }
         let mut stack = Vec::with_capacity(self.code.len() + 1);
         stack.push(initial);
         for item in self.items() {
@@ -206,6 +254,29 @@ mod tests {
     use crate::lazy::Lazy;
     use crate::value::Range;
     use crate::{Graph, Need};
+
+    #[test]
+    fn sums_and_counts_cover_the_full_signed_domain() {
+        for (first, last, by) in [(i64::MIN, i64::MAX, 1), (i64::MAX, i64::MIN, -1)] {
+            let steps = Steps { first, last, by };
+            assert_eq!(steps.count(), 1_i128 << 64);
+            assert_eq!(steps.count() * i128::from(i64::MIN), i128::MIN);
+            assert_eq!(steps.sum(), i128::from(i64::MIN));
+        }
+        for first in -9..=9 {
+            for by in [-7, -2, -1, 1, 2, 7] {
+                for count in 1..=24 {
+                    let last = first + by * (count - 1);
+                    let steps = Steps { first, last, by };
+                    assert_eq!(steps.count(), i128::from(count));
+                    assert_eq!(
+                        steps.sum(),
+                        (0..count).map(|i| i128::from(first + i * by)).sum::<i128>()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_fold_keeps_the_chain_identity_before_and_after_it_runs() {
