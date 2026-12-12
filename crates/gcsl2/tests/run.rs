@@ -37,6 +37,95 @@ fn value(text: &str) -> String {
     }
 }
 
+#[test]
+fn quick_fixes_only_insert_mut_on_declarations_that_allow_it() {
+    for text in [
+        "fn change(x: Int): Int { x := 1; x }",
+        "fn f(): Int { 1 }\nf := () => 2",
+        "let [a] = [1]\na := 2\na",
+        "type Size = Int\nSize := 2",
+        "tools.x = 1\ntools := { x = 2 }",
+    ] {
+        let mut sources = SourceMap::new();
+        let outcome = run(&mut sources, "input", text);
+        let error = outcome
+            .diagnostics
+            .iter()
+            .find(|d| d.message.contains("cannot be changed"))
+            .unwrap_or_else(|| panic!("{text}: {:?}", outcome.diagnostics));
+        assert!(
+            error.suggestions.is_empty(),
+            "{text}: {:?}",
+            error.suggestions
+        );
+    }
+}
+
+#[test]
+fn quick_fixes_do_not_rename_fields_read_by_an_object_pattern() {
+    for text in [
+        "let { count } = { count = 1 }\n1",
+        "let [{ `field id` }] = [{ `field id` = 1 }]\n1",
+        "fn f({ count }: { count: Int }): Int { 2 }",
+    ] {
+        let mut sources = SourceMap::new();
+        let outcome = run(&mut sources, "input", text);
+        let warning = outcome
+            .diagnostics
+            .iter()
+            .find(|d| d.message.contains("is never used"))
+            .unwrap_or_else(|| panic!("{text}: {:?}", outcome.diagnostics));
+        assert!(
+            warning.suggestions.is_empty(),
+            "{text}: {:?}",
+            warning.suggestions
+        );
+    }
+}
+
+#[test]
+fn applying_a_quick_fix_keeps_the_rest_of_the_source_and_checks() {
+    for (text, expected) in [
+        (
+            "let `a b` = 1\n`a b` += 2\n`a b`",
+            "let mut `a b` = 1\n`a b` += 2\n`a b`",
+        ),
+        ("x = 1\nx += 1", "mut x = 1\nx += 1"),
+        ("let [count] = [1]\n2", "let [_count] = [1]\n2"),
+        (
+            "total = 10\r\n  - # subtract 🧩\r\n    2",
+            "total = 10 -\r\n  # subtract 🧩\r\n    2",
+        ),
+        (
+            "fn tools.run(): Int { 1 }\nx = fn@tools.run()",
+            "fn tools.run(): Int { 1 }\nx = tools.run()",
+        ),
+        (
+            "fn `tools.run`(): Int { 1 }\nx = fn@`tools.run`()",
+            "fn `tools.run`(): Int { 1 }\nx = `tools.run`()",
+        ),
+    ] {
+        let mut sources = SourceMap::new();
+        let outcome = run(&mut sources, "input", text);
+        let edits: Vec<_> = outcome
+            .diagnostics
+            .iter()
+            .flat_map(|d| &d.suggestions)
+            .flat_map(|s| &s.edits)
+            .collect();
+        let [edit] = edits.as_slice() else {
+            panic!("{text}: {edits:?}")
+        };
+        let mut fixed = text.to_owned();
+        fixed.replace_range(
+            std::ops::Range::<usize>::from(edit.span.range),
+            &edit.replacement,
+        );
+        assert_eq!(fixed, expected);
+        value(&fixed);
+    }
+}
+
 /// The rendered diagnostics for `text`, which must fail.
 fn failure(text: &str) -> String {
     let mut sources = SourceMap::new();

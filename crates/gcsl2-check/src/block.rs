@@ -1571,7 +1571,14 @@ impl Checker<'_> {
         {
             let between = self.text(TextRange::new(end, minus.text_range().start()));
             if between.contains('\n') || between.contains('\r') {
-                let replacement = format!(" -{between}{}", first.text());
+                // Move only the operator. A comment or a line break
+                // between it and its operand must survive the edit.
+                let after = self.text(TextRange::new(
+                    minus.text_range().end(),
+                    first.text_range().start(),
+                ));
+                let after = after.trim_start_matches([' ', '\t']);
+                let replacement = format!(" -{between}{after}{}", first.text());
                 diagnostic = diagnostic.with_edits(
                     "to subtract, end the line before with `-`",
                     vec![Edit::new(
@@ -1632,15 +1639,22 @@ impl Checker<'_> {
             if binding.local && !binding.read {
                 // A binding whose value is wrong has been reported already.
                 if !name.starts_with('_') && binding.current.slot.is_some() {
-                    warnings.push(
+                    let mut warning =
                         Diagnostic::warning(format!("{shown} is never used"), binding.name_span)
-                            .with_note("so it is never computed")
-                            .with_possible_suggestion(
-                                "if that is deliberate, start the name with `_`",
-                                binding.name_span,
-                                name::display(&format!("_{name}")),
-                            ),
-                    );
+                            .with_note("so it is never computed");
+                    // In `let { x } = item`, changing the name to `_x`
+                    // would ask the object for a different field.
+                    if self
+                        .name_owner(binding.name_span)
+                        .is_none_or(|owner| owner.kind() != SyntaxKind::ObjectPattern)
+                    {
+                        warning = warning.with_possible_suggestion(
+                            "if that is deliberate, start the name with `_`",
+                            binding.name_span,
+                            name::display(&format!("_{name}")),
+                        );
+                    }
+                    warnings.push(warning);
                 }
                 continue;
             }
@@ -2231,6 +2245,20 @@ impl Checker<'_> {
         self.type_expr(&ty, true)
     }
 
+    /// The syntax declaring this name, for fixes that depend on how it
+    /// was bound. Look it up only when proposing an edit.
+    fn name_owner(&self, declared: Span) -> Option<gcsl2_syntax::SyntaxNode> {
+        let root = self.try_root(declared.file)?;
+        if declared.range.is_empty() || !root.text_range().contains_range(declared.range) {
+            return None;
+        }
+        let name = root.covering_element(declared.range).parent()?;
+        if name.kind() != SyntaxKind::Name || name.text_range() != declared.range {
+            return None;
+        }
+        name.parent()
+    }
+
     /// `x := 1` and compound assignments such as `x += 1`.
     pub(crate) fn assignment(&mut self, assignment: &Assignment) {
         let value = assignment
@@ -2316,17 +2344,27 @@ impl Checker<'_> {
         if binding.mut_range.is_none() {
             let shown = quoted(&name);
             let diagnostic = match self.place_of(id) {
-                Some(declared) => Diagnostic::error(
-                    format!("{shown} cannot be changed"),
-                    Span::new(self.file, op_token.text_range()),
-                )
-                .with_label(target_span, format!("{shown} is not declared `mut`"))
-                .with_label(declared, "declared here")
-                .with_suggestion(
-                    format!("to let {shown} change, declare it `mut`"),
-                    Span::new(declared.file, TextRange::empty(declared.range.start())),
-                    "mut ",
-                ),
+                Some(declared) => {
+                    let mut diagnostic = Diagnostic::error(
+                        format!("{shown} cannot be changed"),
+                        Span::new(self.file, op_token.text_range()),
+                    )
+                    .with_label(target_span, format!("{shown} is not declared `mut`"))
+                    .with_label(declared, "declared here");
+                    // Only ordinary bindings accept `mut`. Parameters,
+                    // patterns and definitions also have binding IDs.
+                    if let Some(Stmt::Binding(binding)) =
+                        self.name_owner(declared).and_then(Stmt::cast)
+                        && binding.prefix().is_none()
+                    {
+                        diagnostic = diagnostic.with_suggestion(
+                            format!("to let {shown} change, declare it `mut`"),
+                            Span::new(declared.file, TextRange::empty(declared.range.start())),
+                            "mut ",
+                        );
+                    }
+                    diagnostic
+                }
                 None => built_in_changed(&shown, target_span),
             };
             self.report(diagnostic);

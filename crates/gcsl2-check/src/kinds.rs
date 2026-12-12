@@ -683,14 +683,22 @@ impl Checker<'_> {
         let Some(name) = expr.name() else {
             return Typed::ERROR;
         };
-        if expr.fn_token().is_some() {
-            self.report(
-                Diagnostic::error("a function is named without `fn@`", span)
-                    .with_note(
-                        "`fn` is the plain kind: its definitions are named by their names alone",
-                    )
-                    .with_suggestion("name the function alone", span, name::display(&name)),
-            );
+        if let Some(keyword) = expr.fn_token() {
+            let mut diagnostic = Diagnostic::error("a function is named without `fn@`", span)
+                .with_note(
+                    "`fn` is the plain kind: its definitions are named by their names alone",
+                );
+            // Keep the original path. Quoting the joined parts would
+            // turn tools.run into the different name `tools.run`.
+            if let Some(at) = expr.at_token() {
+                let prefix = TextRange::new(keyword.text_range().start(), at.text_range().end());
+                diagnostic = diagnostic.with_suggestion(
+                    "name the function alone",
+                    Span::new(self.file, prefix),
+                    "",
+                );
+            }
+            self.report(diagnostic);
             return Typed::ERROR;
         }
         // A kind's name, or a member of the enum a kind is keyed on, whose

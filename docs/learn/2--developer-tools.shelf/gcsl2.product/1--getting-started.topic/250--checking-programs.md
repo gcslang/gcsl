@@ -71,6 +71,12 @@ resolves imports from local files and stops after checking.
    at the diagnostic to review and apply the quick fix. In Clackatoo,
    move the cursor to the diagnostic and press `gra`.
 
+   For example, assigning to an ordinary binding declared without `mut`
+   offers a fix to add it. Parameters and names from patterns cannot
+   take `mut`, so they get no such suggestion. An unused name in an
+   object pattern also gets no offer to prefix it with `_`, because
+   that would read a different field.
+
 5. Use the editor's project symbol picker to find declarations by name
    across modules you have opened. Search includes unopened files in
    those modules and uses any unsaved edits. It also includes individual
