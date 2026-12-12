@@ -65,7 +65,9 @@ resolves imports from local files and stops after checking.
 3. Open the editor's file-symbol picker to jump to a function, binding,
    or type in the current file. The picker follows unsaved edits and can
    still show declarations while the file has errors. In Clackatoo, use
-   `<Space>bs` or `:Symbols`.
+   `<Space>bs` or `:Symbols`. For deeply nested declarations, the
+   language server limits the outline to 48 levels so editors can read
+   it. Deeper declarations share the last level in source order.
 
 4. When a diagnostic has a suggested edit, open the editor's code actions
    at the diagnostic to review and apply the quick fix. In Clackatoo,

@@ -13,6 +13,11 @@ use lsp_types::{
 use crate::analysis::Document;
 use crate::source::{Encoding, Lines};
 
+// Keep recursive responses within clients' JSON nesting limits. A symbol
+// and its array of children take two levels, plus the response envelope
+// and the position objects inside the deepest range.
+const MAX_HIERARCHY_DEPTH: usize = 48;
+
 pub(crate) fn symbols(
     document: &Document,
     encoding: Encoding,
@@ -101,6 +106,11 @@ fn outline(tree: &SyntaxNode, lines: &Lines<'_>, encoding: Encoding) -> Vec<Docu
         let Some((name, kind, selection)) = declaration(&node) else {
             continue;
         };
+        if parents.len() == MAX_HIERARCHY_DEPTH {
+            // A deeper declaration becomes a sibling of the last item.
+            // Keep every symbol, its source location and traversal order.
+            finish_symbol(&mut parents, &mut roots);
+        }
         parents.push((
             range,
             DocumentSymbol {
@@ -325,11 +335,9 @@ fn selection(lines: &Lines<'_>, encoding: Encoding, token: SyntaxToken) -> Selec
         .map(|element| element.text_range());
     let mut ranges: Vec<_> = ranges.collect();
     ranges.dedup();
-    // Deep expressions can exceed the JSON nesting limit in clients. Preserve
-    // the nearest expansions and the whole file in that case.
-    const MAX_RANGES: usize = 48;
-    if ranges.len() > MAX_RANGES {
-        ranges.drain(MAX_RANGES - 1..ranges.len() - 1);
+    // Preserve the nearest expansions and the whole file.
+    if ranges.len() > MAX_HIERARCHY_DEPTH {
+        ranges.drain(MAX_HIERARCHY_DEPTH - 1..ranges.len() - 1);
     }
     let mut parent = None;
     for range in ranges.into_iter().rev() {
@@ -372,6 +380,42 @@ mod tests {
         let mut flat = Vec::new();
         flatten(symbols, uri, None, &mut flat);
         flat
+    }
+
+    #[test]
+    fn deep_outlines_survive_json_decoding_with_all_symbols_in_source_order() {
+        let text: String = (0..96).map(|i| format!("item{} = {{\r\n", i % 7)).collect();
+        let text = format!("{text}last = 1\r\n{}after = 2\r\n", "}\r\n".repeat(96));
+        let uri: Uri = "file:///project/pkg.gcsl".parse().unwrap();
+        let document = Document::new(uri, text, 1);
+        let nested = symbols(&document, Encoding::Utf16, true);
+        let bytes = serde_json::to_vec(&nested).unwrap();
+        let decoded: Vec<DocumentSymbol> = serde_json::from_slice(&bytes).unwrap();
+        let lines = document.lines();
+        let mut pending: Vec<_> = decoded.iter().rev().collect();
+        let mut count = 0;
+        for node in document.syntax().descendants() {
+            let Some((name, kind, selection)) = declaration(&node) else {
+                continue;
+            };
+            let symbol = pending.pop().expect("each declaration has a symbol");
+            assert_eq!(symbol.name, name);
+            assert_eq!(symbol.kind, kind);
+            assert_eq!(
+                symbol.range,
+                lines.range(node.text_range(), Encoding::Utf16)
+            );
+            assert_eq!(
+                symbol.selection_range,
+                lines.range(selection, Encoding::Utf16)
+            );
+            if let Some(children) = &symbol.children {
+                pending.extend(children.iter().rev());
+            }
+            count += 1;
+        }
+        assert_eq!(count, 98);
+        assert!(pending.is_empty());
     }
 
     #[test]
