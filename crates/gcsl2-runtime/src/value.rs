@@ -786,49 +786,33 @@ impl Value {
     /// The lazy values this value holds, if nothing else holds them through
     /// it: an object's fields or a list's items, taken out, so that
     /// dropping it has nothing left to do. See [`dismantle`].
-    pub(crate) fn into_parts(self) -> Vec<Lazy> {
+    pub(crate) fn into_parts(self, taken: &mut Vec<Lazy>) {
         match self {
-            Value::Object(object) => Arc::try_unwrap(object.0)
-                .map(|mut data| std::mem::take(&mut data.fields).into_vec())
-                .unwrap_or_default(),
-            Value::List(list) => match Arc::try_unwrap(list.0) {
-                Ok(mut data) => {
-                    let mut parts = match &mut data.known {
-                        Known::Own(items) => std::mem::take(items).into_vec(),
-                        Known::Joined(joined) => joined.take_parts(),
-                        Known::View { base, .. } => {
-                            // Let go of the base here: the view's own drop
-                            // then has nothing to do but drop the empty
-                            // list left.
-                            let base = std::mem::replace(base, List::new(Vec::new()));
-                            Value::List(base).into_parts()
-                        }
-                    };
-                    if let Some(rest) = data.rest.take() {
-                        let Rest { cell, whole, .. } = *rest;
-                        parts.extend(
-                            whole
-                                .into_inner()
-                                .map(|whole| Value::List(whole).into_parts())
-                                .unwrap_or_default(),
-                        );
-                        parts.push(cell);
+            Value::Object(object) => {
+                if let Some(mut data) = Arc::into_inner(object.0) {
+                    taken.extend(std::mem::take(&mut data.fields).into_vec());
+                    if let Some(definitions) = data.definitions.take() {
+                        taken.extend(definitions.into_vec().into_iter().map(|(_, value)| value));
                     }
-                    parts
                 }
-                Err(_) => Vec::new(),
-            },
-            Value::Function(function) => Arc::try_unwrap(function.0)
-                .map(|mut data| {
-                    let mut parts = std::mem::take(&mut data.outer).into_vec();
-                    parts.extend(data.this.take());
-                    parts
-                })
-                .unwrap_or_default(),
-            Value::Marked(marked) => Arc::try_unwrap(marked)
-                .map(|marked| marked.value.into_parts())
-                .unwrap_or_default(),
-            _ => Vec::new(),
+            }
+            Value::List(list) => {
+                if let Some(mut data) = Arc::into_inner(list.0) {
+                    data.take_parts(taken);
+                }
+            }
+            Value::Function(function) => {
+                if let Some(mut data) = Arc::into_inner(function.0) {
+                    taken.extend(std::mem::take(&mut data.outer).into_vec());
+                    taken.extend(data.this.take());
+                }
+            }
+            Value::Marked(marked) => {
+                if let Some(marked) = Arc::into_inner(marked) {
+                    marked.value.into_parts(taken);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -889,26 +873,47 @@ fn deepest(items: &[Lazy]) -> u32 {
 /// A list's items.
 #[derive(Debug)]
 enum Known {
+    /// Iterator steps and item/rest pairs fit in the space of a view.
+    One(Lazy),
+    Pair([Lazy; 2]),
     /// Slots of its own.
     Own(Box<[Lazy]>),
     /// Flat blocks shared with preceding versions, combined on demand.
     Joined(Box<joined::Joined>),
     /// Slots `from..to` of `base`'s, which are its own: a view.
-    View { base: List, from: u32, to: u32 },
+    View {
+        base: List,
+        from: u32,
+        to: u32,
+    },
+}
+
+impl ListData {
+    /// Add the slots directly to the teardown stack. In particular, a
+    /// chain of single-item steps needs no per-step buffer to drop it.
+    fn take_parts(&mut self, parts: &mut Vec<Lazy>) {
+        match std::mem::replace(&mut self.known, Known::Own(Box::default())) {
+            Known::One(item) => parts.push(item),
+            Known::Pair(items) => parts.extend(items),
+            Known::Own(items) if parts.capacity() == 0 => *parts = items.into_vec(),
+            Known::Own(items) => parts.extend(items.into_vec()),
+            Known::Joined(mut joined) => joined.take_parts(parts),
+            Known::View { base, .. } => Value::List(base).into_parts(parts),
+        }
+        if let Some(rest) = self.rest.take() {
+            let Rest { cell, whole, .. } = *rest;
+            if let Some(whole) = whole.into_inner() {
+                Value::List(whole).into_parts(parts);
+            }
+            parts.push(cell);
+        }
+    }
 }
 
 impl Drop for ListData {
     fn drop(&mut self) {
-        let mut parts = match &mut self.known {
-            Known::Own(items) => std::mem::take(items).into_vec(),
-            Known::Joined(joined) => joined.take_parts(),
-            Known::View { .. } => Vec::new(),
-        };
-        if let Some(rest) = self.rest.take() {
-            let Rest { cell, whole, .. } = *rest;
-            drop(whole);
-            parts.push(cell);
-        }
+        let mut parts = Vec::new();
+        self.take_parts(&mut parts);
         dismantle(parts);
     }
 }
@@ -1038,6 +1043,31 @@ impl List {
         Self::with_rest(items, None)
     }
 
+    /// One known slot, optionally followed by the rest of a lazy sequence.
+    pub(crate) fn one(item: Lazy, rest: Option<Lazy>) -> Self {
+        Self::made(Known::One(item), rest)
+    }
+
+    /// Two slots, as returned by an iterator or an object's entries.
+    pub(crate) fn pair(first: Lazy, second: Lazy) -> Self {
+        Self::made(Known::Pair([first, second]), None)
+    }
+
+    /// Map the currently known part of a lazy sequence. It often contains
+    /// just one item, with the next item in its own lazy rest.
+    pub(crate) fn mapped(
+        items: &[Lazy],
+        mut map: impl FnMut(&Lazy) -> Lazy,
+        rest: Option<Lazy>,
+    ) -> Self {
+        let known = match items {
+            [item] => Known::One(map(item)),
+            [first, second] => Known::Pair([map(first), map(second)]),
+            items => Known::Own(items.iter().map(map).collect()),
+        };
+        Self::made(known, rest)
+    }
+
     /// A list of `items`, followed by the items of the list `rest` gives,
     /// if any.
     pub(crate) fn with_rest(items: impl Into<Box<[Lazy]>>, rest: Option<Lazy>) -> Self {
@@ -1095,7 +1125,9 @@ impl List {
     /// it reads, counts it so, as each rest it makes holds the same list.
     pub(crate) fn held_depth(&self) -> u32 {
         let known = match &self.0.known {
-            Known::Own(_) | Known::Joined(_) => self.viewed_depth(),
+            Known::One(_) | Known::Pair(_) | Known::Own(_) | Known::Joined(_) => {
+                self.viewed_depth()
+            }
             Known::View { base, .. } => base.viewed_depth(),
         };
         known.max(self.rest().map_or(0, Lazy::depth))
@@ -1121,6 +1153,8 @@ impl List {
     /// The items known when it was made: every item, if it has no rest.
     pub(crate) fn known(&self) -> &[Lazy] {
         match &self.0.known {
+            Known::One(item) => std::slice::from_ref(item),
+            Known::Pair(items) => items,
             Known::Own(items) => items,
             Known::Joined(joined) => joined.slots(),
             Known::View { base, from, to } => &base.known()[*from as usize..*to as usize],
@@ -1130,6 +1164,8 @@ impl List {
     /// Count or read the known items without flattening a join.
     pub(crate) fn known_len(&self) -> usize {
         match &self.0.known {
+            Known::One(_) => 1,
+            Known::Pair(_) => 2,
             Known::Own(items) => items.len(),
             Known::Joined(joined) => joined.len,
             Known::View { from, to, .. } => (*to - *from) as usize,
@@ -1138,6 +1174,8 @@ impl List {
 
     fn known_item(&self, at: usize) -> Option<&Lazy> {
         match &self.0.known {
+            Known::One(item) => (at == 0).then_some(item),
+            Known::Pair(items) => items.get(at),
             Known::Own(items) => items.get(at),
             Known::Joined(joined) => joined.get(at),
             Known::View { base, from, to } => {
@@ -1204,7 +1242,7 @@ impl List {
     /// The base and the positions in it of its known items `from..to`.
     fn view_of(&self, from: usize, to: usize) -> (List, u32, u32) {
         let (base, offset) = match &self.0.known {
-            Known::Own(_) | Known::Joined(_) => (self.clone(), 0),
+            Known::One(_) | Known::Pair(_) | Known::Own(_) | Known::Joined(_) => (self.clone(), 0),
             Known::View { base, from, .. } => (base.clone(), *from as usize),
         };
         let position =
@@ -1648,6 +1686,34 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn inline_iterator_slots_do_not_enlarge_other_lists() {
+        assert!(std::mem::size_of::<Known>() <= 24);
+        assert!(std::mem::size_of::<ListData>() <= 40);
+    }
+
+    #[test]
+    fn one_and_two_slots_stay_shared_through_views_and_joins() {
+        let first = Lazy::done(Value::from(1));
+        let second = Lazy::done(Value::from(2));
+        let pair = List::pair(first.clone(), second.clone());
+        assert_eq!(pair.known_len(), 2);
+        assert!(pair.known_item(2).is_none());
+        let last = pair.slice(1, 2);
+        assert!(last.finished_item(0).same(&second));
+        let rest = Lazy::done(Value::List(pair.clone()));
+        let list = List::one(first.clone(), Some(rest));
+        assert_eq!(list.known_len(), 1);
+        assert!(list.known_item(1).is_none());
+        assert_eq!(Value::List(list.clone()).to_string(), "[1, 1, 2]");
+        assert!(list.finished_item(2).same(&second));
+        let pair = List::mapped(pair.known(), Clone::clone, None);
+        let joined = numbers(128).appended(&pair).unwrap();
+        assert!(joined.finished_item(128).same(&first));
+        assert!(joined.finished_item(129).same(&second));
+    }
+
+    #[test]
     fn an_object_is_no_larger_for_the_definitions_it_can_hold() {
         // Its shape, its fields, its conversion and depth, and one pointer
         // for definitions: with an `Arc`'s two counts, 56 bytes, which the
@@ -1727,7 +1793,7 @@ mod tests {
         let mut list = List::new(Vec::new());
         for n in (0..count).rev() {
             let rest = Lazy::done(Value::List(list));
-            list = List::with_rest(vec![Lazy::done(Value::from(n))], Some(rest));
+            list = List::one(Lazy::done(Value::from(n)), Some(rest));
         }
         list
     }

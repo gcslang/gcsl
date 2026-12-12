@@ -347,7 +347,7 @@ primitives! {
         range.ends()?;
         Ok(match range.pop() {
             None => Value::None,
-            Some(first) => Value::List(List::new([Lazy::done(Value::Int(first)), Lazy::done(range.into_value())])),
+            Some(first) => Value::List(List::pair(Lazy::done(Value::Int(first)), Lazy::done(range.into_value()))),
         })
     };
 }

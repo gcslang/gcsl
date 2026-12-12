@@ -42,7 +42,9 @@ impl Joined {
     /// The known items of a list as one flat block. Don't retain a
     /// view's base, a rest, or another join.
     fn block(list: &List) -> List {
-        if matches!(list.0.known, Known::Own(_)) && list.rest().is_none() {
+        if matches!(list.0.known, Known::One(_) | Known::Pair(_) | Known::Own(_))
+            && list.rest().is_none()
+        {
             list.clone()
         } else {
             List::new(list.known().to_vec())
@@ -115,17 +117,16 @@ impl Joined {
             .unwrap_or(0)
     }
 
-    pub(super) fn take_parts(&mut self) -> Vec<Lazy> {
+    pub(super) fn take_parts(&mut self, parts: &mut Vec<Lazy>) {
         if let Some(flat) = self.flat.take() {
             // The flat copy keeps every slot alive while the blocks go.
             self.blocks.clear();
-            return flat.into_vec();
+            parts.extend(flat.into_vec());
+            return;
         }
-        let mut parts = Vec::new();
         for block in self.blocks.drain(..) {
-            parts.extend(Value::List(block).into_parts());
+            Value::List(block).into_parts(parts);
         }
-        parts
     }
 }
 
@@ -165,7 +166,7 @@ impl List {
     /// all the windows that contain it. No window holds any extra slot.
     pub(crate) fn shifted(&self, item: Lazy) -> Self {
         let (blocks, front) = match &self.0.known {
-            Known::Own(_) => (std::slice::from_ref(self), 1),
+            Known::One(_) | Known::Pair(_) | Known::Own(_) => (std::slice::from_ref(self), 1),
             Known::Joined(joined) if joined.front > 0 => (&joined.blocks[..], joined.front),
             _ => unreachable!("only a window is shifted"),
         };

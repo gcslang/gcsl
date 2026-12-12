@@ -135,7 +135,7 @@ impl Step {
             Step::Pull { iterator, .. } => taken.push(iterator),
             Step::Filter { source, .. }
             | Step::Window { source, .. }
-            | Step::Chunks { source, .. } => taken.extend(Value::List(source).into_parts()),
+            | Step::Chunks { source, .. } => Value::List(source).into_parts(taken),
             Step::Join { first, mut then } => {
                 taken.push(first);
                 then.take_inputs(taken);

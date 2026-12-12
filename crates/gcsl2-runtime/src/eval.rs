@@ -755,7 +755,7 @@ impl Strand {
             env.values.take_inputs(&mut taken);
         }
         for value in std::mem::take(&mut self.values) {
-            taken.extend(value.into_parts());
+            value.into_parts(&mut taken);
         }
         taken
     }

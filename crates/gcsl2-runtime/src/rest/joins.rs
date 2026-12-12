@@ -78,7 +78,7 @@ impl JoinTail {
         let mut next = self.0.take();
         while let Some(mut part) = next.and_then(Arc::into_inner) {
             next = part.then.0.take();
-            taken.extend(Value::List(part.list).into_parts());
+            Value::List(part.list).into_parts(taken);
         }
     }
 }

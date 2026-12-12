@@ -234,11 +234,6 @@ impl Machine<'_> {
                     return self.rest_waits(work, &source, true);
                 };
                 let fails = self.calling_fails(f);
-                let items: Vec<Lazy> = part
-                    .known()
-                    .iter()
-                    .map(|item| self.call_given(f, item.clone(), span, fails))
-                    .collect();
                 let rest = part.rest().map(|rest| {
                     let step = Step::Map {
                         source: rest.clone(),
@@ -246,18 +241,18 @@ impl Machine<'_> {
                     };
                     self.next_rest(step, span, rest.may_fail())
                 });
-                self.values.push(Value::List(List::with_rest(items, rest)));
+                let list = List::mapped(
+                    part.known(),
+                    |item| self.call_given(f, item.clone(), span, fails),
+                    rest,
+                );
+                self.values.push(Value::List(list));
             }
             Step::Convert { source, coercion } => {
                 let Some(Value::List(part)) = source.computed() else {
                     let source = source.clone();
                     return self.rest_waits(work, &source, true);
                 };
-                let items: Vec<Lazy> = part
-                    .known()
-                    .iter()
-                    .map(|item| coerce(self.program, item.clone(), coercion, span, &self.context))
-                    .collect();
                 let rest = part.rest().map(|rest| {
                     let step = Step::Convert {
                         source: rest.clone(),
@@ -265,7 +260,12 @@ impl Machine<'_> {
                     };
                     self.next_rest(step, span, rest.may_fail())
                 });
-                self.values.push(Value::List(List::with_rest(items, rest)));
+                let list = List::mapped(
+                    part.known(),
+                    |item| coerce(self.program, item.clone(), coercion, span, &self.context),
+                    rest,
+                );
+                self.values.push(Value::List(list));
             }
             Step::Join { first, then } => {
                 let Some(Value::List(part)) = first.computed() else {
@@ -313,7 +313,7 @@ impl Machine<'_> {
                                 )
                             }
                         };
-                        List::with_rest(vec![item.clone()], Some(rest))
+                        List::one(item.clone(), Some(rest))
                     }
                     _ => unreachable!("the checker guarantees what an iterator gives"),
                 };
@@ -381,8 +381,7 @@ impl Machine<'_> {
                     test,
                 };
                 let rest = self.next_rest(step, span, fails);
-                self.values
-                    .push(Value::List(List::with_rest(vec![item], Some(rest))));
+                self.values.push(Value::List(List::one(item, Some(rest))));
                 return;
             }
         }
@@ -517,8 +516,7 @@ impl Machine<'_> {
             self.next_rest(step, span, fails)
         });
         let chunk = Lazy::done(Value::List(chunk));
-        self.values
-            .push(Value::List(List::with_rest(vec![chunk], rest)));
+        self.values.push(Value::List(List::one(chunk, rest)));
     }
 
     /// Goes on comparing two lists' lengths: reaches each as far as its
@@ -695,7 +693,7 @@ impl Machine<'_> {
                         .iter()
                         .zip(values)
                         .map(|(name, value)| {
-                            let pair = List::new(vec![Lazy::done(name.key.to_value()), value]);
+                            let pair = List::pair(Lazy::done(name.key.to_value()), value);
                             Lazy::done(Value::List(pair))
                         })
                         .collect();
@@ -825,7 +823,7 @@ impl Machine<'_> {
                     Next::Item(item) => {
                         let (part, at) = cursor.part();
                         let rest = part.known_from(at, part.rest().cloned());
-                        Value::List(List::new(vec![item, Lazy::done(Value::List(rest))]))
+                        Value::List(List::pair(item, Lazy::done(Value::List(rest))))
                     }
                     Next::End => Value::None,
                     Next::Need(_) => unreachable!("the list was reached as far as its first item"),

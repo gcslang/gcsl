@@ -1195,7 +1195,7 @@ pub(crate) fn dismantle(mut values: Vec<Lazy>) {
             continue;
         };
         if let Some(value) = cell.done.take() {
-            values.extend(value.into_parts());
+            value.into_parts(&mut values);
         }
         let locked = cell
             .state
