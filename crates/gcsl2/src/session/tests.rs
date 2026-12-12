@@ -796,6 +796,98 @@ fn body_edits_only_recheck_the_affected_units() {
 }
 
 #[test]
+fn statement_reuse_preserves_every_fact_across_edits_in_separate_directories() {
+    let top = Path::new("/proj");
+    let path = Path::new("/proj/a/child/deeper/main.gcsl");
+    let other = Path::new("/proj/other/main.gcsl");
+    let source = |body: &str| {
+        format!(
+            "fn value() {{ {body} }}\nrecord = {{ key = value(); enabled = true }}\nanswer = record.key"
+        )
+    };
+    // The empty intermediate directory must not hide the ancestor.
+    // A sibling sees that same ancestor. The imported directory is
+    // upstream of the edit and must also be checked for unused reads.
+    let main = |body: &str| format!("import common\n{}", source(body));
+    let mut host = MemoryHost::new()
+        .with_file("/proj/mod.gcsl", "")
+        .with_file("/proj/common/data.gcsl", "fn get(): Int { 3 }")
+        .with_file("/proj/a/base.gcsl", "base = 10")
+        .with_file("/proj/a/sibling/view.gcsl", "total = base + 1")
+        .with_file(path, main("base + common.get()"))
+        .with_file("/proj/user/main.gcsl", "import a/child/deeper\nused = deeper.answer")
+        .with_file(other, source("42"))
+        .with_file("/proj/independent/main.gcsl", "type Config = { name: String }\nfn read(c: Config) { c.name }\nx = read({ name = \"test\" })");
+    let mut session = Session::new(Arc::new(host.clone()), &Options::new());
+    for (file, text, reused) in [
+        (path, main("base + common.get()"), 0),
+        (path, main("base + common.get() + 3"), 2),
+        (path, main("base + common.missing()"), 0),
+        (path, main("base + common.get() + 12"), 2),
+        (other, source("\"another type\""), 1),
+    ] {
+        session.set_text(file, text.clone());
+        host = host.with_file(file, text);
+        let actual = session.analyze_module(&Threads(3), top).unwrap();
+        let counts = session.computations();
+        let mut sources = SourceMap::new();
+        let fresh = crate::analyze_module(
+            &mut sources,
+            Arc::new(host.clone()),
+            &Options::new(),
+            &Sequential,
+            top,
+        )
+        .unwrap();
+        assert_eq!(
+            actual.canonical(&session.sources()),
+            fresh.canonical(&sources)
+        );
+        assert_eq!(
+            counts.get("ReusedUnitStatements").copied().unwrap_or(0),
+            reused,
+            "{counts:?} {:?}",
+            actual.diagnostics
+        );
+    }
+}
+
+#[test]
+fn statement_reuse_leaves_top_level_effects_to_the_whole_program() {
+    let top = Path::new("/m");
+    let file = Path::new("/m/a/member.gcsl");
+    let host = MemoryHost::new()
+        .with_file("/m/mod.gcsl", "")
+        .with_file(file, "fn first() { 1 }\na = first()")
+        .with_file(
+            "/m/b/second.gcsl",
+            "fn step(n: Int) -> Int { n }\nb = step(1)",
+        );
+    let mut session = Session::new(Arc::new(host.clone()), &Options::new());
+    let cold = session.analyze_module(&Sequential, top).unwrap();
+    assert!(cold.diagnostics.is_empty(), "{:?}", cold.diagnostics);
+    let edit = "fn first() { 999 }\na = first()";
+    session.set_text(file, edit);
+    let actual = session.analyze_module(&Sequential, top).unwrap();
+    let counts = session.computations();
+    assert!(counts.contains_key("ReusedDefinition"));
+    assert!(!counts.contains_key("ReusedUnitStatements"));
+    let mut sources = SourceMap::new();
+    let fresh = crate::analyze_module(
+        &mut sources,
+        Arc::new(host.with_file(file, edit)),
+        &Options::new(),
+        &Sequential,
+        top,
+    )
+    .unwrap();
+    assert_eq!(
+        actual.canonical(&session.sources()),
+        fresh.canonical(&sources)
+    );
+}
+
+#[test]
 fn a_member_imported_as_a_file_invalidates_both_sets_of_users() {
     let top = Path::new("/proj");
     let path = Path::new("/proj/a/file.gcsl");

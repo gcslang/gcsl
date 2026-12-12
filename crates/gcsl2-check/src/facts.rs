@@ -719,7 +719,7 @@ pub struct CasesFact {
 }
 
 /// What one computation learned: see the [module](self).
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Facts {
     /// Each place a symbol is named, in order.
     pub occurrences: Vec<OccurrenceFact>,
@@ -770,8 +770,8 @@ pub struct Facts {
 pub struct ProgramFacts {
     /// What declaring the program found.
     pub declared: Arc<Facts>,
-    /// What each top-level definition taken from its answer found, in the
-    /// order of the definitions.
+    /// Independently retained statement facts, if any, then what each
+    /// top-level definition taken from its answer found, in definition order.
     pub answers: Vec<Arc<Facts>>,
     /// What the computation that checked the rest of the program found.
     pub program: Facts,

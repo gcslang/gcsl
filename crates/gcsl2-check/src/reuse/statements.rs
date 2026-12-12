@@ -1,0 +1,359 @@
+//! Keep the statement facts of disconnected groups of directories.
+//!
+//! A fresh checker still handles every statement of an affected group,
+//! including any cycles and all reads of enclosing scopes. No mutable
+//! checker state, binding versions, slots or code cross the edit.
+//! This is narrower than definition reuse. A read of a unit can affect
+//! its warnings, so imports and nonempty enclosing scopes join groups in
+//! *both* directions. A shared empty directory has no names or statements.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use gcsl2_diagnostics::{Diagnostic, FileId};
+
+use super::{Baseline, Declared, ProgramAnswers, UnitId};
+use crate::facts::{Facts, ProgramFacts, ScopeAt, SymbolKey};
+use crate::{Answers, Checker};
+
+/// The result of checking an unlinked module for an editor.
+pub struct ModuleAnalysis {
+    /// Problems in the same order as a whole-program check.
+    pub diagnostics: Vec<Diagnostic>,
+    /// All facts, including any taken from an earlier analysis.
+    pub facts: Option<ProgramFacts>,
+    /// The single complete analysis to retain for later edits.
+    pub baseline: Arc<Baseline>,
+    /// How many nonempty units supplied their earlier statement facts.
+    pub reused_units: usize,
+}
+
+pub(super) struct Statements {
+    groups: Groups,
+    /// Group zero contains the shared facts, including prelude statics.
+    parts: Vec<Arc<Facts>>,
+    /// Exactly the answers the full check actually took, by definition.
+    taken: BTreeMap<usize, Arc<Facts>>,
+}
+
+struct Groups {
+    units: Vec<UnitId>,
+    by_unit: Vec<usize>,
+    count: usize,
+}
+
+impl Groups {
+    fn new(declared: &Declared, units: &[UnitId]) -> Option<Self> {
+        let modules = &declared.modules;
+        if !modules.standard_replacements.is_empty()
+            || declared
+                .impls
+                .iter()
+                .any(|info| !info.prelude && info.unit.is_none_or(|unit| !modules.is_library(unit)))
+            || units.len() < 2
+        {
+            return None;
+        }
+        let mut edges = vec![Vec::new(); declared.units.len()];
+        let mut join = |a: UnitId, b: UnitId| {
+            edges[a.index()].push(b);
+            edges[b.index()].push(a);
+        };
+        for (id, unit) in modules.units() {
+            if modules.is_library(id) {
+                continue;
+            }
+            if unit
+                .files
+                .iter()
+                .any(|f| f.prelude.is_some() || modules.unit_of(f.file) != Some(id))
+            {
+                return None;
+            }
+            // An empty parent may itself have a nonempty parent.
+            let mut above = unit.parent;
+            while let Some(parent) = above {
+                if !declared.units[parent.index()].statements.is_empty() {
+                    join(id, parent);
+                    break;
+                }
+                above = modules.unit(parent).parent;
+            }
+        }
+        for (at, target) in modules.targets() {
+            let owner = modules.unit_of(at.file)?;
+            match (modules.is_library(owner), modules.is_library(target)) {
+                (false, false) => join(owner, target),
+                (true, true) => {}
+                _ => return None,
+            }
+        }
+        // Include dependencies discovered by name resolution independently
+        // of the import graph, just as definition reuse does.
+        let graph = declared.graph.as_ref()?;
+        for (index, callees) in graph.callees.iter().enumerate() {
+            let Some(callees) = callees else { continue };
+            let Some(unit) = declared.defs[index].unit() else {
+                continue;
+            };
+            for callee in callees.iter() {
+                if let Some(other) = declared.defs[callee.0].unit()
+                    && other != unit
+                    && !modules.is_library(other)
+                {
+                    join(unit, other);
+                }
+            }
+        }
+        let mut by_unit = vec![0; edges.len()];
+        let mut count = 1;
+        for &id in units {
+            if by_unit[id.index()] != 0 || declared.units[id.index()].statements.is_empty() {
+                continue;
+            }
+            let mut pending = vec![id];
+            by_unit[id.index()] = count;
+            while let Some(unit) = pending.pop() {
+                for &next in &edges[unit.index()] {
+                    if by_unit[next.index()] == 0 {
+                        by_unit[next.index()] = count;
+                        pending.push(next);
+                    }
+                }
+            }
+            count += 1;
+        }
+        (count > 2).then(|| Self {
+            units: units.to_vec(),
+            by_unit,
+            count,
+        })
+    }
+
+    /// Each place belongs to its source file. A link is owned by the
+    /// group of its fields. Never ascribe a shared field to one group.
+    fn split(&self, declared: &Declared, facts: &mut Facts) -> Option<Vec<Arc<Facts>>> {
+        let group = |file: FileId| {
+            declared
+                .modules
+                .unit_of(file)
+                .map_or(0, |id| self.by_unit[id.index()])
+        };
+        let key = |symbol: &SymbolKey| match symbol {
+            SymbolKey::At { span, .. } => group(span.file),
+            SymbolKey::ImplicitMember { family, .. } => group(family.file),
+            SymbolKey::BuiltIn(_) => 0,
+        };
+        // Validate before moving anything. A whole analysis whose fields
+        // cross groups can still publish its original facts unchanged.
+        if facts.links.iter().any(|(a, b)| key(a) != key(b))
+            || facts
+                .cold
+                .iter()
+                .any(|item| group(item.span.file) != key(&item.field))
+            || facts.symbols.iter().any(|item| {
+                let owner = key(&item.key);
+                item.declared.iter().any(|span| group(span.file) != owner)
+            })
+        {
+            return None;
+        }
+        let mut parts = vec![Facts::default(); self.count];
+        let Facts {
+            occurrences,
+            more,
+            links,
+            cold,
+            symbols,
+            types,
+            hints,
+            impls,
+            calls,
+            scopes,
+            units,
+            receivers,
+            expected,
+            cases,
+        } = std::mem::take(facts);
+        // Only declaration facts can have these.
+        assert!(impls.is_empty() && units.is_empty());
+        for item in occurrences {
+            parts[group(item.span.file)].occurrences.push(item);
+        }
+        for item in more {
+            parts[group(item.span.file)].more.push(item);
+        }
+        for item in links {
+            let owner = key(&item.0);
+            parts[owner].links.push(item);
+        }
+        for item in cold {
+            let owner = group(item.span.file);
+            parts[owner].cold.push(item);
+        }
+        for item in symbols {
+            let owner = key(&item.key);
+            parts[owner].symbols.push(item);
+        }
+        for item in types {
+            parts[group(item.0.file)].types.push(item);
+        }
+        for item in hints {
+            parts[group(item.at.file)].hints.push(item);
+        }
+        for item in calls {
+            parts[group(item.span.file)].calls.push(item);
+        }
+        for item in scopes {
+            let owner = match item.at {
+                ScopeAt::Unit(index) => self.by_unit[index as usize],
+                ScopeAt::Block(span) => group(span.file),
+                ScopeAt::BuiltIn | ScopeAt::Prelude => 0,
+            };
+            parts[owner].scopes.push(item);
+        }
+        for item in receivers {
+            parts[group(item.span.file)].receivers.push(item);
+        }
+        for item in expected {
+            parts[group(item.block.file)].expected.push(item);
+        }
+        for item in cases {
+            parts[group(item.at.file)].cases.push(item);
+        }
+        Some(parts.into_iter().map(Arc::new).collect())
+    }
+
+    // Effects have whole-program ordering. Library code checked on demand
+    // can likewise contribute shared facts. Leave both to the full pass.
+    fn local(&self, checker: &Checker<'_>, active: &[bool]) -> bool {
+        let local = |id: UnitId| self.by_unit[id.index()] != 0 && active[self.by_unit[id.index()]];
+        checker.file_lines.is_empty()
+            && !checker.too_deep
+            && checker.diagnostics.len() == 0
+            && checker
+                .defs
+                .changed()
+                .all(|(_, def)| def.unit().is_some_and(local))
+            && checker
+                .units
+                .changed()
+                .all(|(index, _)| active[self.by_unit[index]])
+    }
+}
+
+impl Declared {
+    /// Check a whole unlinked module and retain its answers for an editor.
+    /// A failed independence check always uses the ordinary whole check.
+    pub fn analyze_session(
+        self: &Arc<Self>,
+        units: &[UnitId],
+        answers: &dyn Answers,
+        found: &ProgramAnswers,
+    ) -> ModuleAnalysis {
+        if let Some(reused) = &self.reused
+            && let Some(saved) = &reused.base.statements
+            && saved.groups.units == units
+            && let Some((facts, reused_units)) = saved.after_edit(self, answers, &reused.dirty)
+        {
+            return ModuleAnalysis {
+                diagnostics: Vec::new(),
+                facts: Some(facts),
+                baseline: reused.base.clone(),
+                reused_units,
+            };
+        }
+        let mut checker = Checker::over(self, None, false);
+        checker.answers = Some(answers);
+        checker.check_unit_set(units);
+        if self.reused.is_none()
+            && self.unlinked
+            && self.facts.is_some()
+            && let Some(groups) = Groups::new(self, units)
+            && groups.local(&checker, &vec![true; groups.count])
+        {
+            let taken = std::mem::take(&mut checker.recorder.as_mut().expect("recording").taken);
+            let mut facts = checker.program_facts().expect("recording");
+            let statements = if let Some(parts) = groups.split(self, &mut facts.program) {
+                facts.answers.extend(parts.iter().cloned());
+                facts.answers.extend(taken.values().cloned());
+                Some(Statements {
+                    groups,
+                    parts,
+                    taken,
+                })
+            } else {
+                facts.answers.extend(taken.into_values());
+                None
+            };
+            return ModuleAnalysis {
+                diagnostics: Vec::new(),
+                facts: Some(facts),
+                baseline: self.baseline_with(found, statements),
+                reused_units: 0,
+            };
+        }
+        ModuleAnalysis {
+            diagnostics: checker.diagnostics.finish(),
+            facts: checker.program_facts(),
+            baseline: self.baseline(found),
+            reused_units: 0,
+        }
+    }
+}
+
+impl Statements {
+    fn after_edit(
+        &self,
+        declared: &Arc<Declared>,
+        answers: &dyn Answers,
+        dirty: &std::collections::HashSet<UnitId>,
+    ) -> Option<(ProgramFacts, usize)> {
+        let groups = &self.groups;
+        let mut active = vec![false; groups.count];
+        active[0] = true;
+        for unit in dirty {
+            active[groups.by_unit[unit.index()]] = true;
+        }
+        let mut skipped = 0;
+        let mut check = Vec::new();
+        for &unit in &groups.units {
+            if active[groups.by_unit[unit.index()]] {
+                check.push(unit);
+            } else if !declared.units[unit.index()].statements.is_empty() {
+                skipped += 1;
+            }
+        }
+        if skipped == 0 {
+            return None;
+        }
+        let mut checker = Checker::over(declared, None, false);
+        checker.answers = Some(answers);
+        checker.check_unit_set(&check);
+        if !groups.local(&checker, &active) {
+            return None;
+        }
+        let mut taken = std::mem::take(&mut checker.recorder.as_mut()?.taken);
+        let mut facts = checker.program_facts()?;
+        let mut parts = groups.split(declared, &mut facts.program)?;
+        if parts[0] != self.parts[0] {
+            return None;
+        }
+        for (index, part) in parts.iter_mut().enumerate() {
+            if !active[index] {
+                if **part != Facts::default() {
+                    return None;
+                }
+                *part = self.parts[index].clone();
+            }
+        }
+        for (&index, facts) in &self.taken {
+            let unit = declared.defs[index].unit()?;
+            if !active[groups.by_unit[unit.index()]] {
+                taken.insert(index, facts.clone());
+            }
+        }
+        facts.answers = parts.into_iter().chain(taken.into_values()).collect();
+        Some((facts, skipped))
+    }
+}

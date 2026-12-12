@@ -13,11 +13,15 @@ use gcsl2_syntax::{Parse, ast::Stmt};
 
 use crate::{CheckedDefinition, Declared, Definition, ProgramAnswers, UnitId};
 
+mod statements;
+pub use statements::ModuleAnalysis;
+
 /// One unlinked analysis with the declarations that own its type meanings.
 /// Retain those meanings for exactly as long as we might read its answers.
 pub struct Baseline {
     declared: Arc<Declared>,
     answers: HashMap<Definition, Arc<CheckedDefinition>>,
+    statements: Option<statements::Statements>,
 }
 
 pub(crate) struct Reused {
@@ -29,12 +33,21 @@ impl Declared {
     /// What another module analysis may try to reuse. Reused answers
     /// always come from the same original snapshot.
     pub fn baseline(self: &Arc<Self>, answers: &ProgramAnswers) -> Arc<Baseline> {
+        self.baseline_with(answers, None)
+    }
+
+    fn baseline_with(
+        self: &Arc<Self>,
+        answers: &ProgramAnswers,
+        statements: Option<statements::Statements>,
+    ) -> Arc<Baseline> {
         if let Some(reused) = &self.reused {
             return reused.base.clone();
         }
         Arc::new(Baseline {
             declared: self.clone(),
             answers: answers.definitions.clone(),
+            statements,
         })
     }
 

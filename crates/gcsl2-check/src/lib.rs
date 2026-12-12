@@ -97,7 +97,7 @@ pub use module::{
     Declarations, Modules, Unit, UnitFile, UnitId, declarations, prelude_declarations,
 };
 pub use operation::{ExternKind, ExternUse, HostDeclaration};
-pub use reuse::Baseline;
+pub use reuse::{Baseline, ModuleAnalysis};
 pub use shared::{Export, Member, Shared, export_of, exports_of, share};
 pub use ty::{
     DeclId, DefKind, FnTy, Literal, NamedTy, ObjectTy, ParamTy, Role, Ty, TypeDef, TypeVar,
@@ -2137,6 +2137,12 @@ impl Checker<'_> {
 
     /// Checks `units`, as [`Declared::check_units`] does.
     fn check_units(mut self, units: &[UnitId]) -> (Vec<Diagnostic>, Option<facts::ProgramFacts>) {
+        self.check_unit_set(units);
+        let facts = self.program_facts();
+        (self.diagnostics.finish(), facts)
+    }
+
+    fn check_unit_set(&mut self, units: &[UnitId]) {
         for unit in units {
             self.check_unit(*unit);
         }
@@ -2144,8 +2150,6 @@ impl Checker<'_> {
         self.check_standard_replacements();
         self.finish_units();
         self.main_lines(None);
-        let facts = self.program_facts();
-        (self.diagnostics.finish(), facts)
     }
 }
 

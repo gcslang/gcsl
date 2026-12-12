@@ -619,7 +619,23 @@ impl Session {
                 found: &answers,
                 front,
             };
-            let (found, learned) = declared.analyze_units(&loaded.units, Some(&request));
+            let (found, learned) = if analyze && self.overlay.recording {
+                let result = declared.analyze_session(&loaded.units, &request, &answers);
+                self.baseline = Some(result.baseline);
+                #[cfg(any(test, feature = "count-computations"))]
+                if result.reused_units != 0 {
+                    *front
+                        .env()
+                        .computed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .entry("ReusedUnitStatements")
+                        .or_default() += result.reused_units;
+                }
+                (result.diagnostics, result.facts)
+            } else {
+                declared.analyze_units(&loaded.units, Some(&request))
+            };
             #[cfg(feature = "path-check")]
             if crate::path_check::enabled() {
                 crate::path_check::compare_module(&declared, &answers, &loaded.units, &found);
@@ -627,9 +643,6 @@ impl Session {
             phases.end(front.env(), "statements");
             diagnostics.extend(found);
             facts = learned;
-            if analyze && self.overlay.recording {
-                self.baseline = Some(declared.baseline(&answers));
-            }
             drop((declared, answers));
             phases.end(front.env(), "dropping");
         }
