@@ -115,14 +115,22 @@ fn types_take_types() {
     ]);
 }
 
+/// A small program with many paths to the same leaf.
+fn shared_record(start: &str) -> String {
+    use std::fmt::Write;
+
+    let mut text = String::from(start);
+    for i in 0..12 {
+        writeln!(text, "let v{} = {{ a = v{i}; b = v{i} }}", i + 1).unwrap();
+    }
+    text
+}
+
 #[test]
 fn a_generic_method_can_infer_from_a_shared_receiver() {
     use std::fmt::Write;
 
-    let mut text = String::from("let v0 = 7\n");
-    for i in 0..12 {
-        writeln!(text, "let v{} = {{ a = v{i}; b = v{i} }}", i + 1).unwrap();
-    }
+    let mut text = shared_record("let v0 = 7\n");
     writeln!(
         text,
         "let result = [v12].map(x => x{})\n[result, typeof result]",
@@ -130,6 +138,25 @@ fn a_generic_method_can_infer_from_a_shared_receiver() {
     )
     .unwrap();
     assert_eq!(value(&text), "[[7], List<7>]");
+}
+
+#[test]
+fn an_alias_preserves_a_named_type_inside_a_shared_record() {
+    use std::fmt::Write;
+
+    for start in [
+        "type Key = distinct Int\nfn make() {\nlet v0 = Key{ 7 }\n",
+        "type Key = { next: Key? }\nfn make() {\nlet v0: Key = { next = none }\n",
+    ] {
+        let mut text = shared_record(start);
+        writeln!(
+            text,
+            "v12 }}\ntype Graph = typeof make()\nfn leaf(v: Graph): Key {{ v{} }}\nleaf(make()) is Key",
+            ".b.a".repeat(6)
+        )
+        .unwrap();
+        assert_eq!(value(&text), "true");
+    }
 }
 
 #[test]

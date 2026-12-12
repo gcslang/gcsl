@@ -1796,16 +1796,29 @@ impl<'a> Search<'a> {
     }
 }
 
-/// Within a substitution the input stays borrowed and the mapping stays
-/// fixed. Reuse transformed branches of a large signature, particularly
-/// when a generic method already contains its receiver's inferred fields.
-struct Substitution<'a> {
-    replacement: &'a dyn Fn(&DeclId) -> Option<Ty>,
+enum Rewrite<'a> {
+    Substitute(&'a dyn Fn(&DeclId) -> Option<Ty>),
+    FreshUses,
+}
+
+/// The input stays borrowed and the rewrite stays fixed. Reuse a shared
+/// branch within one substitution or expansion, never across expansions
+/// of a recursive alias.
+struct Rewriting<'a> {
+    rewrite: Rewrite<'a>,
     visits: usize,
     made: Option<HashMap<Branch, Ty>>,
 }
 
-impl Substitution<'_> {
+impl<'a> Rewriting<'a> {
+    fn new(rewrite: Rewrite<'a>) -> Self {
+        Self {
+            rewrite,
+            visits: 0,
+            made: None,
+        }
+    }
+
     fn apply(&mut self, ty: &Ty) -> Ty {
         self.visits += 1;
         if let Some(made) = &self.made
@@ -1814,7 +1827,10 @@ impl Substitution<'_> {
         {
             return known.clone();
         }
-        let result = ty.substitute_parts(self);
+        let result = match self.rewrite {
+            Rewrite::Substitute(replacement) => ty.substitute_parts(replacement, self),
+            Rewrite::FreshUses => ty.fresh_parts(self),
+        };
         if self.visits > 32
             && let Some(key) = Branch::of(ty)
         {
@@ -1955,18 +1971,17 @@ impl Ty {
     /// particular, a method need not construct a widened `This` for
     /// every field of its receiver if its signature never uses it.
     pub(crate) fn substitute_with(&self, replacement: &dyn Fn(&DeclId) -> Option<Ty>) -> Ty {
-        Substitution {
-            replacement,
-            visits: 0,
-            made: None,
-        }
-        .apply(self)
+        Rewriting::new(Rewrite::Substitute(replacement)).apply(self)
     }
 
-    fn substitute_parts(&self, substitution: &mut Substitution<'_>) -> Ty {
-        let mut each = |ty: &Ty| substitution.apply(ty);
+    fn substitute_parts(
+        &self,
+        replacement: &dyn Fn(&DeclId) -> Option<Ty>,
+        walk: &mut Rewriting<'_>,
+    ) -> Ty {
+        let mut each = |ty: &Ty| walk.apply(ty);
         match self {
-            Ty::Var(var) => (substitution.replacement)(&var.id).unwrap_or_else(|| self.clone()),
+            Ty::Var(var) => replacement(&var.id).unwrap_or_else(|| self.clone()),
             Ty::List(element) => Ty::List(Arc::new(each(element))),
             Ty::Tuple(items) => Ty::Tuple(items.iter().map(each).collect()),
             Ty::Object(object) => {
@@ -2062,11 +2077,15 @@ impl Ty {
     /// is: its fields were given when it was made, so it holds only what
     /// was made before it, and never a use made after it.
     pub(crate) fn with_fresh_uses(&self) -> Ty {
+        Rewriting::new(Rewrite::FreshUses).apply(self)
+    }
+
+    fn fresh_parts(&self, walk: &mut Rewriting<'_>) -> Ty {
         // A part that holds no use is shared as it is, rather than copied.
         if !self.holds_uses() {
             return self.clone();
         }
-        let each = Ty::with_fresh_uses;
+        let mut each = |ty: &Ty| walk.apply(ty);
         match self {
             Ty::Named(named) if !named.def.is_implicit() => Ty::Named(Arc::new(NamedTy {
                 def: named.def.clone(),
@@ -2078,7 +2097,13 @@ impl Ty {
             Ty::Tuple(items) => Ty::Tuple(items.iter().map(each).collect()),
             Ty::Union(members) => Ty::Union(members.iter().map(each).collect()),
             Ty::Object(object) => {
-                let pairs = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
+                let fields = object
+                    .fields
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), each(ty)))
+                    .collect();
+                let spreads = object.spreads.iter().map(&mut each).collect();
+                let mut pairs = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
                     pairs
                         .iter()
                         .map(|(key, ty)| (each(key), each(ty)))
@@ -2087,12 +2112,8 @@ impl Ty {
                 Ty::Object(Arc::new(ObjectTy {
                     field_index: object.field_index.clone(),
                     data_record: OnceLock::new(),
-                    fields: object
-                        .fields
-                        .iter()
-                        .map(|(name, ty)| (name.clone(), each(ty)))
-                        .collect(),
-                    spreads: object.spreads.iter().map(each).collect(),
+                    fields,
+                    spreads,
                     keyed: pairs(&object.keyed),
                     rests: pairs(&object.rests),
                     definitions: object
