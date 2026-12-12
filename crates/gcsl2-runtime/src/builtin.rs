@@ -291,6 +291,8 @@ primitives! {
     InspectOrdered: "isOrdered"(RtType::AnyCallable) -> Bool, &[], by_machine;
     /// Whether the callable is known to need no host.
     InspectPure: "isPure"(RtType::AnyCallable) -> Bool, &[], by_machine;
+    /// A property's declaration determines the result type.
+    InspectProperty: "property"(RtType::AnyCallable, Any) -> Any, &[], by_machine;
 }
 
 /// The objects of `value`, a list that [`keys_with`] made, or an empty one,

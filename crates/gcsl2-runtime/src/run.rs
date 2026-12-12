@@ -223,7 +223,7 @@ impl Graph {
     /// # Errors
     ///
     /// Returns the first failed conversion.
-    pub fn validate_properties(self: &Arc<Self>) -> Result<(), EvalError> {
+    pub fn validate_properties(&self) -> Result<(), EvalError> {
         for index in 0..self.program().fragment_count() {
             let id = FragmentId::new(index);
             let fragment = self.program().fragment(id);
@@ -238,8 +238,8 @@ impl Graph {
         Ok(())
     }
 
-    fn properties_for(
-        self: &Arc<Self>,
+    pub(crate) fn properties_for(
+        &self,
         fragment: FragmentId,
         properties: &DefinitionProperties,
         place: gcsl2_diagnostics::Span,
@@ -274,7 +274,7 @@ pub fn definition_properties(
 }
 
 fn compute_properties(
-    graph: &Arc<Graph>,
+    graph: &Graph,
     fragment: FragmentId,
     properties: &DefinitionProperties,
     place: gcsl2_diagnostics::Span,
@@ -287,8 +287,15 @@ fn compute_properties(
         false,
     );
     let call = crate::lazy::Lazy::call(function, Vec::new(), place, None, false);
-    let mut run = Run::for_value(graph.clone(), LazyValue(call), true);
-    let RunStop::Finished(outcome) = run.step() else {
+    let strand = Strand::needing(Needed {
+        lazy: call,
+        prepare: Need::Complete,
+        need: None,
+        calls: 0,
+        below: Default::default(),
+    });
+    let machine = Machine::resume(graph, strand, Line::new(), false);
+    let Stopped::Finished(outcome) = machine.run_until_stopped() else {
         unreachable!("a property's value needs no host")
     };
     outcome.map(|value| {

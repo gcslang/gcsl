@@ -431,16 +431,26 @@ impl Checker<'_> {
         let input = receiver
             .iter()
             .chain(ty.params.iter().map(|param| &param.ty));
-        if arity != params.len()
-            || ty.params.iter().any(|param| param.rest || param.escaping)
-            || !input.zip(&params).all(|(input, param)| {
-                // A primitive which invokes its callback still needs a
-                // signature. Only inspection accepts an erased one.
+        // A property isn't an arbitrary value. Its type argument is the
+        // result type, including the optional or repeated case.
+        let fits = if builtin == Builtin::InspectProperty {
+            matches!((&*ty.type_params, &*ty.params, &ty.result),
+                ([p], [f, property], Ty::Var(result))
+                    if f.ty == Ty::Callable && result.id() == p.id()
+                    && matches!(&property.ty, Ty::Named(named)
+                        if self.prelude.property.as_ref().is_some_and(|def| def.id() == named.def.id())
+                        && named.args.as_slice() == std::slice::from_ref(&ty.result)))
+        } else {
+            input.zip(&params).all(|(input, param)| {
+                // Only inspection accepts a callable without a signature.
                 matches!(builtin, Builtin::InspectOrdered | Builtin::InspectPure)
                     && matches!(input, Ty::Callable)
                     || fits_primitive(input, param)
-            })
-            || !fits_primitive(&ty.result, &result)
+            }) && fits_primitive(&ty.result, &result)
+        };
+        if arity != params.len()
+            || ty.params.iter().any(|param| param.rest || param.escaping)
+            || !fits
         {
             let params = params
                 .iter()

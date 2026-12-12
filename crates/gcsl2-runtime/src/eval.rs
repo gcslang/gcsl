@@ -3879,6 +3879,10 @@ impl<'p> Machine<'p> {
                 Ok(Value::Function(function.with_body(*body)))
             }
             NodeKind::Not(_) => Ok(Value::Bool(!boolean(self.pop()))),
+            NodeKind::BuiltinMany(crate::Builtin::InspectProperty, _) => {
+                let (property, function) = (self.pop(), self.pop());
+                self.inspect_property(function, property, node.span)
+            }
             NodeKind::BuiltinMany(crate::Builtin::InspectIdentical, _) => {
                 let (b, a) = (self.pop(), self.pop());
                 Ok(Value::Bool(self.identical(a, b)))

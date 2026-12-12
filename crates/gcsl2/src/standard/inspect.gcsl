@@ -12,3 +12,6 @@ extern "builtin" fn isOrdered(f: Callable): Bool
 
 # Whether this function is known to need no host.
 extern "builtin" fn isPure(f: Callable): Bool
+
+# The record or records put on the callable's declaration.
+extern "builtin" fn property<P>(f: Callable, p: Property<P>): P

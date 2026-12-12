@@ -105,6 +105,33 @@ let functions: List<Callable> = [pure, ordered, read, lazy, () => read()]
 }
 
 #[test]
+fn property_reads_a_typed_record_on_an_entry_and_its_thunk() {
+    let text = r#"property timeout(seconds: Int = 4)
+property repeated tag(value: String)
+defkind test(_name: String, body: Thunk<Int>): Int {
+    inspect.property(body, timeout)?.seconds ?? 0
+}
+#[timeout] #[tag("vm")] #[tag("slow")] test boots() { 1 // 0 }
+fn absent(): Int { 3 }
+[inspect.property(test@boots, timeout)?.seconds, test@boots(),
+ inspect.property(test@boots, tag).map(t => t.value),
+ inspect.property(absent, timeout), inspect.property(() => 2, tag)]"#;
+    assert_eq!(value(text), r#"[4, 4, ["vm", "slow"], none, []]"#);
+}
+
+#[test]
+fn a_shadowed_property_does_not_read_an_unrelated_record_of_the_same_name() {
+    let text = r#"property tag(n: Int)
+#[tag(7)] fn f(): Int { 1 }
+fn local() {
+    property tag(label: String)
+    inspect.property(f, tag)
+}
+[inspect.property(f, tag), local()]"#;
+    assert_eq!(value(text), "[{ n = 7 }, none]");
+}
+
+#[test]
 fn raw_and_identical_ignore_overridden_display_and_equality() {
     let text = r#"type Version = distinct String
 impl Equatable for Version { fn equalBy(): Any { (this: String).replace(".0", "") } }
