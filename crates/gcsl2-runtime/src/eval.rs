@@ -2541,50 +2541,6 @@ impl<'p> Machine<'p> {
             .push(Value::Object(Object::new(shape, fields.into_boxed_slice())));
     }
 
-    /// Pushes the item of a list that node `id` indexes.
-    fn get_item(&mut self, id: NodeId) -> Result<(), EvalError> {
-        let NodeKind::Index(_, _, index_node) = self.code().node(id).kind else {
-            unreachable!("only an index gets an item");
-        };
-        let index = int(self.pop());
-        let Value::List(list) = self.pop().plain() else {
-            unreachable!("the checker guarantees a list");
-        };
-        let need = Some(self.code().node(id).span);
-        if list.rest().is_some() {
-            // Reached as far as the item, or to the end for a position
-            // counted from it.
-            let target = index
-                .to_i64()
-                .filter(|index| *index >= 0)
-                .map_or(usize::MAX, |index| {
-                    usize::try_from(index).unwrap_or(usize::MAX)
-                });
-            let restore = vec![Value::List(list.clone()), Value::Int(index.clone())];
-            if !self.reached(&list, target, restore, Task::GetItem(id)) {
-                return Ok(());
-            }
-            if list.finished().is_none() {
-                let item = list.lazy_item(target).expect("reached as far as the item");
-                self.force_at(&item.0, need);
-                return Ok(());
-            }
-        }
-        let items = list.finished().expect("its end was reached");
-        let Some(at) = position(&index, items.len()) else {
-            return Err(EvalError::new(
-                ErrorKind::IndexOutOfRange {
-                    index,
-                    sequence: Sequence::List,
-                    len: items.len(),
-                },
-                self.code().node(index_node).span,
-            ));
-        };
-        self.force_at(&items[at], need);
-        Ok(())
-    }
-
     /// Arranges for `lazy`, whose computation is starting, to be given the
     /// value computed, and computes it in the context it was made in. The
     /// code at `need`, if given, needed it.

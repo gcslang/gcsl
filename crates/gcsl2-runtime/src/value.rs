@@ -11,6 +11,8 @@ use crate::ir::{BodyId, FragmentId};
 use crate::key::Key;
 use crate::lazy::{Lazy, dismantle};
 
+mod list_index;
+
 /// A value a program computes.
 #[derive(Clone, Debug)]
 pub enum Value {
@@ -727,7 +729,7 @@ impl Value {
                         }
                     };
                     if let Some(rest) = data.rest.take() {
-                        let Rest { cell, whole } = *rest;
+                        let Rest { cell, whole, .. } = *rest;
                         parts.extend(
                             whole
                                 .into_inner()
@@ -794,6 +796,9 @@ struct Rest {
     /// computed, so that reading a finished list costs what reading one
     /// whose length was known does.
     whole: OnceLock<List>,
+    /// Only allocated on indexed reads of a long, unfinished list. Each
+    /// entry points weakly into the chain already held by `cell`.
+    index: OnceLock<Box<list_index::Index>>,
 }
 
 /// What [`ListData::viewed_depth`] and [`ObjectData::held_depth`] hold
@@ -821,7 +826,7 @@ impl Drop for ListData {
             Known::View { .. } => Vec::new(),
         };
         if let Some(rest) = self.rest.take() {
-            let Rest { cell, whole } = *rest;
+            let Rest { cell, whole, .. } = *rest;
             drop(whole);
             parts.push(cell);
         }
@@ -943,14 +948,7 @@ impl List {
     /// The item at `index`, without computing it, if the list's items up
     /// to it have been reached.
     pub fn lazy_item(&self, index: usize) -> Option<crate::LazyValue> {
-        let mut cursor = Cursor::new(self);
-        match cursor.reach(index) {
-            Ok(true) => match cursor.next() {
-                Next::Item(item) => Some(crate::LazyValue(item)),
-                Next::End | Next::Need(_) => None,
-            },
-            Ok(false) | Err(_) => None,
-        }
+        self.item(index).ok().flatten().map(crate::LazyValue)
     }
 
     pub(crate) fn new(items: impl Into<Box<[Lazy]>>) -> Self {
@@ -970,6 +968,7 @@ impl List {
                 Box::new(Rest {
                     cell,
                     whole: OnceLock::new(),
+                    index: OnceLock::new(),
                 })
             }),
             viewed_depth: AtomicU32::new(UNKNOWN_DEPTH),

@@ -10,9 +10,9 @@
 
 use std::sync::Arc;
 
-use super::{Equal, Machine, Task, call_inputs, coerce};
+use super::{Equal, Machine, Task, call_inputs, coerce, int, position};
 use crate::Builtin;
-use crate::error::Sequence;
+use crate::error::{ErrorKind, EvalError, Sequence};
 use crate::int::Int;
 use crate::ir::{Coercion, NodeId, NodeKind, Program};
 use crate::lazy::Lazy;
@@ -61,25 +61,51 @@ impl RestWork {
 }
 
 impl Machine<'_> {
-    /// Whether `list` is known as far as position `target`: it has an item
-    /// there, or ends before it. If not, `restore` is pushed back on the
-    /// value stack, and `again` is run once the list has been reached that
-    /// far, so the code that asked asks again, and finds it known.
-    pub(super) fn reached(
-        &mut self,
-        list: &List,
-        target: usize,
-        restore: Vec<Value>,
-        again: Task,
-    ) -> bool {
-        let mut cursor = Cursor::new(list);
-        if cursor.reach(target).is_ok() {
-            return true;
+    /// Pushes the item of a list that node `id` indexes. Positive
+    /// positions need only the requested slot. Only positions counted
+    /// from the end, and errors reporting the length, need the whole list.
+    pub(super) fn get_item(&mut self, id: NodeId) -> Result<(), EvalError> {
+        let NodeKind::Index(_, _, index_node) = self.code().node(id).kind else {
+            unreachable!("only an index gets an item");
+        };
+        let index = int(self.pop());
+        let Value::List(list) = self.pop().plain() else {
+            unreachable!("the checker guarantees a list");
+        };
+        let need = Some(self.code().node(id).span);
+        if list.rest().is_some() {
+            let target = index
+                .to_i64()
+                .and_then(|i| usize::try_from(i).ok())
+                .unwrap_or(usize::MAX);
+            match list.item(target) {
+                Ok(Some(item)) => {
+                    self.force_at(&item, need);
+                    return Ok(());
+                }
+                Err(cursor) => {
+                    self.values.push(Value::List(list));
+                    self.values.push(Value::Int(index));
+                    self.tasks.push(Task::GetItem(id));
+                    self.tasks.push(Task::Reach(Box::new(cursor), target));
+                    return Ok(());
+                }
+                Ok(None) => {}
+            }
         }
-        self.values.extend(restore);
-        self.tasks.push(again);
-        self.tasks.push(Task::Reach(Box::new(cursor), target));
-        false
+        let len = list.len().expect("its end was reached");
+        let Some(at) = position(&index, len) else {
+            return Err(EvalError::new(
+                ErrorKind::IndexOutOfRange {
+                    index,
+                    sequence: Sequence::List,
+                    len,
+                },
+                self.code().node(index_node).span,
+            ));
+        };
+        self.force_at(&list.finished().expect("its end was reached")[at], need);
+        Ok(())
     }
 
     /// Whether calling `function` can fail, as the checker marked it.

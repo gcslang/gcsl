@@ -342,6 +342,33 @@ fn reading_a_filter_result_reaches_only_as_far_as_it_reads() {
 }
 
 #[test]
+fn indexing_a_growing_prefix_never_needs_its_failing_tail() {
+    let text = numbers(4097)
+        + "
+let ys = xs.filter(x => if x == 4096 { throw \"past the requested prefix\" } else { x % 2 == 0 })
+let mut sum = 0
+for i in 0..2048 { sum += ys[i] }
+[sum, ys[2047], ys[0], ys[33], ys[1024]]";
+    assert_eq!(
+        counted(&text),
+        ("[4192256, 4094, 0, 66, 2048]".into(), 4095)
+    );
+}
+
+#[test]
+fn indexing_an_unfinished_list_after_a_known_prefix() {
+    let text = numbers(400)
+        + "
+let ys = [7, 8, 9] + xs.filter(x => x % 2 == 0)
+[ys[34], ys[35], ys[36], ys[199], ys[100], ys[1], ys[-2], ys[201]]";
+    assert_eq!(
+        counted(&text),
+        ("[62, 64, 66, 392, 194, 8, 396, 396]".into(), 400)
+    );
+    assert!(failure("let ys = (0..68).filter(x => x < 64)\nys[64]").contains("list has 64 items"));
+}
+
+#[test]
 fn patterns_reach_a_list_only_as_far_as_their_items() {
     let text = numbers(1000)
         + "let ys = xs.filter(x => x % 2 == 0)\nlet [a, b, ...rest] = ys\n[a, b, rest.first()]";
