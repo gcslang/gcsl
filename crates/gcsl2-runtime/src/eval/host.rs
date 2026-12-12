@@ -74,11 +74,14 @@ impl Machine<'_> {
         }
         let mut inputs = Vec::with_capacity(body.input_count());
         if body.is_method() {
-            let receiver = function
-                .this()
-                .cloned()
-                .ok_or_else(|| host_call_error(place, "the method needs a receiver"))?;
-            inputs.push(Some(receiver));
+            // A directory's function named directly, including one a
+            // host discovers by kind, reads its own fields by default.
+            // A method with no such default still needs a receiver.
+            let receiver = function.this().cloned();
+            if receiver.is_none() && body.default_for(0).is_none() {
+                return Err(host_call_error(place, "the method needs a receiver"));
+            }
+            inputs.push(receiver);
         }
         let mut goals = Vec::new();
         let mut tail = Vec::new();

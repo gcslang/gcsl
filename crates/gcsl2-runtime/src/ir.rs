@@ -251,6 +251,27 @@ impl SlotRef {
     }
 }
 
+/// A definition written with a kind at the top level of a loaded unit.
+/// Its closure and the metadata on its body are read only on request.
+#[derive(Clone, Debug)]
+pub struct ListedDefinition {
+    /// The global of the definition's entry closure.
+    pub global: GlobalId,
+    /// The file declaring it, if it belongs to a directory. A standalone
+    /// script in the same path does not add to a directory's declarations.
+    pub directory_file: Option<gcsl2_diagnostics::FileId>,
+    /// Whether it belongs to the unit of the file the host loaded.
+    pub in_entry: bool,
+    /// The qualified name of the defkind, as `runner:test`.
+    pub kind_key: Arc<str>,
+    /// The name of the defkind, without a keyed kind's member.
+    pub kind_name: Arc<str>,
+    /// The enum member of a keyed kind.
+    pub member: Option<crate::types::RtType>,
+    /// The entry's callable type at the host boundary.
+    pub ty: crate::types::RtType,
+}
+
 /// The properties put on a definition, as `#[timeout(30)]` puts one: what
 /// tools and hosts read without running the program. They are not part of
 /// any body's identity.
@@ -2003,6 +2024,7 @@ pub struct Program {
     /// A specialization whose instance belongs to another fragment.
     specialization_fragments: HashMap<(FragmentId, NodeId), FragmentId>,
     globals: Vec<Global>,
+    listed: Box<[ListedDefinition]>,
     coercions: Vec<Coercion>,
     types: Vec<crate::types::TypeDef>,
     /// The operations its code calls, which [`NodeKind::Operation`]
@@ -2029,6 +2051,16 @@ struct Library {
 }
 
 impl Program {
+    /// Records the definition globals built by the checker for hosts.
+    pub fn set_listed_definitions(&mut self, listed: Box<[ListedDefinition]>) {
+        self.listed = listed;
+    }
+
+    /// The definitions a host can list, in declaration order.
+    pub fn listed_definitions(&self) -> &[ListedDefinition] {
+        &self.listed
+    }
+
     /// Records that the files `files` are the library's, the prelude's and
     /// the standard modules', whose failures are reported at the author's
     /// call they arose in (the language design, section 13): so that a
@@ -3514,6 +3546,7 @@ impl ProgramBuilder {
             root,
             specialization_fragments,
             globals,
+            listed: Box::default(),
             coercions: self.coercions,
             types: self.types,
             operations: self.operations,

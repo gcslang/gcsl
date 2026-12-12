@@ -561,6 +561,35 @@ impl Graph {
             .clone()
     }
 
+    /// Reads one of the compiler's top-level definition globals. The slot
+    /// contains only a closure. Making it captures lazy values, without
+    /// requesting the program's entry or forcing any captured value.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is outside [`Program::listed_definitions`], or the
+    /// checker did not give the definition a closure as its global.
+    pub fn definition_entry(self: &Arc<Self>, index: usize) -> LazyValue {
+        let global = self.program.listed_definitions()[index].global;
+        let value = LazyValue(self.global(global));
+        let made = value.value().unwrap_or_else(|| {
+            let mut run = crate::Run::for_value(self.clone(), value.clone(), false);
+            let crate::RunStop::Finished(Ok(made)) = run.step() else {
+                unreachable!("a listed definition's closure needs no host")
+            };
+            made
+        });
+        let Value::Function(function) = made else {
+            unreachable!("a listed definition is a closure")
+        };
+        if self.program.body(function.body()).is_method() {
+            // As for a direct read in GCSL, putting this value back
+            // through a host into an object must not rebind it there.
+            return LazyValue::computed(Value::Function(function.kept_own()));
+        }
+        value
+    }
+
     /// The runs under way, locked.
     fn runs(&self) -> MutexGuard<'_, HashMap<RunId, Running>> {
         // Held only to read and change the table, and to wait, which
