@@ -98,7 +98,7 @@ impl Checker<'_> {
             .last()
             .expect("a property's body is being checked");
         let id = callable.def_id.expect("a property is a declaration");
-        let mut params = callable.params.clone();
+        let mut params = self.scopes.scopes[callable.scope].params.clone();
         // A callable parameter's state is a second, hidden binding with
         // the same index. Only the declared parameter names a field.
         params.dedup_by_key(|(_, index)| *index);

@@ -221,6 +221,10 @@ fn entering_an_enclosing_scope_shares_names_until_a_checker_changes_them() {
 #[derive(Clone, Default)]
 pub(crate) struct ScopeData {
     pub(crate) names: HashMap<Arc<str>, BindingId>,
+    /// Each parameter's binding and position, including a call-only
+    /// parameter's hidden state. Keep these with the parameter names so
+    /// a nested definition sees them even when checked on demand.
+    pub(crate) params: Vec<(BindingId, usize)>,
     /// Whether it is a unit's scope, whose files' top-level `let`s and
     /// imports are private to each: see [`crate::module`].
     pub(crate) unit: bool,

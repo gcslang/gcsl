@@ -318,10 +318,6 @@ pub(crate) struct Callable {
     /// Calls inside a `typeof` operand cannot propagate errors into this
     /// callable, even if a recursive callee's errors are learned later.
     pub(crate) unevaluated: bool,
-    /// For a definition or lambda, its parameters' bindings, in order, and
-    /// the hidden states of its call-only ones: a call of one throws what
-    /// its argument throws.
-    pub(crate) params: Vec<(BindingId, usize)>,
     /// The definition it is, if it is one.
     pub(crate) def_id: Option<DefId>,
 }
@@ -341,7 +337,6 @@ impl Callable {
             barrier: true,
             catches,
             unevaluated: false,
-            params: Vec::new(),
             def_id: None,
         }
     }
@@ -2186,7 +2181,6 @@ impl Checker<'_> {
             barrier: false,
             catches: false,
             unevaluated: false,
-            params: Vec::new(),
             def_id: spec.def,
         });
         let outer_loops = std::mem::replace(
@@ -2363,11 +2357,7 @@ impl Checker<'_> {
                     if let Some(recorder) = &mut this.recorder {
                         recorder.declaring = None;
                     }
-                    this.callables
-                        .last_mut()
-                        .expect("this callable")
-                        .params
-                        .push((binding, index));
+                    this.scopes.scopes[scope].params.push((binding, index));
                     // A primitive given a callable calls it, so a call of
                     // the primitive throws what its argument throws.
                     if builtin && matches!(ty, Ty::Function(_)) {
@@ -2383,11 +2373,7 @@ impl Checker<'_> {
                             SlotAt::at(&this.builder, depth, this.builder.input(state_index));
                         state_index += 1;
                         let state = this.hidden_state(binding, input, span);
-                        this.callables
-                            .last_mut()
-                            .expect("this callable")
-                            .params
-                            .push((state, index));
+                        this.scopes.scopes[scope].params.push((state, index));
                         carried.push((state, input));
                     }
                 }
@@ -2480,8 +2466,7 @@ impl Checker<'_> {
             // once its type is known.
             if matches!(spec.body, BodySyntax::Operation(_)) {
                 // The host is given every parameter.
-                let params = &this.callables.last().expect("this callable").params;
-                for (binding, _) in params.clone() {
+                for &(binding, _) in &this.scopes.scopes[scope].params {
                     this.scopes.bindings[binding.0].read = true;
                 }
                 return (ok, param_tys, result.map(|result| (result, result_span)));
@@ -2566,7 +2551,7 @@ impl Checker<'_> {
         let errors = self.end_errors();
         self.trying = trying;
         let callable = self.callables.pop().expect("this callable");
-        let throws = self.throws_of(&errors, &callable.params);
+        let throws = self.throws_of(&errors, scope);
         // Two members of one name that it can throw meet here.
         self.report_implicit_conflicts(&throws.errors, spec.span);
         if let (Some(Some(written)), Some(written_span)) = (&written_throws, written_throws_span) {
@@ -2630,17 +2615,20 @@ impl Checker<'_> {
         };
         // An inferred result can contain closures that call a parameter.
         // Remember which argument supplies it, even across unit answers.
-        let returned = callable.params.iter().filter_map(|&(binding, index)| {
-            let param = params_ty.get(index)?;
-            if !param.escaping
-                || !matches!(param.ty.unfold(), Ty::Function(_))
-                || binding.0 >= self.scopes.bindings.len()
-            {
-                return None;
-            }
-            let span = self.scopes.bindings[binding.0].name_span;
-            result.captures(span).then_some((span, index))
-        });
+        let returned = self.scopes.scopes[scope]
+            .params
+            .iter()
+            .filter_map(|&(binding, index)| {
+                let param = params_ty.get(index)?;
+                if !param.escaping
+                    || !matches!(param.ty.unfold(), Ty::Function(_))
+                    || binding.0 >= self.scopes.bindings.len()
+                {
+                    return None;
+                }
+                let span = self.scopes.bindings[binding.0].name_span;
+                result.captures(span).then_some((span, index))
+            });
         Arc::make_mut(&mut throws).returned = returned.collect();
         let ordered = self.body_ordered(&spec, errors.ordered);
         let ty = Arc::new(FnTy {
@@ -4051,11 +4039,14 @@ impl Checker<'_> {
                             .is_some_and(|value| self.wraps(&param.ty, value, span));
                         let value = value.as_ref().map(unparenthesized);
                         let param_binding = match &value {
-                            Some(Expr::Name(name)) if !wrapped => name
-                                .text()
-                                .and_then(|text| self.scopes.lookup(&text))
-                                .map(|(id, _)| id)
-                                .filter(|id| self.is_callable_param(*id)),
+                            Some(Expr::Name(name))
+                                if !wrapped && matches!(param.ty.unfold(), Ty::Function(_)) =>
+                            {
+                                name.text()
+                                    .and_then(|text| self.scopes.lookup(&text))
+                                    .map(|(id, _)| id)
+                                    .filter(|id| self.is_callable_param(*id))
+                            }
                             _ => None,
                         };
                         let typed = match value {

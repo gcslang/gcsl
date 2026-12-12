@@ -203,9 +203,11 @@ impl Checker<'_> {
     /// Whether `binding` is a parameter of a callable being checked, or the
     /// state of a call-only one.
     pub(crate) fn is_callable_param(&self, binding: BindingId) -> bool {
-        self.callables
+        self.scopes
+            .scopes
             .iter()
-            .any(|callable| callable.params.iter().any(|(param, _)| *param == binding))
+            .rev()
+            .any(|scope| scope.params.iter().any(|(param, _)| *param == binding))
     }
 
     /// A closure can be called before it leaves the function that made
@@ -215,10 +217,11 @@ impl Checker<'_> {
     fn throws_captured(&mut self, throws: &Throws) {
         for span in &throws.captured {
             let binding = self
-                .callables
+                .scopes
+                .scopes
                 .iter()
                 .rev()
-                .flat_map(|callable| &callable.params)
+                .flat_map(|scope| &scope.params)
                 .map(|(binding, _)| *binding)
                 .find(|binding| {
                     binding.0 < self.scopes.bindings.len()
@@ -537,18 +540,18 @@ impl Checker<'_> {
     }
 
     /// What a definition or lambda whose body threw `errors` throws: the
-    /// members, and those of the parameters whose bindings are `params`,
+    /// members, and those of the parameters declared in `scope`,
     /// in order, that it calls. A call-only parameter of an outer
     /// callable runs in place. An escaping one can run much later.
-    pub(crate) fn throws_of(
-        &mut self,
-        errors: &Errors,
-        params: &[(BindingId, usize)],
-    ) -> Arc<Throws> {
+    pub(crate) fn throws_of(&mut self, errors: &Errors, scope: usize) -> Arc<Throws> {
         let mut own = Vec::new();
         let mut captured = Vec::new();
         for param in &errors.params {
-            match params.iter().find(|(binding, _)| binding == param) {
+            match self.scopes.scopes[scope]
+                .params
+                .iter()
+                .find(|(binding, _)| binding == param)
+            {
                 Some((_, index)) => {
                     if !own.contains(index) {
                         own.push(*index);

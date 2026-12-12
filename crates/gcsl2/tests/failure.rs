@@ -371,6 +371,23 @@ fn making_a_closure_and_calling_it_have_separate_errors() {
 }
 
 #[test]
+fn a_nested_definition_keeps_the_parameters_of_its_declaring_scope() {
+    let text = r#"fn bad(): Int { 1 // 0 }
+fn later(escaping f: (): Int) {
+    fn read(): Int { f() }
+    fn next(): Int { read() }
+    next
+}
+let read = later(bad)
+try read() catch err { Error::DivisionByZero => 0 }"#;
+    assert_eq!(value(text), "0");
+    assert_eq!(
+        value(&text.replace("    next\n", "    () => next()\n")),
+        "0"
+    );
+}
+
+#[test]
 fn callback_errors_follow_the_argument_through_returned_functions() {
     let text = r#"fn bad(): Int { 1 // 0 }
 fn good(): Int { 7 }
