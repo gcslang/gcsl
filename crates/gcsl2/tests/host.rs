@@ -1103,6 +1103,94 @@ fn a_loaded_definition_of_a_kind_has_its_kind_and_name() {
 }
 
 #[test]
+fn a_view_uses_the_actual_key_to_type_a_present_field_without_forcing_it() {
+    let mut bindings = Bindings::new();
+    bindings.function("test:read", || -> i64 { panic!("the field is lazy") });
+    let p = program(Program::load_text(
+        load(bindings),
+        "input.gcsls",
+        r#"extern fn read(): Int
+type Data = { priority: String; x?: Int; absent?: Bool; [Int]: String }
+let xs: Data = { [1] = "hello"; x = read(); priority = "high" }
+xs"#,
+    ));
+    let entries = fields(&p);
+    assert_eq!(entries.len(), 3);
+    for (key, field) in entries {
+        let expected = match key.as_name() {
+            Some("x") => {
+                assert!(field.view().is_none());
+                "Int"
+            }
+            Some("priority") => "String",
+            None if key.same(&gcsl2::Key::from_value(int(1))) => "String",
+            _ => panic!("unexpected field {key:?}"),
+        };
+        assert_eq!(field.ty().to_string(), expected);
+    }
+}
+
+#[test]
+fn view_types_follow_keys_through_maps_overlaps_and_reordered_records() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            r#"let xs: { [Int]: String } = { [1] = "a" }; xs"#,
+            &["String"],
+        ),
+        (
+            r#"let xs: { [String]: String } = { x = "a" }; xs"#,
+            &["String"],
+        ),
+        (
+            r#"let xs: { [Any]: Int } = { [1] = 7; x = 42 }; xs"#,
+            &["Int", "Int"],
+        ),
+        (
+            r#"let xs: { [Bool]: String; [Int]: Bool } = { [true] = "hi"; [1] = true }; xs"#,
+            &["String", "Bool"],
+        ),
+        (
+            r#"type Port = distinct Int
+let xs: { [Port]: String } = { [Port{123}] = "http" }; xs"#,
+            &["String"],
+        ),
+        (
+            r#"let xs: { [List<Int>]: String } = { [[1,2]] = "hi" }; xs"#,
+            &["String"],
+        ),
+        (
+            r#"let xs: { n: Int; [String]: String } = { n = 42; x = "other" }; xs"#,
+            &["Int", "String"],
+        ),
+        (
+            r#"let xs: { x?: Int; [String]: Int } = { x = 1 }; xs"#,
+            &["Int"],
+        ),
+        (
+            r#"let xs: { x?: Int; [String]: Int | String } = { x = 1; y = "hi" }; xs"#,
+            &["Int | String", "Int | String"],
+        ),
+        (
+            r#"let xs: { b: String; a: Int } = { a = 1; b = "hi" }; xs"#,
+            &["Int", "String"],
+        ),
+    ];
+    for &(text, expected) in cases {
+        let p = program(Program::load_text(
+            load(Bindings::new()),
+            "input.gcsls",
+            text,
+        ));
+        let entries = fields(&p);
+        let actual = entries
+            .iter()
+            .map(|(_, handle)| handle.ty().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{text}");
+    }
+}
+
+#[test]
 fn a_view_keeps_the_module_in_a_type_mark() {
     let text = "type Port = distinct Int\nPort{ 8 }";
     let program = program(Program::load_text(
@@ -1246,6 +1334,14 @@ fn earlier_host_cases_agree_across_eight_request_threads() {
         (
             stringify!(a_loaded_definition_has_a_code_identity_and_place),
             a_loaded_definition_has_a_code_identity_and_place,
+        ),
+        (
+            stringify!(a_view_uses_the_actual_key_to_type_a_present_field_without_forcing_it),
+            a_view_uses_the_actual_key_to_type_a_present_field_without_forcing_it,
+        ),
+        (
+            stringify!(view_types_follow_keys_through_maps_overlaps_and_reordered_records),
+            view_types_follow_keys_through_maps_overlaps_and_reordered_records,
         ),
         (
             stringify!(a_view_keeps_the_module_in_a_type_mark),

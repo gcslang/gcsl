@@ -124,6 +124,14 @@ gives the fields as handles. Request only the fields you need.
 `Want::Complete` computes the entire value and all its parts. Calling
 `Handle::view` reads what a request already computed.
 
+Use `Handle::ty()` to inspect a field's static type without computing
+its value. A view includes only the fields present. For example, given
+`{ port?: Int; [Int]: String }`, the handle for `port` has type `Int`
+when present, and an integer key gives a handle of type `String`. A
+listed field takes precedence over a catch-all. An unlisted field has
+the union of the types for its matching keys, or `Any` if the type at
+the request boundary gives no information about it.
+
 `Handle::identity()` gives a fingerprint of how a value was made. It
 works before a request and gives the same answer after evaluation.
 A value made by ordered code, such as the result of an ordered call,

@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use crate::ir::{CallShape, Program};
 use crate::key::Key;
-use crate::value::{MarkId, Value};
+use crate::value::{MarkId, Shape, Value};
 
 /// A type, as a value.
 #[derive(Clone, Debug)]
@@ -340,6 +340,50 @@ impl RtType {
 }
 
 impl Program {
+    /// The static types of a viewed object's fields, in the order of its
+    /// actual keys. This only tests keys, which are already computed. A
+    /// field unknown at this boundary has type `Any`, even if computed.
+    pub fn field_types<'a>(
+        &'a self,
+        ty: &'a RtType,
+        shape: &'a Shape,
+    ) -> impl Iterator<Item = RtType> + 'a {
+        // Fixed records usually have their declared layout. On a mismatch
+        // map the declared fields to the actual slots once, using the
+        // shape's index, rather than searching all declarations per key.
+        let mut remapped = None;
+        shape
+            .fields()
+            .iter()
+            .enumerate()
+            .map(move |(at, field)| match ty {
+                RtType::Object(object) => {
+                    if let Some((key, _, ty)) = object.fields.get(at)
+                        && key.same(&field.key)
+                    {
+                        return ty.clone();
+                    }
+                    if !object.fields.is_empty() {
+                        let listed = remapped.get_or_insert_with(|| {
+                            let mut listed = vec![None; shape.fields().len()];
+                            for (key, _, ty) in &object.fields {
+                                if let Some(index) = shape.position(key) {
+                                    listed[index] = Some(ty);
+                                }
+                            }
+                            listed
+                        });
+                        if let Some(ty) = listed[at] {
+                            return ty.clone();
+                        }
+                    }
+                    object.rest_type(self, &field.key)
+                }
+                RtType::StringMap(item) if field.key.as_name().is_some() => (**item).clone(),
+                _ => RtType::Any,
+            })
+    }
+
     /// The meaning of `named`, a use of a declared type: its declaration's
     /// meaning, given its types.
     pub fn payload(&self, named: &RtNamed) -> RtType {
@@ -358,6 +402,38 @@ impl Program {
     /// Whether two types have the same values.
     pub fn same_type(&self, a: &RtType, b: &RtType) -> bool {
         self.type_fits(a, b) && self.type_fits(b, a)
+    }
+}
+
+impl RtObject {
+    /// Only unlisted keys reach here. A key can match several rests,
+    /// e.g. after a spread of two maps. As for a computed key read, keep
+    /// all possible value types. A present optional field needs no `none`.
+    fn rest_type(&self, program: &Program, key: &Key) -> RtType {
+        let mut values = self.rests.iter().filter_map(|(constraint, ty)| {
+            crate::eval::computed_fits(program, key.to_value(), constraint.clone()).then_some(ty)
+        });
+        let Some(first) = values.next() else {
+            return RtType::Any;
+        };
+        let Some(second) = values.next() else {
+            return first.clone();
+        };
+        // Merge only when necessary, dropping repeated members but
+        // retaining written literals even beside their base type.
+        let mut members: Vec<RtType> = Vec::new();
+        for ty in [first, second].into_iter().chain(values) {
+            let parts = match ty {
+                RtType::Union(parts) => parts.as_ref(),
+                ty => std::slice::from_ref(ty),
+            };
+            for part in parts {
+                if !members.iter().any(|member| member.same(part)) {
+                    members.push(part.clone());
+                }
+            }
+        }
+        RtType::union(members)
     }
 }
 

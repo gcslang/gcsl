@@ -920,34 +920,14 @@ impl Handle {
             }
             Value::Object(object) => {
                 let ty = self.view_type();
+                let ir = self.program.0.graph.program();
                 let fields = object
                     .shape()
                     .fields()
                     .iter()
+                    .zip(ir.field_types(&ty, object.shape()))
                     .enumerate()
-                    .map(|(index, field)| {
-                        // A field the type does not list has the type its
-                        // rests give a key of its kind: a string, for a name.
-                        let named = field.key.as_name().is_some();
-                        let ir = self.program.0.graph.program();
-                        let ty = match &ty {
-                            RtType::Object(ty) => ty
-                                .fields
-                                .iter()
-                                .find(|(key, _, _)| key.same(&field.key))
-                                .map(|(_, _, ty)| ty.clone())
-                                .or_else(|| {
-                                    ty.rests
-                                        .iter()
-                                        .find(|(key, _)| {
-                                            named && ir.type_fits(&RtType::String, key)
-                                        })
-                                        .map(|(_, ty)| ty.clone())
-                                })
-                                .unwrap_or(RtType::Any),
-                            RtType::StringMap(item) if named => (**item).clone(),
-                            _ => RtType::Any,
-                        };
+                    .map(|(index, (field, ty))| {
                         let value = object
                             .lazy_field(index)
                             .expect("a field in the object's shape");

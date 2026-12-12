@@ -245,23 +245,32 @@ impl TypeTesting {
                 let Value::Object(object) = value.plain_ref() else {
                     return answer(self, false);
                 };
-                let mut goals: Vec<Goal> = Vec::new();
+                let mut goals = Vec::with_capacity(object_ty.fields.len());
+                // Only need to distinguish the remaining fields if there
+                // are rests. Record their positions as we check the listed
+                // fields, instead of searching all the keys a second time.
+                let mut listed = if object_ty.rests.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![false; object.fields().len()]
+                };
                 for (key, _, ty) in &object_ty.fields {
-                    match object.shape().position(key) {
-                        Some(at) => goals.push(Goal::Is(object.fields()[at].clone(), ty.clone())),
-                        None => return answer(self, false),
+                    let Some(at) = object.shape().position(key) else {
+                        return answer(self, false);
+                    };
+                    goals.push(Goal::Is(object.fields()[at].clone(), ty.clone()));
+                    if !listed.is_empty() {
+                        listed[at] = true;
                     }
                 }
                 // Each other field a type for them takes must be of its
                 // type.
-                for (name, field) in object.shape().fields().iter().zip(object.fields()) {
-                    if object_ty
-                        .fields
-                        .iter()
-                        .any(|(key, _, _)| key.same(&name.key))
-                    {
+                for (at, is_listed) in listed.into_iter().enumerate() {
+                    if is_listed {
                         continue;
                     }
+                    let name = &object.shape().fields()[at];
+                    let field = &object.fields()[at];
                     for (key, ty) in &object_ty.rests {
                         goals.push(Goal::Implies {
                             key: Lazy::done(name.key.to_value()),
