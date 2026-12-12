@@ -1917,7 +1917,7 @@ impl Checker<'_> {
     /// `entry`, and lowers it: see [`Declared::check_program`].
     fn check_program(mut self, entry: UnitId, file: FileId) -> Checked {
         self.check_unit(entry);
-        let has_listed = self.check_listed_units();
+        let has_listed = self.check_listed_units(entry);
         let typed = self.file_values.get(&file).cloned().unwrap_or(Typed::ERROR);
         self.check_standard_replacements();
         self.resolve_fields();

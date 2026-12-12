@@ -162,6 +162,32 @@ fn reexports_do_not_move_definitions_or_duplicate_them() {
 }
 
 #[test]
+fn a_kind_keeps_its_declaring_module_when_reexported_from_another() {
+    let files = MemoryHost::new()
+        .with_file("/app/mod.gcsl", "import test from api\ntest boots() { 1 }")
+        .with_file("/app/api/tests.gcsl", "export test from \"runner\"")
+        .with_file(
+            "/runner/mod.gcsl",
+            "defkind test<R>(_name: String, body: Thunk<R>): R { body() }",
+        )
+        .with_module("runner", "/runner");
+    let app = program(
+        Program::load_file(
+            load(Arc::new(files), Bindings::nothing()),
+            Path::new("/app/mod.gcsl"),
+        )
+        .unwrap(),
+    );
+    let entry = app.definitions().next().unwrap();
+    assert_eq!(&*entry.kind_key, "runner:test");
+    assert_eq!(&*entry.kind_name, "test");
+    assert_eq!(&*entry.definition.kind, "test");
+    assert_eq!(&*entry.definition.name, "boots");
+    assert!(app.definitions_in(Path::new("/runner")).next().is_none());
+    assert!(app.definitions_in(Path::new("/app/api")).next().is_none());
+}
+
+#[test]
 fn passing_a_listed_entry_back_into_gcsl_keeps_its_original_fields() {
     let files = MemoryHost::new()
         .with_file("/app/mod.gcsl", "defkind test<R>(_name: String, body: Thunk<R>): R { body() }\nsize = 10\ntest boots() { size }")

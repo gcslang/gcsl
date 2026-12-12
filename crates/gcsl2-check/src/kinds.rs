@@ -42,10 +42,10 @@ impl Checker<'_> {
     /// statements. The host can still ask for the definitions written
     /// there. Give those units the same check as the entry unit, leaving
     /// which main lines run to the ordinary file mention rules.
-    pub(crate) fn check_listed_units(&mut self) -> bool {
+    pub(crate) fn check_listed_units(&mut self, entry: UnitId) -> bool {
         let mut found = false;
-        for (id, _) in self.modules.clone().units() {
-            if self.units[id.index()].kinded {
+        for (id, unit) in self.modules.clone().units() {
+            if (id == entry || unit.directory) && self.units[id.index()].kinded {
                 self.check_unit(id);
                 found = true;
             }
@@ -62,8 +62,12 @@ impl Checker<'_> {
             .defs
             .changed()
             .filter_map(|(index, def)| {
-                (def.kind.is_some() && matches!(def.state, DefState::Checked { .. }))
-                    .then_some(index)
+                (def.kind.is_some()
+                    && matches!(def.state, DefState::Checked { .. })
+                    && def
+                        .unit()
+                        .is_some_and(|id| id == entry || self.modules.unit(id).directory))
+                .then_some(index)
             })
             .collect();
         ids.sort_unstable();
