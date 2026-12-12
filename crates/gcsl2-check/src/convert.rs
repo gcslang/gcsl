@@ -15,13 +15,25 @@ use std::sync::Arc;
 
 use gcsl2_runtime::ir::Coercion;
 
-use crate::{Checker, Ty};
+use crate::{Checker, Ty, TypeDef};
 
 /// Repeated uses of an alias in one conversion can share the whole
 /// conversion below it. Keep plans local to this walk: recursive plans
 /// carry indices into this checker's own program. The root type keeps
 /// each declaration alive through its uses for the duration of the walk.
-type AliasPlans = HashMap<*const crate::TypeDef, Option<Arc<Coercion>>>;
+type AliasPlans = HashMap<*const TypeDef, Option<Arc<Coercion>>>;
+
+/// For a conversion from a known type, the source, target and whether
+/// fields are stripped all matter.
+type FieldPlans = HashMap<(*const TypeDef, *const TypeDef, bool), Option<Arc<Coercion>>>;
+
+fn fixed_alias(ty: &Ty) -> Option<*const TypeDef> {
+    let Ty::Named(named) = ty else { return None };
+    (matches!(named.def.kind, crate::DefKind::Alias)
+        && named.def.params.is_empty()
+        && !named.def.is_recursive())
+    .then(|| Arc::as_ptr(&named.def))
+}
 
 /// Whether a value of type `source`, given type `target`, loses its mark:
 /// whether it can be of a distinct type or an enum's member that `target`
@@ -126,18 +138,57 @@ impl Checker<'_> {
     /// fields, and only integers are converted. A value given a type that
     /// keeps no mark for it loses its mark: see [`loses_mark`].
     pub(crate) fn coercion(&mut self, source: &Ty, target: &Ty, strip: bool) -> Option<Coercion> {
-        let inner = self.marked_coercion(source, target, strip);
+        self.coerce_with(source, target, strip, &mut FieldPlans::new())
+    }
+
+    fn coerce_with(
+        &mut self,
+        source: &Ty,
+        target: &Ty,
+        strip: bool,
+        plans: &mut FieldPlans,
+    ) -> Option<Coercion> {
+        let inner = self.marked_coercion(source, target, strip, plans);
         if strip && loses_mark(source, target) {
             return Some(Coercion::Plain(inner.map(Arc::new)));
         }
         inner
     }
 
+    /// A pair of declarations can occur repeatedly below the same
+    /// record or tuple. A recursive comparison starts a separate walk:
+    /// its answer can depend on which comparisons are in progress.
+    fn field_plan(
+        &mut self,
+        source: &Ty,
+        target: &Ty,
+        strip: bool,
+        plans: &mut FieldPlans,
+    ) -> Option<Arc<Coercion>> {
+        let key = fixed_alias(source)
+            .zip(fixed_alias(target))
+            .map(|(a, b)| (a, b, strip));
+        if let Some(plan) = key.and_then(|pair| plans.get(&pair)) {
+            return plan.clone();
+        }
+        let plan = self.coerce_with(source, target, strip, plans).map(Arc::new);
+        if let Some(pair) = key {
+            plans.insert(pair, plan.clone());
+        }
+        plan
+    }
+
     /// How to convert a value of type `source` to exactly `target`, as
     /// [`coercion`](Self::coercion) does, but keeping its mark if it has
     /// one: for a member of a union, which the union as a whole decides
     /// that for.
-    fn marked_coercion(&mut self, source: &Ty, target: &Ty, strip: bool) -> Option<Coercion> {
+    fn marked_coercion(
+        &mut self,
+        source: &Ty,
+        target: &Ty,
+        strip: bool,
+        plans: &mut FieldPlans,
+    ) -> Option<Coercion> {
         // A type that refers to itself is converted by a conversion that
         // refers to itself, whatever the value's own type, unless it is
         // that type already.
@@ -187,8 +238,10 @@ impl Checker<'_> {
                 let mut converted = Vec::new();
                 for (name, field_target) in target_object.fields() {
                     let field_source = source.field(name).unwrap_or(Ty::Error);
-                    if let Some(coercion) = self.coercion(&field_source, field_target, false) {
-                        converted.push((name.clone(), Arc::new(coercion)));
+                    if let Some(coercion) =
+                        self.field_plan(&field_source, field_target, false, plans)
+                    {
+                        converted.push((name.clone(), coercion));
                     }
                 }
                 (!converted.is_empty()).then_some(Coercion::Keep(converted))
@@ -228,10 +281,7 @@ impl Checker<'_> {
                             .iter()
                             .filter_map(|object| object.field(name).map(|(_, ty)| ty.clone())),
                     );
-                    fields.push(
-                        self.coercion(&field_source, field_target, strip)
-                            .map(Arc::new),
-                    );
+                    fields.push(self.field_plan(&field_source, field_target, strip, plans));
                 }
                 for (key, field_target) in target_object.keyed_fields() {
                     let field_source = Ty::union(
@@ -239,10 +289,7 @@ impl Checker<'_> {
                             .iter()
                             .filter_map(|object| object.keyed_field(key).cloned()),
                     );
-                    fields.push(
-                        self.coercion(&field_source, field_target, strip)
-                            .map(Arc::new),
-                    );
+                    fields.push(self.field_plan(&field_source, field_target, strip, plans));
                 }
                 // Every object it can be already has exactly these fields.
                 let exact = target_object.rests().is_empty()
@@ -275,7 +322,7 @@ impl Checker<'_> {
                                     continue;
                                 }
                                 shape.push(crate::ty::field_name(name));
-                                fields.push(self.coercion(ty, value, strip).map(Arc::new));
+                                fields.push(self.field_plan(ty, value, strip, plans));
                             }
                             for (listed, ty) in object.keyed_fields() {
                                 let field = crate::ty::key_field_name(listed);
@@ -285,7 +332,7 @@ impl Checker<'_> {
                                     continue;
                                 }
                                 shape.push(field);
-                                fields.push(self.coercion(ty, value, strip).map(Arc::new));
+                                fields.push(self.field_plan(ty, value, strip, plans));
                             }
                             for (other, ty) in object.rests() {
                                 if other.intersect(key) == Ty::Never {
@@ -294,7 +341,7 @@ impl Checker<'_> {
                                 rests.push(gcsl2_runtime::ir::KeptRest {
                                     keys: key.tests(),
                                     within: other.tests(),
-                                    coercion: self.coercion(ty, value, strip).map(Arc::new),
+                                    coercion: self.field_plan(ty, value, strip, plans),
                                 });
                             }
                         }
@@ -313,7 +360,7 @@ impl Checker<'_> {
                 let mut fields: Vec<Option<Arc<Coercion>>> = Vec::new();
                 for (name, ty) in object.fields() {
                     fields.push(match target_object.field(name) {
-                        Some((_, target)) => self.coercion(ty, target, strip).map(Arc::new),
+                        Some((_, target)) => self.field_plan(ty, target, strip, plans),
                         None => None,
                     });
                 }
@@ -333,21 +380,21 @@ impl Checker<'_> {
                     return plan;
                 }
                 let element = source.as_list()?;
-                self.coercion(&element, target_element, strip)
-                    .map(|item| Coercion::List(Arc::new(item)))
+                self.field_plan(&element, target_element, strip, plans)
+                    .map(Coercion::List)
             }
             Ty::Tuple(target_items) => {
                 let mut items: Vec<Option<Arc<Coercion>>> = Vec::new();
                 match source {
                     Ty::Tuple(source_items) if source_items.len() == target_items.len() => {
                         for (item, target) in source_items.iter().zip(target_items.iter()) {
-                            items.push(self.coercion(item, target, strip).map(Arc::new));
+                            items.push(self.field_plan(item, target, strip, plans));
                         }
                     }
                     _ => {
                         let element = source.as_list()?;
                         for target in target_items.iter() {
-                            items.push(self.coercion(&element, target, strip).map(Arc::new));
+                            items.push(self.field_plan(&element, target, strip, plans));
                         }
                     }
                 }
@@ -364,7 +411,7 @@ impl Checker<'_> {
                     if takes_ints && member.unfold() == &Ty::Float {
                         continue;
                     }
-                    coercions.extend(self.marked_coercion(source, member, strip));
+                    coercions.extend(self.marked_coercion(source, member, strip, plans));
                 }
                 match coercions.len() {
                     0 => None,
@@ -414,10 +461,9 @@ impl Checker<'_> {
                 // Each use has its own expansion, even when several
                 // fields name the same declaration. Only share when the
                 // declaration alone determines that expansion.
-                if named.def.is_trait() || !named.def.params.is_empty() {
+                let Some(declaration) = fixed_alias(ty) else {
                     return self.full_plan(named.payload(), aliases);
-                }
-                let declaration = Arc::as_ptr(&named.def);
+                };
                 if let Some(plan) = aliases.get(&declaration) {
                     return plan.clone();
                 }
@@ -503,19 +549,27 @@ mod tests {
     use crate::{DeclId, DefKind, Modules, NamedTy, ObjectTy, Role, TypeDef};
     use gcsl2_diagnostics::{FileId, Span, TextRange};
 
-    #[test]
-    fn conversions_share_aliases_but_not_distinct_declarations_at_the_same_place() {
+    fn checker() -> Checker<'static> {
         let file = FileId::from_index(0);
         let prelude = gcsl2_syntax::parse(file, crate::PRELUDE);
-        let mut checker = Checker::start(Modules::new(), (file, &prelude), false);
-        let declaration = |ty| {
-            let span = Span::new(file, TextRange::empty(0.into()));
-            let id = DeclId::At(span, Role::Type);
-            let def = Arc::new(TypeDef::new(id, "A".into(), vec![], DefKind::Alias));
-            def.set_target(ty);
-            def
-        };
-        let alias = |def: &Arc<TypeDef>| Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])));
+        Checker::start(Modules::new(), (file, &prelude), false)
+    }
+
+    fn declaration(ty: Ty) -> Arc<TypeDef> {
+        let span = Span::new(FileId::from_index(0), TextRange::empty(0.into()));
+        let id = DeclId::At(span, Role::Type);
+        let def = Arc::new(TypeDef::new(id, "A".into(), vec![], DefKind::Alias));
+        def.set_target(ty);
+        def
+    }
+
+    fn alias(def: &Arc<TypeDef>) -> Ty {
+        Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])))
+    }
+
+    #[test]
+    fn conversions_share_aliases_but_not_distinct_declarations_at_the_same_place() {
+        let mut checker = checker();
         let mut pair = declaration(Ty::Float);
         for _ in 0..12 {
             pair = declaration(Ty::Object(Arc::new(ObjectTy::new(vec![
@@ -539,5 +593,51 @@ mod tests {
             plan = left;
         }
         assert!(matches!(plan, Coercion::Float));
+    }
+
+    #[test]
+    fn a_field_conversion_depends_on_both_aliases_and_whether_it_strips() {
+        let mut checker = checker();
+        let int = declaration(Ty::Int);
+        let float = declaration(Ty::Float);
+        let source = Ty::Tuple(Arc::from([
+            alias(&int),
+            alias(&int),
+            alias(&float),
+            alias(&int),
+        ]));
+        let target = Ty::Tuple(Arc::from([
+            alias(&float),
+            alias(&float),
+            alias(&float),
+            alias(&int),
+        ]));
+        let Some(Coercion::Tuple(plans)) = checker.coercion(&source, &target, true) else {
+            panic!("a tuple conversion");
+        };
+        let first = plans[0].as_ref().expect("convert the integer");
+        assert!(matches!(**first, Coercion::Float));
+        assert!(Arc::ptr_eq(
+            first,
+            plans[1].as_ref().expect("another integer")
+        ));
+        assert!(plans[2..].iter().all(Option::is_none));
+
+        let wider = alias(&declaration(Ty::Object(Arc::new(ObjectTy::new(vec![(
+            "other".into(),
+            Ty::Int,
+        )])))));
+        let narrower = alias(&declaration(Ty::empty_object()));
+        let mut fields = FieldPlans::new();
+        assert!(
+            checker
+                .field_plan(&wider, &narrower, true, &mut fields)
+                .is_some()
+        );
+        assert!(
+            checker
+                .field_plan(&wider, &narrower, false, &mut fields)
+                .is_none()
+        );
     }
 }
