@@ -1000,6 +1000,9 @@ pub(crate) struct Machine<'p> {
     tasks: Vec<Task>,
     values: Vec<Value>,
     text: text::Cache,
+    /// Temporary space for setting up one call at a time. The function
+    /// body and any explanation keep only the slots they read.
+    call_slots: Vec<Lazy>,
     /// The slots the code being run can read, the current code's last.
     envs: Vec<Env>,
     /// How many calls are under way.
@@ -1091,6 +1094,7 @@ impl<'p> Machine<'p> {
             entry,
             line,
             text: text::Cache::default(),
+            call_slots: Vec::new(),
             stopping: None,
             ahead: false,
             step: false,
@@ -2001,19 +2005,27 @@ impl<'p> Machine<'p> {
             self.context = Some(Activation::entering(outer.clone(), call));
             self.tasks.push(Task::Restore(outer));
         }
-        let (slots, env) = run(
+        let env = run_with_slots(
             program,
             fragment,
             body_id,
             inputs,
             function.outer(),
             &self.context,
+            &mut self.call_slots,
         );
         self.calls += 1;
         self.tasks.push(Task::Return(span));
         if let Some(state) = explain {
-            let report = explain::Report::new(program, function, &slots, state);
+            let report = explain::Report::new(program, function, &self.call_slots, state);
             self.tasks.push(Task::Explained(Box::new(report)));
+        }
+        // A single wide call should not keep a large buffer for the
+        // rest of this run. In all cases release the values now.
+        if self.call_slots.capacity() > 256 {
+            self.call_slots = Vec::new();
+        } else {
+            self.call_slots.clear();
         }
         self.tasks.push(Task::Eval(
             body.entry_node().expect("a function's body has an entry"),
@@ -4437,9 +4449,25 @@ pub(crate) fn run(
     outer: &[Lazy],
     context: &Context,
 ) -> (Box<[Lazy]>, Env) {
+    let mut slots = Vec::new();
+    let env = run_with_slots(program, fragment, body, inputs, outer, context, &mut slots);
+    (slots.into_boxed_slice(), env)
+}
+
+/// Like [`run`], writing the slots into an empty, reusable buffer.
+fn run_with_slots(
+    program: &Program,
+    fragment: FragmentId,
+    body: BodyId,
+    inputs: Vec<Option<Lazy>>,
+    outer: &[Lazy],
+    context: &Context,
+    slots: &mut Vec<Lazy>,
+) -> Env {
     let code = program.fragment(fragment).body(body);
     debug_assert_eq!(inputs.len(), code.input_count(), "an input for each");
-    let mut slots: Vec<Lazy> = Vec::with_capacity(code.slot_count());
+    debug_assert!(slots.is_empty());
+    slots.reserve_exact(code.slot_count());
     // An input left out holds a placeholder until its default is made.
     let mut missing: Vec<(usize, Slot)> = Vec::new();
     for (index, input) in inputs.into_iter().enumerate() {
@@ -4454,10 +4482,7 @@ pub(crate) fn run(
             }
         }
     }
-    let env = initialize(
-        program, fragment, body, &mut slots, outer, context, &missing,
-    );
-    (slots.into_boxed_slice(), env)
+    initialize(program, fragment, body, slots, outer, context, &missing)
 }
 
 /// Fill the remaining slots of a body whose inputs have been supplied.
