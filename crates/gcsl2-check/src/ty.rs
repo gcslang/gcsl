@@ -3159,6 +3159,18 @@ struct Fitting {
 }
 
 impl Fitting {
+    /// A type held as a value describes what a test can recognize.
+    /// Testing a value never converts it. Keep proofs and assumptions
+    /// made while allowing conversion out of this comparison, including
+    /// when a recursive record holds a type describing itself.
+    fn without_conversion(&mut self, mine: &Ty, theirs: &Ty) -> bool {
+        if self.convert {
+            mine.fits_in(theirs, self.strict, false)
+        } else {
+            self.fits(mine, theirs)
+        }
+    }
+
     /// If a record has the same pair of subtrees under several keys,
     /// checking every path can take exponential time.
     fn field_fits(&mut self, mine: &Ty, theirs: &Ty) -> bool {
@@ -3392,12 +3404,10 @@ impl Fitting {
             }
             (_, Ty::Var(_)) => false,
             (Ty::Exact(mine), Ty::Exact(theirs)) => {
-                let (mine, theirs) = ((**mine).clone(), (**theirs).clone());
-                self.fits(&mine, &theirs) && self.fits(&theirs, &mine)
+                self.without_conversion(mine, theirs) && self.without_conversion(theirs, mine)
             }
             (Ty::Exact(mine) | Ty::Type(mine), Ty::Type(theirs)) => {
-                let (mine, theirs) = ((**mine).clone(), (**theirs).clone());
-                self.fits(&mine, &theirs)
+                self.without_conversion(mine, theirs)
             }
             (Ty::Literal(literal), _) if literal.base() == *b => true,
             (Ty::Int | Ty::Literal(Literal::Int(_)), Ty::Float) => self.convert,

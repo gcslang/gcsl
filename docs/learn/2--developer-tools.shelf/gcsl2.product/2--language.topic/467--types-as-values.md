@@ -100,6 +100,11 @@ fn kind(of: Type<Toolchain>): String {
 kind(Toolchain::C)    # "c"
 ```
 
+An integer such as `3` can be converted to a `Float`. The type `Int`
+itself can't be given where a `Type<Float>` is expected. A test such as
+`x is t` leaves `x` unchanged, so if `t` is a `Type<Float>`, every value
+it recognizes must already be a float.
+
 ## `typeof`
 
 `typeof e` is the type of the expression `e`, as a value. It can also be
