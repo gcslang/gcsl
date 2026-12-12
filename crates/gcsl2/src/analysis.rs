@@ -186,12 +186,31 @@ pub struct Symbol {
     pub ty: Option<TypeText>,
     /// For a callable, its whole signature.
     pub signature: Option<Signature>,
+    head: Option<Arc<gcsl2_check::facts::DefinitionHead>>,
     /// The declaration of its type, where its type is a declared one, or
     /// one and `none`.
     type_definition: Option<SymbolId>,
     /// What it stands for, if it is another name for a symbol declared
     /// elsewhere: what an `import` imports.
     definition: Option<SymbolId>,
+}
+
+impl Symbol {
+    /// The kind written before this definition's name, if any.
+    pub fn kind(&self) -> Option<Span> {
+        self.head.as_ref()?.kind
+    }
+
+    /// The properties written on this definition, each the whole
+    /// `#[…]` including its arguments, in source order.
+    pub fn properties(&self) -> &[Span] {
+        self.head.as_ref().map_or(&[], |head| &head.properties)
+    }
+
+    /// Whether this property is declared `repeated`.
+    pub fn repeated(&self) -> bool {
+        self.head.as_ref().is_some_and(|head| head.repeated)
+    }
 }
 
 /// A type a tool can show where the code does not write it.
@@ -300,7 +319,89 @@ impl Analysis {
             tables: crate::completion::Tables::new(&all, &id),
         };
         analysis.merge_calls(&all);
+        analysis.unattached_properties(&facts.declared);
         analysis
+    }
+
+    /// A property with no declaration after it is not part of a checked
+    /// statement. Match its written arguments for tools only, after even
+    /// separately checked declarations have supplied their signatures.
+    fn unattached_properties(&mut self, declared: &Facts) {
+        let mut touched = HashSet::new();
+        for property in declared.units.iter().flat_map(|unit| &unit.unattached) {
+            let Some((symbol, directory)) = self.property_at(property) else {
+                continue;
+            };
+            let file = property.span.file;
+            touched.insert(file);
+            let names = self.occurrences.entry(file).or_default();
+            if let (Some(symbol), Some((span, _))) = (directory, &property.directory) {
+                names.push(Occurrence {
+                    span: *span,
+                    symbol,
+                    access: Access::Read,
+                });
+            }
+            let callee = property.name.0;
+            names.push(Occurrence {
+                span: callee,
+                symbol,
+                access: Access::Read,
+            });
+            let Some(inside) = property.inside else {
+                continue;
+            };
+            let Some(signature) = self.symbol(self.definition(symbol)).signature.clone() else {
+                continue;
+            };
+            let params = &signature.params;
+            let mut positions =
+                (0..params.len()).filter(|&index| params[index].allows_position(index));
+            let mut named = false;
+            let arguments = property
+                .arguments
+                .iter()
+                .map(|(span, kind, name)| {
+                    let parameter = match kind {
+                        ArgumentKind::Named => {
+                            named = true;
+                            name.as_ref().and_then(|name| {
+                                params
+                                    .iter()
+                                    .position(|param| param.name.as_ref() == Some(name))
+                            })
+                        }
+                        ArgumentKind::Positional if !named => positions
+                            .next()
+                            .or_else(|| params.iter().position(|p| p.rest)),
+                        _ => None,
+                    };
+                    Argument {
+                        span: *span,
+                        kind: *kind,
+                        parameters: parameter.into_iter().collect(),
+                    }
+                })
+                .collect();
+            self.calls.entry(file).or_default().push(Call {
+                span: property.span,
+                callee,
+                symbol: Some(symbol),
+                inside: Some(inside),
+                signature: Arc::new(signature),
+                instantiated: None,
+                arguments,
+            });
+        }
+        for file in touched {
+            self.occurrences
+                .get_mut(&file)
+                .unwrap()
+                .sort_by_key(|at| SpanKey::of(at.span));
+            if let Some(calls) = self.calls.get_mut(&file) {
+                calls.sort_by_key(|at| SpanKey::of(at.span));
+            }
+        }
     }
 
     /// Resolve each call's symbol, then fill in defaults from its declaration.
@@ -874,16 +975,22 @@ impl<'a> SymbolIndex<'a> {
             }
             declared.sort_by_key(|span| places.span(*span));
             declared.dedup();
+            let head = group.iter().find_map(|fact| fact.head.clone());
             let documentation = declared.first().and_then(|span| {
                 let has_comments = comments.get_mut(span.file.index() as usize)?;
                 let text = sources.file(span.file).text();
                 if !*has_comments.get_or_insert_with(|| text.contains('#')) {
                     return None;
                 }
-                documentation(text, *span, &fact.name)
+                let start = head
+                    .as_ref()
+                    .and_then(|head| head.properties.first().copied().or(head.kind))
+                    .filter(|at| at.file == span.file && at.range.start() <= span.range.start());
+                documentation(text, *span, &fact.name, start)
             });
             symbols.push(Symbol {
                 documentation,
+                head,
                 type_definition: group[typed]
                     .type_definition
                     .as_ref()
@@ -1134,7 +1241,7 @@ pub(crate) fn last_by_key<T, K: Ord>(facts: &mut Vec<T>, key: impl Fn(&T) -> K) 
 /// its line is about.
 /// `This`, declared at its trait's name, is not what the trait's comment
 /// is about either.
-fn documentation(text: &str, span: Span, name: &str) -> Option<String> {
+fn documentation(text: &str, span: Span, name: &str, start: Option<Span>) -> Option<String> {
     if !text
         .get(usize::from(span.range.start())..usize::from(span.range.end()))
         .is_some_and(|written| name.ends_with(written))
@@ -1144,7 +1251,7 @@ fn documentation(text: &str, span: Span, name: &str) -> Option<String> {
     // Search back only as far as the first punctuation. A wide object
     // on a line can have thousands of fields, none of which should scan
     // all the fields before it to find the start of the line.
-    let prefix = &text[..usize::from(span.range.start())];
+    let prefix = &text[..usize::from(start.unwrap_or(span).range.start())];
     let before_words =
         |s: &str| s.rfind(|c: char| c == '\n' || !(c.is_alphabetic() || c.is_whitespace()));
     let mut boundary = before_words(prefix)?;
@@ -1202,6 +1309,7 @@ mod tests {
             signature: None,
             type_definition: None,
             definition: None,
+            head: None,
             owned: false,
         }
     }

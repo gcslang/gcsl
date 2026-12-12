@@ -92,6 +92,10 @@ written above its declaration. In Clackatoo, press `K` to open it.
 On an assignment target, hover shows the type the assignment gives the
 binding.
 
+Hover over a function to see any properties written on it, including
+their arguments. In `#[timeout(30)]`, hover over `timeout` to see the
+property declaration or use `gd` to open it.
+
 Signature help shows a callable's parameters while you write a call.
 In Clackatoo, type `(` after the callable's name or type a comma between
 arguments to open the signature. The editor highlights the parameter for
@@ -120,6 +124,10 @@ After a type name and dot, it offers static members and methods that take
 the value as their first argument. When a field hides a method of the same
 name, the field's completion detail shows how to reach the method if the
 checker knows a name for it.
+
+Type `#[` for properties in scope or `#[lib.` for properties from an
+imported directory named `lib`. Inside the parentheses, completion and
+signature help work as they do in a function call.
 
 When a parameter's type lists strings, completion offers them as you
 write that argument, including inside the quotes. For example,

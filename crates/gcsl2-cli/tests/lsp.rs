@@ -952,6 +952,55 @@ fn a_malformed_buffer_does_not_stop_editor_requests() {
 }
 
 #[test]
+fn property_hover_and_signature_help_use_the_written_declaration() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    let text = concat!(
+        "# Select a group.\n",
+        "property repeated tag(group: String = \"all\")\n",
+        "# Boots a system.\n",
+        "#[tag(\"boot\")] fn boots() { 1 }\n",
+        "result = boots()\n",
+    );
+    std::fs::write(&path, text).unwrap();
+    let mut server = Server::start(dir);
+    let initialized = server.initialize_semantics();
+    let triggers = initialized["capabilities"]["completionProvider"]["triggerCharacters"]
+        .as_array()
+        .unwrap();
+    for trigger in ["[", "@"] {
+        assert!(triggers.contains(&json!(trigger)));
+    }
+    server.open(&path, text);
+    let at = |line, character| {
+        json!({
+            "textDocument":{"uri":uri(&path)},
+            "position":{"line":line,"character":character},
+        })
+    };
+    let tag = server.request(2, "textDocument/hover", at(3, 3));
+    let label = r#"property repeated tag(group: String = "all")"#;
+    let hover = tag["contents"]["value"].as_str().unwrap();
+    assert!(
+        hover.contains(label) && hover.contains("Select a group."),
+        "{hover}"
+    );
+    let help = server.request(3, "textDocument/signatureHelp", at(3, 6));
+    assert_eq!(help["signatures"][0]["label"], label);
+    assert_eq!(help["activeParameter"], 0);
+    let boots = server.request(4, "textDocument/hover", at(4, 11));
+    let hover = boots["contents"]["value"].as_str().unwrap();
+    assert!(
+        hover.contains("#[tag(\"boot\")]\nfn boots()") && hover.contains("Boots a system."),
+        "{hover}"
+    );
+    let complete = server.request(5, "textDocument/completion", at(3, 2));
+    assert_eq!(complete["items"][0]["label"], "tag");
+    server.stop(6);
+}
+
+#[test]
 fn signature_help_follows_positional_and_named_arguments_in_unsaved_calls() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

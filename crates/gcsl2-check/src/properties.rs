@@ -569,9 +569,11 @@ impl Checker<'_> {
         let checkpoint = self.checkpoint();
         let mut spreads = self.spreads(&args);
         let callee = format!("property {shown}{}", params_shown(&ty));
-        let matched = self
-            .match_args(&ty.params, &callee, &args, None, &spreads, span)
-            .given();
+        let matched = self.match_args(&ty.params, &callee, &args, None, &spreads, span);
+        if self.recorder.is_some() {
+            self.note_property_site(&named, &list, &ty, &matched, span);
+        }
+        let matched = matched.given();
         let mut ok = matched.is_some();
         let mut given_args = Vec::with_capacity(ty.params.len());
         for (param, given) in ty.params.iter().zip(matched.into_iter().flatten()) {
@@ -702,9 +704,9 @@ impl Checker<'_> {
                 (id, self.span(name.syntax()))
             }
             Expr::Field(field) => {
-                let unit = field
-                    .object()
-                    .and_then(|object| self.imported_unit(&object))?;
+                let object = field.object()?;
+                let unit = self.imported_unit(&object)?;
+                self.note_receiver(&object, &Ty::Error, false);
                 let name = field.field()?;
                 let id = self.unit_binding(unit, &name.text()?, true)?;
                 (id, self.span(name.syntax()))

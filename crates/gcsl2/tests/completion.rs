@@ -112,6 +112,50 @@ fn offers(completions: &Completions, name: &str) -> bool {
 }
 
 #[test]
+fn only_properties_are_offered_after_the_open_bracket() {
+    for marker in ["#[‸", "#[ti‸] fn run() { 1 }"] {
+        let asked = one(&format!(
+            "property timeout(seconds: Int)\nlimit = 30\n{marker}"
+        ));
+        let found = asked.completions();
+        assert_eq!(found.place, Place::Property, "{}", asked.diagnostics());
+        assert_eq!(names(&found.candidates), ["timeout"]);
+    }
+    for marker in ["#[lib.‸", "#[lib.t‸ag] fn run() { 1 }"] {
+        let asked = ask(&[
+            (MOD, &format!("import lib\n{marker}")),
+            (
+                "/proj/lib/tag.gcsl",
+                "property tag()\nlet property hidden()\nlimit = 30",
+            ),
+        ]);
+        let found = asked.completions();
+        assert_eq!(found.place, Place::Property, "{}", asked.diagnostics());
+        assert_eq!(names(&found.candidates), ["tag"]);
+    }
+}
+
+#[test]
+fn a_property_offers_its_unfilled_parameters_like_a_call() {
+    for args in ["‸", "se‸", "se‸conds = 5"] {
+        let asked = one(&format!(
+            "property timeout(seconds: Int)\n#[timeout({args})] fn main() {{ 1 }}"
+        ));
+        let found = asked.completions();
+        assert!(
+            matches!(found.place, Place::Argument { .. }),
+            "{:?}\n{}",
+            found.place,
+            asked.diagnostics()
+        );
+        assert_eq!(named(&found, "seconds").origin, Origin::Parameter);
+    }
+    let asked = one("property timeout(seconds: Int)\n#[timeout(‸");
+    let found = asked.completions();
+    assert_eq!(named(&found, "seconds").origin, Origin::Parameter);
+}
+
+#[test]
 fn abort_and_throw_are_offered_in_expressions() {
     let found = one("let value = ab‸").completions();
     for keyword in ["abort", "throw"] {

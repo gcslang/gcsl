@@ -337,6 +337,73 @@ fn a_property_is_declared_with_a_role_of_its_own() {
 }
 
 #[test]
+fn a_definition_keeps_its_kind_and_written_properties_in_source_order() {
+    let a = one(r#"property repeated tag(label: String)
+defkind test<R>(_name: String, body: () -> R) -> R { body() }
+# Checks a boot.
+#[tag("boot")]
+#[tag(label = "fast")] test boots() { 1 }
+held = test@boots"#);
+    let tag = a
+        .analysis
+        .symbol(a.symbol(MOD, "property repeated tag", "tag"));
+    assert!(tag.repeated());
+    assert_eq!(
+        tag.signature.as_ref().unwrap().params[0].name.as_deref(),
+        Some("label")
+    );
+    let boots = a.analysis.symbol(a.symbol(MOD, "test boots", "boots"));
+    assert_eq!(boots.role, Role::Function);
+    assert_eq!(boots.kind(), Some(a.find(MOD, "test boots", "test")));
+    assert_eq!(boots.documentation.as_deref(), Some("Checks a boot."));
+    let written: Vec<_> = boots
+        .properties()
+        .iter()
+        .map(|span| &a.sources.file(span.file).text()[span.range])
+        .collect();
+    assert_eq!(written, [r#"#[tag("boot")]"#, r#"#[tag(label = "fast")]"#]);
+}
+
+#[test]
+fn a_property_supplies_signature_help_including_defaults_and_named_arguments() {
+    for args in ["‸", "seconds = ‸20"] {
+        let text = format!("import lib\n#[lib.timeout({args})] fn main() {{ 1 }}");
+        let help = help_in(
+            &[
+                (MOD, &text),
+                ("/proj/lib/a.gcsl", "property timeout(seconds: Int = 30)"),
+            ],
+            MOD,
+        )
+        .expect("a property use");
+        assert!(help.starts_with("timeout([seconds: Int = 30])"), "{help}");
+    }
+}
+
+#[test]
+fn signature_help_while_typing_an_unattached_property_keeps_the_same_errors() {
+    for text in [
+        "property timeout(seconds: Int)\n#[timeout(‸",
+        "property timeout(seconds: Int)\nfn run() { #[timeout(‸",
+        "import lib\n#[lib.timeout(‸",
+        "import timeout from lib\n#[timeout(‸",
+    ] {
+        let help = help_in(
+            &[
+                (MOD, text),
+                ("/proj/lib/tool.gcsl", "property timeout(seconds: Int)"),
+            ],
+            MOD,
+        );
+        assert!(
+            help.as_ref()
+                .is_some_and(|h| h.starts_with("timeout([seconds: Int])")),
+            "{text}: {help:?}"
+        );
+    }
+}
+
+#[test]
 fn a_primitive_has_the_facts_of_a_function() {
     let a = one(r#"# Counts code points in text.
 extern "builtin" fn stringLength(text: String): Int

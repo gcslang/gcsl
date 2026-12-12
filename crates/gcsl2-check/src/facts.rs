@@ -137,7 +137,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{FileId, Span, TextSize};
-use gcsl2_syntax::ast::{Arg, CallExpr, Expr};
+use gcsl2_syntax::ast::{Arg, ArgList, BlockExpr, CallExpr, Expr};
 
 use crate::Checker;
 use crate::block::BindingId;
@@ -358,6 +358,18 @@ pub struct OccurrenceFact {
     pub access: Access,
 }
 
+/// The parts of a definition's head used by tools, as written. Only
+/// definitions with a kind, a property or `repeated` need this record.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DefinitionHead {
+    /// The kind named in the head, including the member for a keyed kind.
+    pub kind: Option<Span>,
+    /// Each `#[…]` in source order, including its arguments.
+    pub properties: Vec<Span>,
+    /// Whether a property was declared `repeated`.
+    pub repeated: bool,
+}
+
 /// What is known about a symbol.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SymbolFact {
@@ -367,6 +379,8 @@ pub struct SymbolFact {
     pub name: Arc<str>,
     /// What it is.
     pub role: Role,
+    /// A definition's kind and any properties, if present.
+    pub head: Option<Arc<DefinitionHead>>,
     /// Where it is declared: nowhere for a built-in type, and in several
     /// places for a dotted declaration whose parts are merged, as `dev` is
     /// by `dev.a = 1` and `dev.b = 2`, each part's first name.
@@ -602,6 +616,79 @@ pub struct UnitFact {
     pub preludes: Vec<(FileId, u32)>,
     /// The symbol of the directory, if it is one with a file.
     pub directory: Option<SymbolKey>,
+    /// Properties still being typed at the end of a block or file.
+    pub unattached: Vec<UnattachedProperty>,
+}
+
+/// A `#[…]` with no declaration after it yet. Its signature can come from
+/// another computation, so tools match it once all symbols are known.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct UnattachedProperty {
+    /// The whole annotation.
+    pub span: Span,
+    /// Where its name is written and the name it gives.
+    pub name: (Span, Arc<str>),
+    /// The imported directory, if qualified.
+    pub directory: Option<(Span, Arc<str>)>,
+    /// The space inside its parentheses, if present.
+    pub inside: Option<Span>,
+    /// The arguments as written, with the name of each named argument.
+    pub arguments: Vec<(Span, ArgumentKind, Option<Arc<str>>)>,
+}
+
+impl UnattachedProperty {
+    fn collect(file: FileId, parse: &gcsl2_syntax::Parse, out: &mut Vec<Self>) {
+        use gcsl2_syntax::SyntaxKind;
+        if !parse.has_properties() || parse.diagnostics().is_empty() {
+            return;
+        }
+        // Unlike a checked property, this is a direct child of its file
+        // or block. Reuse the parse, never enter a declaration to check it.
+        let properties = parse
+            .syntax()
+            .descendants()
+            .filter(|node| matches!(node.kind(), SyntaxKind::Root | SyntaxKind::BlockExpr))
+            .flat_map(|node| gcsl2_syntax::ast::properties(&node));
+        let span = |node: &gcsl2_syntax::SyntaxNode| Span::new(file, node.text_range());
+        out.extend(properties.filter_map(|property| {
+            let (name, directory) = match property.property()? {
+                Expr::Name(name) => (name, None),
+                Expr::Field(field) => {
+                    let Expr::Name(dir) = field.object()? else {
+                        return None;
+                    };
+                    (
+                        field.field()?,
+                        Some((span(dir.syntax()), dir.text()?.into())),
+                    )
+                }
+                _ => return None,
+            };
+            let list = property.args();
+            let arguments = list
+                .iter()
+                .flat_map(ArgList::args)
+                .map(|arg| {
+                    let (kind, name) = match &arg {
+                        Arg::Positional(_) => (ArgumentKind::Positional, None),
+                        Arg::Spread(_) => (ArgumentKind::Spread, None),
+                        Arg::Named(arg) => (
+                            ArgumentKind::Named,
+                            arg.name().and_then(|n| n.text()).map(Into::into),
+                        ),
+                    };
+                    (span(arg.syntax()), kind, name)
+                })
+                .collect();
+            Some(Self {
+                span: span(property.syntax()),
+                name: (span(name.syntax()), name.text()?.into()),
+                directory,
+                inside: list.as_ref().map(|args| Checker::inside(file, args)),
+                arguments,
+            })
+        }));
+    }
 }
 
 /// A member of a value, as `value.name` finds it: see [`ReceiverFact`].
@@ -1154,7 +1241,64 @@ impl Checker<'_> {
         if self.recording().is_none() {
             return;
         }
-        let trailing = call.trailing();
+        let Some(callee) = call.callee() else {
+            return;
+        };
+        let record = CallRecord {
+            callee: self.callee_span(&callee),
+            inside: call.args().map(|list| Self::inside(self.file, &list)),
+            function: function.clone(),
+            undecided,
+            instantiated: None,
+            arguments: self.call_arguments(function, matched, call.trailing()),
+        };
+        if let Some((recorder, owner)) = self.recording() {
+            recorder.calls.insert(span, (record, owner));
+        }
+    }
+
+    /// Property arguments are matched exactly like a call's. Record the
+    /// match even on an incomplete use, before discarding the trial.
+    pub(crate) fn note_property_site(
+        &mut self,
+        named: &Expr,
+        list: &ArgList,
+        function: &Arc<FnTy>,
+        matched: &crate::function::Matched<'_>,
+        span: Span,
+    ) {
+        if self.recording().is_none() {
+            return;
+        }
+        let record = CallRecord {
+            callee: self.callee_span(named),
+            inside: Some(Self::inside(self.file, list)),
+            function: function.clone(),
+            undecided: Vec::new(),
+            instantiated: None,
+            arguments: self.call_arguments(function, matched, None),
+        };
+        if let Some((recorder, owner)) = self.recording() {
+            recorder.calls.insert(span, (record, owner));
+        }
+    }
+
+    fn callee_span(&self, callee: &Expr) -> Span {
+        match callee {
+            Expr::Field(field) => field.field().map_or_else(
+                || self.span(field.syntax()),
+                |name| self.span(name.syntax()),
+            ),
+            _ => self.span(callee.syntax()),
+        }
+    }
+
+    fn call_arguments(
+        &mut self,
+        function: &FnTy,
+        matched: &crate::function::Matched<'_>,
+        trailing: Option<BlockExpr>,
+    ) -> Vec<Argument> {
         let args = matched.args;
         let (filled, block) = matched.by_argument();
         // A block given for a parameter has to fit its type.
@@ -1191,29 +1335,7 @@ impl Checker<'_> {
                 parameters: block.into_iter().collect(),
             });
         }
-        let callee = match call.callee() {
-            Some(Expr::Name(name)) => Some(self.span(name.syntax())),
-            Some(Expr::Field(field)) => field
-                .field()
-                .map(|name| self.span(name.syntax()))
-                .or_else(|| Some(self.span(field.syntax()))),
-            Some(other) => Some(self.span(other.syntax())),
-            None => None,
-        };
-        let Some(callee) = callee else {
-            return;
-        };
-        let record = CallRecord {
-            callee,
-            inside: call.args().map(|list| self.inside(&list)),
-            function: function.clone(),
-            undecided,
-            instantiated: None,
-            arguments,
-        };
-        if let Some((recorder, owner)) = self.recording() {
-            recorder.calls.insert(span, (record, owner));
-        }
+        arguments
     }
 
     /// Notes that the call at `span`, recorded already, calls `function`
@@ -1230,7 +1352,7 @@ impl Checker<'_> {
     /// Where the arguments in `list` are written: from just after its
     /// `(` to just before its `)`, or, if it has none, to the next token
     /// after the arguments, or the end of the file.
-    fn inside(&self, list: &gcsl2_syntax::ast::ArgList) -> Span {
+    fn inside(file: FileId, list: &ArgList) -> Span {
         use gcsl2_syntax::SyntaxKind;
         let node = list.syntax();
         let mut start = node.text_range().start();
@@ -1262,7 +1384,7 @@ impl Checker<'_> {
             }
         });
         Span::new(
-            self.file,
+            file,
             gcsl2_diagnostics::TextRange::new(start, end.max(start)),
         )
     }
@@ -1482,6 +1604,7 @@ impl Checker<'_> {
             signature: None,
             type_definition,
             definition: None,
+            head: None,
             owned: true,
             key,
         }
@@ -1541,6 +1664,7 @@ impl Checker<'_> {
                             ty: field_ty.as_ref().map(|ty| texts.text(ty)),
                             signature: None,
                             definition: None,
+                            head: None,
                             owned: true,
                         };
                         (Target::Key(key), Some(fact))
@@ -1719,6 +1843,7 @@ impl Checker<'_> {
             ty: ty.as_ref().map(|ty| texts.text(ty)),
             type_definition: None,
             definition: None,
+            head: None,
             owned: true,
         }
     }
@@ -1746,6 +1871,7 @@ impl Checker<'_> {
             signature: None,
             type_definition: None,
             definition: None,
+            head: None,
             owned: false,
         };
         self.note_keyed(span, fact);
@@ -1989,6 +2115,7 @@ impl Checker<'_> {
                 },
                 ty: Some(texts.text(ty)),
                 definition: None,
+                head: None,
                 owned: true,
             };
             recorder
@@ -2021,6 +2148,7 @@ impl Checker<'_> {
                 _ => None,
             },
             definition: None,
+            head: None,
             owned: false,
         };
         self.note_keyed(span, fact);
@@ -2113,6 +2241,7 @@ impl Checker<'_> {
                     },
                     ty: field_ty.as_ref().map(|ty| texts.text(ty)),
                     definition: None,
+                    head: None,
                     owned: true,
                 }
             })
@@ -2589,6 +2718,7 @@ impl Checker<'_> {
             signature: None,
             type_definition: None,
             definition: None,
+            head: None,
             owned: true,
         })
     }
@@ -2644,10 +2774,20 @@ impl Checker<'_> {
                 None => Some(binding.declared.clone()),
             },
         };
+        // Reading a property gives a Property<P>. Its declaration's
+        // parameters still have a signature for uses in `#[…]`.
+        let mut signature_of = |function: &FnTy| {
+            Box::new(texts.signature(function, defaults.get(&id).map(|(defaults, _)| defaults)))
+        };
         let signature = match &ty {
-            Some(Ty::Function(function)) if binding.ty_binding.is_none() => Some(Box::new(
-                texts.signature(function, defaults.get(&id).map(|(defaults, _)| defaults)),
-            )),
+            Some(Ty::Function(function)) if binding.ty_binding.is_none() => {
+                Some(signature_of(function))
+            }
+            _ if owned && role == Role::Property => binding
+                .def
+                .and_then(|id| self.defs[id.0].checked_type())
+                .as_deref()
+                .map(signature_of),
             _ => None,
         };
         let definition = match definitions.get(&id) {
@@ -2670,9 +2810,45 @@ impl Checker<'_> {
             ty: ty.as_ref().map(|ty| texts.text(ty)),
             signature,
             definition,
+            head: binding
+                .def
+                .filter(|_| owned)
+                .and_then(|def| self.definition_head(def)),
             owned,
             key,
         }
+    }
+
+    fn definition_head(&self, id: DefId) -> Option<Arc<DefinitionHead>> {
+        let def = &self.defs[id.0];
+        if !def.is_kinded()
+            && !self
+                .files
+                .get(&def.file())
+                .is_some_and(gcsl2_syntax::Parse::has_properties)
+        {
+            return None;
+        }
+        let syntax = self.def_syntax(id);
+        let place = |node: &gcsl2_syntax::SyntaxNode| Span::new(def.file(), node.text_range());
+        let kind = syntax
+            .as_kinded()
+            .and_then(|d| d.kind())
+            .map(|head| place(head.syntax()));
+        let properties: Vec<_> = syntax
+            .properties()
+            .map(|property| place(property.syntax()))
+            .collect();
+        let repeated = syntax
+            .as_property()
+            .is_some_and(|decl| decl.repeated_token().is_some());
+        (kind.is_some() || !properties.is_empty() || repeated).then(|| {
+            Arc::new(DefinitionHead {
+                kind,
+                properties,
+                repeated,
+            })
+        })
     }
 
     /// The type of definition `def`, if it is one that is wrong and whose
@@ -2774,7 +2950,9 @@ impl Checker<'_> {
         for (id, unit) in self.modules.units() {
             let mut imports = Vec::new();
             let mut preludes = Vec::new();
+            let mut unattached = Vec::new();
             for file in &unit.files {
+                UnattachedProperty::collect(file.file, &file.parse, &mut unattached);
                 if let Some(units) = self.file_imports.get(&file.file) {
                     let mut units: Vec<u32> = units.iter().map(|unit| number(*unit)).collect();
                     units.sort_unstable();
@@ -2805,6 +2983,7 @@ impl Checker<'_> {
                 imports,
                 preludes,
                 directory,
+                unattached,
             });
         }
         let mut impls = Vec::with_capacity(self.impls.len());
@@ -2877,7 +3056,7 @@ impl Checker<'_> {
         name == written
             || name
                 .strip_suffix(written)
-                .is_some_and(|head| head.ends_with('.') || head.ends_with("::"))
+                .is_some_and(|head| head.ends_with(['.', '@']) || head.ends_with("::"))
     }
 }
 

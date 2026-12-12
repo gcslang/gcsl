@@ -191,7 +191,15 @@ impl View<'_> {
             } else if let Some(signature) =
                 symbol.signature.as_ref().or(definition.signature.as_ref())
             {
-                signature_label(Some(symbol), signature).0
+                let mut label = String::new();
+                for property in definition.properties() {
+                    let written = &self.sources.file(property.file).text()[property.range];
+                    label.push_str(written);
+                    label.push('\n');
+                }
+                let head = signature_head(symbol, definition);
+                label.push_str(&signature_label(Some(head), signature).0);
+                label
             } else if let Some(ty) = ty.or(symbol.ty.as_ref()).or(definition.ty.as_ref()) {
                 format!("{}: {}", symbol.name, ty.full)
             } else {
@@ -239,7 +247,13 @@ impl View<'_> {
             .cloned()
             .map(Documentation::String);
         let signature = call.instantiated.as_deref().unwrap_or(&call.signature);
-        let (label, parameters) = signature_label(symbol, signature);
+        let head = call.symbol.map(|id| {
+            signature_head(
+                self.analysis.symbol(id),
+                self.analysis.symbol(self.analysis.definition(id)),
+            )
+        });
+        let (label, parameters) = signature_label(head, signature);
         let active = found
             .parameter
             .filter(|&index| index < parameters.len())
@@ -415,12 +429,26 @@ impl View<'_> {
     }
 }
 
+/// Ordinary imports can introduce an alias. A kind or property keeps the
+/// declaration syntax that distinguishes it from an ordinary function.
+fn signature_head<'a>(symbol: &'a Symbol, definition: &'a Symbol) -> &'a Symbol {
+    if matches!(definition.role, Role::Kind | Role::Property) || definition.kind().is_some() {
+        definition
+    } else {
+        symbol
+    }
+}
+
 fn signature_label(
     symbol: Option<&Symbol>,
     signature: &Signature,
 ) -> (String, Vec<ParameterInformation>) {
     let mut label = symbol.map_or_else(String::new, |symbol| match symbol.role {
         Role::StaticFunction => format!("static fn {}", symbol.name),
+        Role::Kind => format!("defkind {}", symbol.name),
+        Role::Property if symbol.repeated() => format!("property repeated {}", symbol.name),
+        Role::Property => format!("property {}", symbol.name),
+        Role::Function if symbol.kind().is_some() => symbol.name.replacen('@', " ", 1),
         Role::Function | Role::Method | Role::ImportedName => format!("fn {}", symbol.name),
         _ => format!("{}: ", symbol.name),
     });
@@ -464,6 +492,9 @@ fn signature_label(
         });
     }
     label.push(')');
+    if symbol.is_some_and(|symbol| symbol.role == Role::Property) {
+        return (label, parameters);
+    }
     if !signature.result.full.is_empty() {
         label.push_str(if signature.ordered { " -> " } else { ": " });
         label.push_str(&signature.result.full);

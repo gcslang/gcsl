@@ -68,6 +68,8 @@ pub enum Place {
     },
     /// A name in an expression: every name visible there.
     Name,
+    /// A property in scope after `#[`, or one an imported directory shares.
+    Property,
     /// A name in a type: the types and type parameters visible there.
     TypeName,
     /// Inside a call's parentheses, where an argument can begin: the
@@ -902,6 +904,35 @@ fn latest_of(names: Vec<&Named>, offset: TextSize) -> Vec<&Named> {
 }
 
 impl Analysis {
+    /// The property being written before its declaration exists, by
+    /// the same scope and visibility rules as completion.
+    pub(crate) fn property_at(
+        &self,
+        property: &gcsl2_check::facts::UnattachedProperty,
+    ) -> Option<(SymbolId, Option<SymbolId>)> {
+        let span = property.span;
+        let visible = self.tables.visible(self, span.file, span.range.start());
+        let lookup = |name: &str| {
+            visible
+                .iter()
+                .find(|(known, ..)| &**known == name)
+                .map(|(_, id, _)| *id)
+        };
+        let (symbol, directory) = match &property.directory {
+            Some((_, name)) => {
+                let dir = lookup(name)?;
+                let unit = self.tables.unit_of_directory(self.definition(dir))?;
+                let named = self
+                    .tables
+                    .shared(unit, false)
+                    .find(|named| named.name == property.name.1)?;
+                (named.symbol, Some(dir))
+            }
+            None => (lookup(&property.name.1)?, None),
+        };
+        (self.symbol(self.definition(symbol)).role == Role::Property).then_some((symbol, directory))
+    }
+
     /// What could be written at `offset` in `file`, whose text is in
     /// `sources`, as the analysis was made from: what kind of place it is,
     /// the part of a name typed there, and the candidates, unfiltered.
@@ -960,6 +991,12 @@ impl Analysis {
             return empty;
         }
         let found = match at.before.as_ref().map(SyntaxToken::kind) {
+            Some(SyntaxKind::LBracket) if at.before.as_ref().is_some_and(property_open) => Some((
+                Place::Property,
+                self.names_at(file, offset, |symbol| {
+                    self.symbol(self.definition(symbol)).role == Role::Property
+                }),
+            )),
             Some(SyntaxKind::Dot | SyntaxKind::QuestionDot) => {
                 let dot = at.before.as_ref().expect("matched above");
                 self.after_dot(file, offset, dot)
@@ -1121,7 +1158,6 @@ impl Analysis {
                     | Role::TypeParameter
                     | Role::Enum
                     | Role::Trait
-                    | Role::Kind
                     | Role::BuiltIn
                     | Role::ImportedModule
                     | Role::Directory
@@ -1451,6 +1487,26 @@ impl Analysis {
         offset: TextSize,
         dot: &SyntaxToken,
     ) -> Option<(Place, Vec<Candidate>)> {
+        // In an unfinished `#[lib.` the parser has no field expression
+        // yet. Recognize the same directory prefix in either tree.
+        if let Some(name) = dot.prev_token().filter(|name| name.kind().is_name())
+            && name.prev_token().as_ref().is_some_and(property_open)
+        {
+            let directory = gcsl2_syntax::name::text(name.kind(), name.text()).ok()?;
+            let (_, symbol, _) = self
+                .tables
+                .visible(self, file, offset)
+                .into_iter()
+                .find(|(known, ..)| &**known == directory)?;
+            let unit = self.tables.unit_of_directory(self.definition(symbol))?;
+            let properties = self
+                .tables
+                .shared(unit, false)
+                .filter(|named| self.symbol(self.definition(named.symbol)).role == Role::Property)
+                .map(|named| self.candidate(named.name.clone(), named.symbol, Origin::Shared))
+                .collect();
+            return Some((Place::Property, properties));
+        }
         let parent = dot.parent()?;
         if parent.kind() == SyntaxKind::Path {
             // `util.` in a type: the types an imported directory shares.
@@ -1833,6 +1889,13 @@ struct At {
     /// The token before the name, or before the offset if no name is
     /// being typed, that is not space or a comment.
     before: Option<SyntaxToken>,
+}
+
+fn property_open(token: &SyntaxToken) -> bool {
+    token.kind() == SyntaxKind::LBracket
+        && token
+            .parent()
+            .is_some_and(|parent| parent.kind() == SyntaxKind::PropertyUse)
 }
 
 impl At {
