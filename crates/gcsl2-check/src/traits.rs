@@ -168,6 +168,64 @@ pub(crate) struct ImplInfo {
 }
 
 impl ImplInfo {
+    /// Replacing the parameters by their written bounds can leave a
+    /// parameter inside another one's bound. For `Duo<T, U>` with
+    /// `U: T`, a concrete `Duo<Int, Int>` fits only after binding T.
+    fn covers(&self, member: &Ty) -> bool {
+        if member.fits(&self.bounded) {
+            return true;
+        }
+        if self.vars.len() < 2 || !self.bounded.holds_var() {
+            return false;
+        }
+        let args = type_args(self, member, self.span);
+        self.vars
+            .iter()
+            .all(|var| args[var.id()].fits(&var.bound().substitute(&args)))
+            && member.fits(&self.ty.substitute(&args))
+    }
+
+    /// Resolve a parameter's bound after the parameters it mentions,
+    /// both in the checker and in the table used by runtime type tests.
+    /// In `impl<U: T, T: Int> Source<T> for Duo<T, U>` this gives U the
+    /// type selected for T, even when T has to be restricted to Int.
+    fn head(&self) -> Head {
+        let vars = if self.vars.len() < 2 || !self.vars.iter().any(|var| var.bound().holds_var()) {
+            self.vars.clone()
+        } else {
+            let indices: HashMap<_, _> = self
+                .vars
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (v.id(), i))
+                .collect();
+            let mut edges = vec![Vec::new(); self.vars.len()];
+            for (i, var) in self.vars.iter().enumerate() {
+                var.bound().any_var(|other| {
+                    if let Some(&j) = indices.get(other.id()) {
+                        edges[i].push(j);
+                    }
+                    false
+                });
+            }
+            // Tarjan emits dependencies first. Keep declaration order
+            // within a group of mutually recursive bounds.
+            crate::strongly_connected(&edges)
+                .into_iter()
+                .flat_map(|mut group| {
+                    group.sort_unstable();
+                    group
+                })
+                .map(|index| self.vars[index].clone())
+                .collect()
+        };
+        Head {
+            vars,
+            args: self.trait_args.clone(),
+            ty: self.ty.clone(),
+        }
+    }
+
     fn has_statics(&self) -> bool {
         !self.statics.is_empty() || self.methods.iter().any(|method| method.is_static)
     }
@@ -1422,11 +1480,7 @@ impl Checker<'_> {
                 .iter()
                 .map(|&index| &self.impls[index])
                 .filter(|info| info.trait_args.len() == def.params.len() && !info.broken)
-                .map(|info| Head {
-                    vars: info.vars.clone(),
-                    args: info.trait_args.clone(),
-                    ty: info.ty.clone(),
-                })
+                .map(ImplInfo::head)
                 .collect();
             let variance = table.remove(id).expect("each is in the table");
             def.set_shape(TraitShape { heads, variance });
@@ -2404,7 +2458,7 @@ impl Checker<'_> {
                     .iter()
                     .filter(|place| passes(place))
                     .map(|place| all[*place])
-                    .filter(|candidate| member.fits(&self.impls[candidate.index].bounded)),
+                    .filter(|candidate| self.impls[candidate.index].covers(member)),
             );
             let inside: Vec<Candidate> = match member {
                 Ty::Named(named) if matches!(named.def.kind, DefKind::Enum { .. }) => merged(
@@ -5685,12 +5739,8 @@ fn receiver_for_use(info: &ImplInfo, args: &[Ty], variance: &[Variance]) -> Opti
     if args.is_empty() || info.trait_args.len() != args.len() {
         return Some(info.bounded.clone());
     }
-    Head {
-        vars: info.vars.clone(),
-        args: info.trait_args.clone(),
-        ty: info.ty.clone(),
-    }
-    .kept(info.trait_def.as_ref()?.id(), args, variance)
+    info.head()
+        .kept(info.trait_def.as_ref()?.id(), args, variance)
 }
 
 /// The method takes this parameter as an argument, directly or through

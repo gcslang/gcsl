@@ -100,13 +100,20 @@ impl Fitting<'_> {
             bind(pattern, arg, &mut bound);
         }
         let mut types: Vec<_> = bound
-            .into_iter()
-            .zip(&head.bounds)
-            .map(|(ty, default)| ty.unwrap_or_else(|| default.clone()))
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| {
+                ty.clone()
+                    .unwrap_or_else(|| RtType::Param(u32::try_from(i).expect("few parameters")))
+            })
             .collect();
-        for (index, bound) in head.bounds.iter().enumerate() {
-            if !matches!(bound, RtType::Any) {
-                types[index] = self.within_impl_bound(&types[index], &bound.substitute(&types))?;
+        for (index, limit) in head.bounds.iter().enumerate() {
+            if bound[index].is_none() {
+                // The checker stores dependency bounds first. As in
+                // Head::kept, substitute them once, leaving cycles open.
+                types[index] = limit.substitute(&types);
+            } else if !matches!(limit, RtType::Any) {
+                types[index] = self.within_impl_bound(&types[index], &limit.substitute(&types))?;
             }
         }
         let mine: Vec<_> = head

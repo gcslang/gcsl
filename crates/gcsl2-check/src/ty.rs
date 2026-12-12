@@ -307,20 +307,6 @@ pub(crate) struct Head {
 }
 
 impl Head {
-    /// The types this head's type parameters take when the trait is given
-    /// `args`: what a parameter written as an argument is given, and their
-    /// bounds for the rest.
-    pub(crate) fn instance(&self, args: &[Ty]) -> HashMap<DeclId, Ty> {
-        let mut map = HashMap::new();
-        for (pattern, arg) in self.args.iter().zip(args) {
-            bind(pattern, arg, &self.vars, &mut map);
-        }
-        for var in &self.vars {
-            map.entry(var.id.clone()).or_insert_with(|| var.bound());
-        }
-        map
-    }
-
     /// The type this head adds to the meaning of its trait given `args`,
     /// used as `variance` says, if it adds one: the type it is for, with
     /// its type parameters given what `args` says.
@@ -331,13 +317,22 @@ impl Head {
     /// type can be given there. Its bound is not followed, since it can
     /// name this trait, as `T: Add<T, T>` does, whose meaning this is.
     pub(crate) fn kept(&self, owner: &DeclId, args: &[Ty], variance: &[Variance]) -> Option<Ty> {
-        let mut map = self.instance(args);
+        let mut map = HashMap::new();
+        for (pattern, arg) in self.args.iter().zip(args) {
+            bind(pattern, arg, &self.vars, &mut map);
+        }
         // Asking for Source<Any> can keep an impl<T: Int> Source<T>
         // for Box<T>, but only for Box<Int>. Without this restriction a
         // Box<String> could reach a dispatch with no matching method.
         for var in &self.vars {
             let bound = var.bound();
-            let ty = &map[var.id()];
+            let Some(ty) = map.get(var.id()) else {
+                // No argument fixed this parameter. Use its bound with
+                // the other parameters already restricted. Reading a
+                // recursive bound once leaves its own variable open.
+                map.insert(var.id.clone(), bound.substitute(&map));
+                continue;
+            };
             if matches!(bound, Ty::Any) || ty.holds_var() {
                 continue;
             }

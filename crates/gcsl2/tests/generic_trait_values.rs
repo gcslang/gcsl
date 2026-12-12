@@ -118,6 +118,64 @@ let bad = Box<String>{ value = "pkg" }
 }
 
 #[test]
+fn a_receiver_parameter_not_in_the_trait_takes_its_specialized_bound() {
+    for params in ["T, U: T", "U: T, T"] {
+        check(
+            &format!(
+                r#"import "inspect"
+type Source<T> = trait {{ fn first(): T }}
+type Duo<T, U> = distinct {{ left: T; right: U }}
+impl<{params}> Source<T> for Duo<T, U> {{ fn first(): T {{ this.left }} }}
+fn accepts(x: Any, t: Type) {{ x is t }}
+let yes: Source<Int> = Duo<Int, Int>{{ left = 2; right = 3 }}
+let no = Duo<Int, String>{{ left = 2; right = "bad" }}
+[yes.first(), Duo<Int, Int>{{ left = 4; right = 5 }}.first(),
+ Source<Int> == Duo<Int, Int>, accepts(yes, Source<Int>), accepts(no, Source<Int>),
+ inspect.implements(Duo<Int, Int>, Source<Int>), inspect.implements(Duo<Int, String>, Source<Int>)]"#
+            ),
+            "[2, 4, true, true, false, true, false]",
+        );
+    }
+}
+
+#[test]
+fn an_unsatisfied_dependent_bound_cannot_supply_a_method() {
+    for body in [
+        "bad.first()",
+        "let source: Source<Int> = bad\nsource.first()",
+    ] {
+        let mut sources = SourceMap::new();
+        let text = format!(
+            r#"type Source<T> = trait {{ fn first(): T }}
+type Duo<T, U> = distinct {{ left: T; right: U }}
+impl<T, U: T> Source<T> for Duo<T, U> {{ fn first(): T {{ this.right }} }}
+let bad = Duo<Int, String>{{ left = 2; right = "bad" }}
+{body}"#
+        );
+        let result = run(&mut sources, "test.gcsl", &text);
+        assert!(result.value.is_none(), "{text}");
+        assert!(result.diagnostics.iter().any(|d| d.is_error()), "{text}");
+    }
+}
+
+#[test]
+fn a_bound_chain_starts_with_the_restricted_argument_in_any_order() {
+    check(
+        r#"import "inspect"
+type Source<T> = trait { fn first(): T }
+type Trio<T, U, V> = distinct { a: T; b: U; c: V }
+impl<V: List<U>, U: T, T: Int> Source<T> for Trio<T, U, V> { fn first(): T { this.a } }
+fn accepts(x: Any, t: Type) { x is t }
+let ok: Source<Any> = Trio<Int, Int, List<Int>>{ a = 1; b = 2; c = [3] }
+let bad = Trio<Int, Int, List<String>>{ a = 1; b = 2; c = ["x"] }
+[inspect.implements(Trio<Int, Int, List<Int>>, Source<Any>),
+ inspect.implements(Trio<Int, Int, List<String>>, Source<Any>),
+ accepts(ok, Source<Any>), accepts(bad, Source<Any>), ok.first()]"#,
+        "[true, false, true, false, 1]",
+    );
+}
+
+#[test]
 fn argument_errors_remain_checker_errors() {
     for text in [
         "Source<Missing>",

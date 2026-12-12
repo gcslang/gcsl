@@ -451,6 +451,11 @@ Each type parameter of an `impl` must be fixed by the type it's for, or by
 an argument that a use chooses. `impl<T> Source<T> for Counter` is an
 error: nothing says what `T` is.
 
+An `impl` can use one parameter to bound another. For example, in
+`impl<T, U: T> Source<T> for Duo<T, U>`, a `Source<Int>` accepts
+`Duo<Int, Int>` and excludes `Duo<Int, String>`. The second type must fit
+inside `Int` whichever parameter the `impl` declares first.
+
 In a direct method call, GCSL 2 can infer an `impl`'s type parameters from
 the arguments you pass. In `[1, 2].add(["x", true])`, the first list
 gives `1 | 2` and the second gives `"x" | true`. The result has type
