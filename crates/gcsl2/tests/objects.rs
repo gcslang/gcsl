@@ -328,6 +328,52 @@ V{ \"a\" } == V{ \"a\" }"
 /// A field can be optional: an object fits whether or not it has it, and
 /// reading it gives an optional value.
 #[test]
+fn a_parameter_keeps_the_callers_choice_of_record_projection() {
+    values(&[
+        (
+            r#"type B = { tag: "b"; n: Float; flag?: Bool }
+type A = { tag: String; n: Int; flag?: Bool }
+fn f(x: B | A) { x.n }
+let x: B | A = { tag = "a"; n = 1 }
+[x.n, f({ tag = "a"; n = 1 }), f(x), f({ tag = "a"; n = 2; flag = true }), f({ tag = "b"; n = 3 })]"#,
+            "[1, 1, 1, 2, 3.0]",
+        ),
+        (
+            r#"type B = { tag: "b"; n: Float; [String]: Bool }
+type A = { tag: "a"; n: Int; [String]: Bool }
+fn f(x: B | A) { x.n }
+fn pass(x: A) { f(x) }
+[pass({ tag = "a"; n = 1; extra = false }), f({ tag = "b"; n = 2; extra = true })]"#,
+            "[1, 2.0]",
+        ),
+        (
+            r#"type B = { tag: "b"; n: Float; flag?: Bool }
+type A = { tag: "a"; n: Int; flag?: Bool }
+fn f(x: List<B | A>) { x[0].n }
+fn read(x: { item: B | A }) { x.item.n }
+[f([{ tag = "a"; n = 1 }]), read({item = { tag = "a"; n = 2 }})]"#,
+            "[1, 2]",
+        ),
+        (
+            r#"type B = { tag: "b"; n: Float; flag?: Bool }
+type A = { tag: "a"; n: Int; flag?: Bool }
+fn f(x: B | A) { x.n }
+fn caller(g: ({ tag: "b"; n: Int }): Int | Float) { g({ tag = "b"; n = 4 }) }
+caller(f)"#,
+            "4.0",
+        ),
+        (
+            r#"type B = { tag: "b"; n: Float; flag?: Bool }
+type A = { tag: "a"; n: Int; flag?: Bool }
+fn f(x: B | A) { x.n }
+fn tag(): "a" { abort "unused tag" }
+f({ tag = tag(); n = 7; flag = abort "unused flag" })"#,
+            "7",
+        ),
+    ]);
+}
+
+#[test]
 fn optional_fields() {
     values(&[
         (

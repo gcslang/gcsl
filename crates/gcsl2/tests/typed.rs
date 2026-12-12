@@ -950,6 +950,28 @@ fn a_host_can_call_a_callable_with_arguments_including_rest_arguments() {
 }
 
 #[test]
+fn a_host_call_still_converts_an_unprojected_record_argument() {
+    let program = program(load(
+        Bindings::new(),
+        r#"type B = { tag: "b"; n: Float; flag?: Bool }
+type A = { tag: "a"; n: Int; flag?: Bool }
+fn read(x: B | A) { x.n }
+read"#,
+    ));
+    let handle = drive(program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::Callable(callable)) = handle.view() else {
+        panic!("expected a callable")
+    };
+    let input = Value::object([("tag", Value::from("b")), ("n", Value::from(2))]);
+    let result = drive(program.test_request(Want::Call {
+        callable,
+        args: vec![program.handle(input).unwrap()],
+    }))
+    .unwrap();
+    assert_eq!(show(&result), "2.0");
+}
+
+#[test]
 fn a_host_calls_a_callable_with_its_arguments_converted_as_gcsl_would() {
     // As `both(1, [2], { x = 3; y = 4 })` would: integers to floats, and
     // the object to the one field its parameter has.

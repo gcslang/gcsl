@@ -928,6 +928,7 @@ pub(super) fn converts_to_tuple(program: &Program, coercion: &Coercion, value: &
                 .iter()
                 .any(|member| visit(program, member, value, follow)),
             Coercion::Plain(Some(inner)) => visit(program, inner, value.plain_ref(), follow),
+            Coercion::Projected { plan, .. } => visit(program, plan, value, follow),
             Coercion::Recursive(index) if follow => {
                 visit(program, program.coercion(*index), value, false)
             }

@@ -161,8 +161,17 @@ let points: List<{ x: Float }> = [{ x = 1; label = "a" }, { x = 2.5 }]
 points    # [{ x = 1.0 }, { x = 2.5 }]
 ```
 
-An object given a union of object types takes the fields of the member it
-has the most fields of.
+An object given a union of object types takes the fields of the matching
+member with the most required fields. When a field's type rules out a
+member, passing the object to a function keeps that choice. Here the tag
+rules out `Ratio`, so the count stays an integer.
+
+```gcsl
+type Ratio = { tag: "ratio"; n: Float; label?: String }
+type Count = { tag: "count"; n: Int; label?: String }
+fn amount(x: Ratio | Count) { x.n }
+amount({ tag = "count"; n = 2 })    # 2
+```
 
 ### Optional fields
 

@@ -166,7 +166,7 @@ whether the callable takes an `Int` and gives a `String`. A field holding a
 *type* can still be tested against `Type<(Int): String>`, because a type
 value includes the signature.
 
-A generic test may first encounter a callable type when the function runs.
+A generic test can first encounter a callable type when the function runs.
 In that case, the test checks the signature the callable has kept, without
 calling it. If that signature cannot establish the requested types, the
 test gives `false`. For example, a generic function can share one body

@@ -791,6 +791,7 @@ impl Checker<'_> {
             Ty::Union(_) => {
                 let members = target.members();
                 let inputs = source.members();
+                let remember = strip && objects::has_open_alternatives(&members);
                 let distinguish =
                     strip && !plans.through_bound && objects::distinguish_inputs(&inputs, &members);
                 let members = list_choices(&members, Some(&inputs));
@@ -850,7 +851,7 @@ impl Checker<'_> {
                     }
                 }
                 let fallback = union_plan(&members, coercions);
-                if distinguish {
+                let plan = if distinguish {
                     let choices = inputs
                         .iter()
                         .map(|input| {
@@ -869,28 +870,50 @@ impl Checker<'_> {
                     })
                 } else {
                     fallback
-                }
+                }?;
+                Some(if remember {
+                    self.projected(target.unfold(), plan)
+                } else {
+                    plan
+                })
             }
             _ => None,
         }
     }
 
-    /// The place in the program's table of the conversion to `ty`, an alias
-    /// that refers to itself, whose conversion does too, putting it there
-    /// if it is not yet.
-    pub(crate) fn recursive_coercion(&mut self, ty: &Ty) -> u32 {
-        if let Some(index) = self.recursive_coercions.iter().position(|made| made == ty) {
+    /// Optional fields and typed rests can leave two different projections
+    /// with the same required keys. The caller has checked the entire row,
+    /// often including a literal tag. Keep that choice when the body sees
+    /// only the keys. No field is read to decide whether to reuse it.
+    fn projected(&mut self, ty: &Ty, plan: Coercion) -> Coercion {
+        match self.rt_type(ty, &HashMap::new()) {
+            Some(target) => Coercion::Projected {
+                index: self.conversion_index(ty),
+                target: Arc::new(target),
+                plan: Arc::new(plan),
+            },
+            None => plan,
+        }
+    }
+
+    /// One table position per destination, shared across linked fragments.
+    /// A recursive alias keeps its plan here. A union uses the index alone
+    /// to recognize an earlier projection, with the plan at each use.
+    pub(crate) fn conversion_index(&mut self, ty: &Ty) -> u32 {
+        if let Some(index) = self.conversion_types.iter().position(|made| made == ty) {
             return u32::try_from(index).expect("the builder reserved this conversion");
         }
         let index = self.builder.reserve_coercion();
-        debug_assert_eq!(index as usize, self.recursive_coercions.len());
-        self.recursive_coercions.push(ty.clone());
-        let Ty::Named(named) = ty else {
-            unreachable!("a conversion that refers to itself is to a declared type")
-        };
-        let payload = named.payload().clone();
-        if let Some(coercion) = self.full_coercion(&payload) {
-            self.builder.set_coercion(index, coercion);
+        debug_assert_eq!(index as usize, self.conversion_types.len());
+        self.conversion_types.push(ty.clone());
+        match ty {
+            Ty::Union(_) => {}
+            Ty::Named(named) => {
+                if let Some(coercion) = self.full_coercion(named.payload()) {
+                    self.builder.set_coercion(index, coercion);
+                }
+            }
+            _ => unreachable!("only recursive aliases and projected unions use the table"),
         }
         index
     }
@@ -955,7 +978,7 @@ impl Checker<'_> {
             // A type that refers to itself has a conversion that refers to
             // itself, through the program's table.
             Ty::Named(named) if named.def.is_alias() && named.def.is_recursive() => {
-                Some(Coercion::Recursive(self.recursive_coercion(ty)))
+                Some(Coercion::Recursive(self.conversion_index(ty)))
             }
             Ty::Named(named) if named.def.is_alias() => {
                 return self.full_plan(named.payload(), aliases);
@@ -1029,6 +1052,7 @@ impl Checker<'_> {
                 } else {
                     projection_members(members)
                 };
+                let remember = objects::has_open_alternatives(&members);
                 let members = list_choices(&members, None);
                 let members = objects::group(&members, None);
                 // Only a float conversion cares about integer alternatives.
@@ -1042,8 +1066,14 @@ impl Checker<'_> {
                     }
                     coercions.extend(self.full_plan(member, aliases).map(Arc::unwrap_or_clone));
                 }
-                let plan =
-                    union_plan(&members, coercions).map(|plan| Arc::new(preserve_marks(ty, plan)));
+                let plan = union_plan(&members, coercions).map(|plan| {
+                    let plan = if remember {
+                        self.projected(ty, plan)
+                    } else {
+                        plan
+                    };
+                    Arc::new(preserve_marks(ty, plan))
+                });
                 if let Some(key) = group {
                     aliases.groups.insert(key, plan.clone());
                 }

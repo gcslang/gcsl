@@ -30,6 +30,23 @@ fn closed(ty: &Ty) -> Option<&ObjectTy> {
     target_row(ty).filter(|row| row.rests().is_empty())
 }
 
+/// Closed alternatives are already grouped by their keys. Optional
+/// fields and typed rests require preserving the original choice.
+pub(super) fn has_open_alternatives(members: &[Ty]) -> bool {
+    let mut open = false;
+    let mut rows = 0;
+    for member in members {
+        if let Some(row) = target_row(member) {
+            rows += 1;
+            open |= !row.rests().is_empty();
+            if open && rows >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn keys(row: &ObjectTy) -> Option<Vec<Key<'_>>> {
     let mut keys: Vec<_> = row
         .fields()

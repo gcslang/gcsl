@@ -1949,9 +1949,8 @@ struct Tables {
     /// a program that links the part puts in its own: see
     /// [`gcsl2_runtime::ir::Fragment::retabled`].
     types: Vec<Arc<ty::TypeDef>>,
-    /// The type, an alias that refers to itself, that the conversion at
-    /// each place of its part's own table converts to, which a program
-    /// that links the part puts in its own.
+    /// The recursive alias or projected union at each place of the part's
+    /// conversion table, which a program that links the part puts in its own.
     coercions: Vec<Ty>,
     /// Where the `extern fn` of the operation at each place of its part's
     /// own table is written, by which a program that links the part finds
@@ -1980,7 +1979,7 @@ impl Checker<'_> {
     fn take_tables(&mut self, part: Option<&gcsl2_runtime::ir::Part>) -> Option<Box<Tables>> {
         let part = part.filter(|part| part.uses_tables())?;
         let types = std::mem::take(&mut self.rt_decls);
-        let coercions = std::mem::take(&mut self.recursive_coercions);
+        let coercions = std::mem::take(&mut self.conversion_types);
         let operations = self.take_operation_places();
         debug_assert_eq!(part.table_sizes(), (types.len(), coercions.len()));
         debug_assert_eq!(part.operations().len(), operations.len());
@@ -2184,7 +2183,7 @@ impl Checker<'_> {
         let coercions: Vec<u32> = tables
             .coercions
             .iter()
-            .map(|ty| self.recursive_coercion(ty))
+            .map(|ty| self.conversion_index(ty))
             .collect();
         let operations: Vec<u32> = tables
             .operations
@@ -2388,7 +2387,7 @@ impl Checker<'_> {
             type_defs: ty::Meanings::default(),
             declared_at: layered::Layered::default(),
             implicit_members: layered::Layered::default(),
-            recursive_coercions: Vec::new(),
+            conversion_types: Vec::new(),
             operations: Vec::new(),
             extern_uses: Vec::new(),
             prechecked: Vec::new(),
@@ -2510,7 +2509,7 @@ impl Checker<'_> {
                 && self.overloads.is_empty()
                 && self.throughs.is_empty()
                 && self.open_types.is_empty()
-                && self.recursive_coercions.is_empty()
+                && self.conversion_types.is_empty()
                 && self.excused.is_empty()
                 && self.reported_clashes.is_empty()
                 && self.throwing.len() == 1
@@ -2653,7 +2652,7 @@ impl Checker<'_> {
             type_defs: ty::Meanings::default(),
             declared_at: layered::Layered::over(declared.declared_at.clone()),
             implicit_members: layered::Layered::over(declared.implicit_members.clone()),
-            recursive_coercions: Vec::new(),
+            conversion_types: Vec::new(),
             operations: Vec::new(),
             // What declaring found is the program's, not a definition's.
             extern_uses: declared
@@ -3055,9 +3054,9 @@ pub(crate) struct Checker<'a> {
     /// The members of implicit enums, by their identities, which are their
     /// enums' and their names: see [`Checker::implicit_member`].
     implicit_members: layered::Layered<ty::DeclId, std::sync::Arc<ty::TypeDef>>,
-    /// The type converted to at each position in the program's table of
-    /// recursive conversions.
-    recursive_coercions: Vec<Ty>,
+    /// The recursive alias or projected union at each position in the
+    /// program's conversion table.
+    conversion_types: Vec<Ty>,
     /// The operation of each `extern fn` this computation put in the
     /// program's table, by where the `extern fn` is written: see
     /// [`operation`].

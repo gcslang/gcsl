@@ -528,7 +528,7 @@ impl Checker<'_> {
         let excused = std::mem::take(&mut self.excused);
         let next_call = self.next_call;
         let types = self.rt_decls.len();
-        let coercions = self.recursive_coercions.len();
+        let coercions = self.conversion_types.len();
         let operations = self.operations.len();
         let trial = self.checkpoint();
         let ty = self.unevaluated_type(operand);
@@ -542,7 +542,7 @@ impl Checker<'_> {
         for def in self.rt_decls.drain(types..) {
             self.rt_defs.forget(def.id());
         }
-        self.recursive_coercions.truncate(coercions);
+        self.conversion_types.truncate(coercions);
         self.operations.truncate(operations);
         self.builder
             .restore_declaration_tables(types, coercions, operations);

@@ -524,6 +524,24 @@ fn unordered_sharing_uses_the_binding_depth_even_after_deeper_evaluation() {
 }
 
 #[test]
+fn a_record_projection_uses_the_same_union_across_linked_fragments() {
+    let text = r#"type B = { tag: "b"; n: Float; flag?: Bool }
+type A = { tag: "a"; n: Int; flag?: Bool }
+fn read(x: B | A) { x.n }
+fn choose(): Int | Float { read({ tag = "a"; n = 3 }) }
+choose"#;
+    let loaded = loaded_identity(text);
+    let direct = program_of(text, 5, true);
+    assert_eq!(
+        loaded,
+        definition(&mut CodeIdentities::new(direct), "choose")
+    );
+    let p = load_values(&format!("{text}()"), Bindings::new());
+    let result = request(&p, Want::Complete(p.root()));
+    assert!(matches!(result.view(), Some(View::Int(_))));
+}
+
+#[test]
 fn a_projection_selected_by_source_shape_has_a_stable_identity() {
     let text = "fn choose(x: { a: Int } | { a: String; b: Int }): { a: Int } | { b: Float } { x }
 choose";
