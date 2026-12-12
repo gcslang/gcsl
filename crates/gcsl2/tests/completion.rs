@@ -1521,6 +1521,27 @@ fn wide_this_keeps_each_methods_fields_and_hidden_methods() {
 }
 
 #[test]
+fn matching_wide_receivers_keep_their_own_symbols_and_changed_types() {
+    let fields = (0..96).map(|i| format!("v{i} = {i}\n")).collect::<String>();
+    let changed = fields.replace("v59 = 59", "v59 = \"new\"");
+    let asked = one(&format!(
+        "left = {{ {fields}fn read() {{ this.v59 }} }}\n\
+         right = {{ {changed}fn read() {{ this.‸v59 }} }}"
+    ));
+    let found = asked.completions();
+    let source = asked.sources.file(asked.file).text();
+    for (name, ty) in [("v0", "Int"), ("v59", "String"), ("v95", "Int")] {
+        let field = named(&found, name);
+        assert_eq!(field.ty.as_ref().unwrap().widened.as_ref(), ty);
+        let declared = asked.analysis.symbol(field.symbol.unwrap()).declared[0];
+        assert_eq!(
+            usize::from(declared.range.start()),
+            source.rfind(&format!("{name} =")).unwrap()
+        );
+    }
+}
+
+#[test]
 fn optional_records_keep_the_first_listing_per_object_and_join_across_objects() {
     let fields = (0..48).map(|i| format!("v{i}?: Int; ")).collect::<String>();
     let found = one(&format!(

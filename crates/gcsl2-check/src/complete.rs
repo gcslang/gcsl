@@ -167,7 +167,7 @@ impl Checker<'_> {
         match known {
             Some(members) => members,
             None => {
-                let members: Arc<[MemberFact]> = self.members_of(ty, span).into();
+                let members: Arc<[MemberFact]> = self.members_of(ty, span, 0).into();
                 if let (Some(key), Some(recorder)) = (key, self.recorder.as_deref_mut()) {
                     recorder.members.insert(key, (ty.clone(), members.clone()));
                 }
@@ -188,12 +188,41 @@ impl Checker<'_> {
         {
             return groups.clone();
         }
+        // Skip whole groups of plain fields when their types and source
+        // locations are unchanged. Both objects stay alive for the identity
+        // comparison. A field that can hide a method must be checked again
+        // against the entire new receiver, even if its own type is unchanged.
+        let mut groups = Vec::new();
+        if let Some((file, known, saved)) = previous
+            && *file == self.file
+        {
+            let facts = saved.iter().flat_map(|group| group.iter());
+            let unchanged = known
+                .fields()
+                .iter()
+                .zip(fields.fields())
+                .zip(facts)
+                .take_while(|(((prior, before), (name, ty)), fact)| {
+                    name == prior
+                        && *name == fact.name
+                        && fact.role == Role::Field
+                        && !self.methods.contains_key(name)
+                        && memo_key(before).is_some_and(|key| Some(key) == memo_key(ty))
+                        && fields
+                            .field_origins(name)
+                            .map(AsRef::as_ref)
+                            .unwrap_or_default()
+                            == fact.symbols
+                })
+                .count();
+            groups.extend_from_slice(&saved[..unchanged / GROUP]);
+        }
         let mut members = self
-            .members_of(&Ty::Object(fields.clone()), span)
+            .members_of(&Ty::Object(fields.clone()), span, groups.len() * GROUP)
             .into_iter();
         let recorder = self.recorder.as_deref_mut().expect("recording a receiver");
         let previous = recorder.last_this.as_ref().map(|(_, _, groups)| groups);
-        let mut groups = Vec::with_capacity(members.len().div_ceil(GROUP));
+        groups.reserve(members.len().div_ceil(GROUP));
         while members.len() > 0 {
             let count = members.len().min(GROUP);
             if let Some(known) = previous.and_then(|groups_| groups_.get(groups.len()))
@@ -350,7 +379,8 @@ impl Checker<'_> {
     /// [`member_kind`](Self::member_kind) finds each: its fields, in the
     /// order its type lists them, then its `static fn`s, if it is a type,
     /// the members of its trait, and its methods, by name.
-    pub(crate) fn members_of(&mut self, ty: &Ty, span: Span) -> Vec<MemberFact> {
+    /// For a single object the first `shared` fields may already be recorded.
+    fn members_of(&mut self, ty: &Ty, span: Span, shared: usize) -> Vec<MemberFact> {
         let receiver = MethodReceiver::new(ty);
         let mut found: Vec<MemberFact> = Vec::new();
         // Fields: those of its object types, which a read finds when its
@@ -368,11 +398,15 @@ impl Checker<'_> {
             .map(|recorder| std::mem::take(&mut recorder.texts))
             .unwrap_or_default();
         // Yield names in the original order. Only membership is indexed.
-        for (name, listed) in members.iter().flat_map(|member| match member {
-            Ty::Object(object) => object.fields(),
-            _ => &[],
-        }) {
-            if !field_names.insert(&**name) {
+        for (index, (name, listed)) in members
+            .iter()
+            .flat_map(|member| match member {
+                Ty::Object(object) => object.fields(),
+                _ => &[],
+            })
+            .enumerate()
+        {
+            if !field_names.insert(&**name) || index < shared {
                 continue;
             }
             // A single record with no method of this name already
