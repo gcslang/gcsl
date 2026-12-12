@@ -1,5 +1,9 @@
 //! Quick fixes from the latest checker result.
 
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
 use gcsl2::Files;
 use lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, DocumentChanges, OneOf,
@@ -24,6 +28,7 @@ pub(crate) fn quick_fixes(
     }
 
     let mut actions = Vec::new();
+    let mut disk_checks = HashMap::new();
     for report in reports
         .get(params.text_document.uri.as_str())
         .into_iter()
@@ -33,7 +38,9 @@ pub(crate) fn quick_fixes(
             continue;
         }
         for fix in &report.fixes {
-            let Some(edit) = workspace_edit(fix, documents, disk, versioned_edits) else {
+            let Some(edit) =
+                workspace_edit(fix, documents, disk, versioned_edits, &mut disk_checks)
+            else {
                 continue;
             };
             actions.push(CodeActionOrCommand::CodeAction(CodeAction {
@@ -62,20 +69,31 @@ fn intersects(a: Range, b: Range) -> bool {
     }
 }
 
-fn workspace_edit(
-    fix: &Fix,
+// A request can cover thousands of diagnostics in one closed file. Read
+// it once per checked source, including on a mismatch. Independent programs
+// may have checked different text at the same path. The reports keep each
+// source Arc alive for the entire request.
+type DiskChecks<'a> = HashMap<(&'a Path, *const str), bool>;
+
+fn workspace_edit<'a>(
+    fix: &'a Fix,
     documents: &Documents,
     disk: &dyn Files,
     versioned: bool,
+    disk_checks: &mut DiskChecks<'a>,
 ) -> Option<WorkspaceEdit> {
     let mut versions = Vec::with_capacity(fix.files.len());
     for file in &fix.files {
         match documents.get(&file.path) {
             Some(document) if document.text == file.text => versions.push(Some(document.version)),
-            None if disk
-                .read_file(&file.path)
-                .is_ok_and(|text| text == file.text.as_ref()) =>
-            {
+            None => {
+                let key = (file.path.as_path(), Arc::as_ptr(&file.text));
+                if !*disk_checks.entry(key).or_insert_with(|| {
+                    disk.read_file(&file.path)
+                        .is_ok_and(|text| text == file.text.as_ref())
+                }) {
+                    return None;
+                }
                 versions.push(None);
             }
             _ => return None,

@@ -36,6 +36,59 @@ impl Files for SlowDisk {
 }
 
 #[test]
+fn a_quick_fix_request_rechecks_each_closed_source_once_even_on_mismatch() {
+    use crate::analysis::{Fix, FixFile, Report};
+
+    let (reading, reads) = bounded(32);
+    let (release, resume) = bounded(0);
+    drop(release);
+    let path = "/m/other.gcsl";
+    let uri = "file:///m/other.gcsl";
+    let disk = SlowDisk {
+        files: MemoryHost::new().with_file(path, "value = 1"),
+        reading,
+        resume,
+    };
+    let current: Arc<str> = "value = 1".into();
+    let stale: Arc<str> = "value = 2".into();
+    let fixes = (0..12)
+        .map(|i| Fix {
+            title: format!("fix {i}"),
+            preferred: true,
+            files: vec![FixFile {
+                uri: uri.parse().unwrap(),
+                path: path.into(),
+                text: if i % 2 == 0 {
+                    current.clone()
+                } else {
+                    stale.clone()
+                },
+                edits: vec![lsp_types::TextEdit::default()],
+            }],
+        })
+        .collect();
+    let reports = Reports::from([(
+        uri.into(),
+        vec![Report {
+            diagnostic: lsp_types::Diagnostic::default(),
+            fixes,
+        }],
+    )]);
+    for versioned in [false, true] {
+        let params = serde_json::from_value(json!({
+            "textDocument": {"uri":uri},
+            "range": {"start":{"line":0,"character":0},"end":{"line":0,"character":1}},
+            "context": {"diagnostics":[]}
+        }))
+        .unwrap();
+        let actions =
+            actions::quick_fixes(&reports, &Documents::default(), &disk, versioned, params);
+        assert_eq!(actions.len(), 6);
+        assert_eq!(reads.try_iter().count(), 2);
+    }
+}
+
+#[test]
 fn cancel_active_and_queued_requests_while_the_worker_is_blocked() {
     let (server, client) = Connection::memory();
     let (reading, started) = bounded(1);
