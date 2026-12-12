@@ -439,6 +439,20 @@ for i in 3..203 {
 }
 
 #[test]
+fn repeated_short_views_follow_an_advancing_iterator_without_forcing_its_tail() {
+    let text = numbers(401)
+        + "
+let ys = xs.filter(x => if x == 400 { throw \"past the prefix\" } else { x % 2 == 0 })
+let mut sum = 0
+for i in ys {
+    sum += ys.take(1)[0] + (ys.get(1) ?? -1) + i
+    if i == 398 { break }
+}
+[sum, ys[0..2]]";
+    assert_eq!(counted(&text), ("[40200, [0, 2]]".into(), 399));
+}
+
+#[test]
 fn seeking_near_the_end_checks_the_reached_length_and_propagates_failures() {
     let text = "let ys = (0..129).filter(x => x % 2 == 0)\n";
     assert_eq!(

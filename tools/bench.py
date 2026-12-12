@@ -55,6 +55,10 @@ def collections(n):
     yield "get", even + f"for i in 0..{n} {{ sum += xs.get(i) ?? -1 }}\nsum", total
     yield "slice", even + f"for i in 0..{n} {{ sum += xs[i..=i][0] }}\nsum", total
     yield "iterate", even + "for x in xs { sum += x }\nsum", total
+    # Sequential reads extend the reached prefix. A short slice mustn't
+    # rescan it just to check if the list's length is now known.
+    head = f"for x in xs {{ sum += x + xs.take(1)[0]; if x == {2*(n-1)} {{ break }} }}\nsum"
+    yield "iterate-head", even + head, total
 
 
 def run(path, binaries, repeat, expected):

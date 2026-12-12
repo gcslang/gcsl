@@ -13,16 +13,21 @@ use super::{Cursor, Lazy, List, ListData};
 
 const STRIDE: usize = 32;
 
-/// Entry `i` is the cursor `(i + 1) * STRIDE` items into the rest.
-/// The list's own known prefix is already directly addressable.
 #[derive(Default, Debug)]
-pub(super) struct Index(Mutex<Vec<(Weak<ListData>, usize)>>);
+pub(super) struct Index {
+    /// Entry `i` is the cursor `(i + 1) * STRIDE` items into the rest.
+    /// The list's own known prefix is already directly addressable.
+    entries: Mutex<Vec<(Weak<ListData>, usize)>>,
+    /// The last part at which a reader found an uncomputed rest. A
+    /// sequential reader can advance far beyond all indexed positions.
+    pending: Mutex<Weak<ListData>>,
+}
 
 impl Index {
     /// Hold the lock only to read or publish a position. Other requests
     /// may reach the same position concurrently, through the same cells.
     fn start(&self, list: &List, prefix: usize, target: usize) -> Cursor {
-        let entries = self.0.lock().expect("a list index is never poisoned");
+        let entries = self.entries.lock().expect("a list index is never poisoned");
         let n = ((target - prefix) / STRIDE).min(entries.len());
         if n != 0 {
             let (part, at) = &entries[n - 1];
@@ -42,22 +47,46 @@ impl Index {
     }
 
     fn remember(&self, prefix: usize, cursor: &Cursor) {
-        let mut entries = self.0.lock().expect("a list index is never poisoned");
+        let mut entries = self.entries.lock().expect("a list index is never poisoned");
         if (cursor.position - prefix) / STRIDE == entries.len() + 1 {
             entries.push((Arc::downgrade(&cursor.part.0), cursor.at));
         }
     }
 
+    fn stopped_at(&self, part: &List) {
+        *self.pending.lock().expect("a list index is never poisoned") = Arc::downgrade(&part.0);
+    }
+
     /// A slice or skip first checks whether it can use a flat view.
-    /// Prove the list unfinished from the last checkpoint without
-    /// walking the reached prefix all over again.
-    pub(super) fn unfinished(&self, list: &List) -> bool {
-        let mut cursor = self.start(list, list.known_len(), usize::MAX);
-        cursor.reach(usize::MAX).is_err()
+    /// Resume that check where it last stopped. A concurrent reader may
+    /// have moved the checkpoint since then. Each rest is immutable once
+    /// computed, so even an older checkpoint gives the same answer.
+    pub(super) fn unfinished(&self) -> bool {
+        let pending = self
+            .pending
+            .lock()
+            .expect("a list index is never poisoned")
+            .upgrade();
+        let Some(part) = pending else { return false };
+        let mut cursor = Cursor::new(&List(part));
+        if cursor.reach(usize::MAX).is_ok() {
+            return false;
+        }
+        self.stopped_at(&cursor.part);
+        true
     }
 }
 
 impl List {
+    /// Short chains need no index and no extra allocation.
+    pub(super) fn stopped_after(&self, parts: usize, last: &List) {
+        if parts >= STRIDE
+            && let Some(rest) = &self.0.rest
+        {
+            rest.index.get_or_init(Box::default).stopped_at(last);
+        }
+    }
+
     /// A cursor positioned at or before `target`, ready to reach it.
     /// Advance the shared index in whole strides, stopping early at the
     /// end or where a rest still needs computing. A request for the end
@@ -76,6 +105,13 @@ impl List {
         let index = rest.index.get_or_init(Box::default);
         let mut cursor = index.start(self, prefix, target);
         while target - cursor.position >= STRIDE {
+            // A large flat tail can already address the target directly.
+            // Don't fill the index with positions in that same block.
+            if cursor.part.rest().is_none()
+                || target - cursor.position < cursor.part.known_len() - cursor.at
+            {
+                break;
+            }
             if !matches!(cursor.reach(cursor.position + STRIDE), Ok(true)) {
                 break;
             }
@@ -123,6 +159,42 @@ mod tests {
             );
         }
         list
+    }
+
+    #[test]
+    fn a_flat_tail_needs_only_one_checkpoint_even_for_out_of_range_seeks() {
+        let items = (0..4096)
+            .map(|i| Lazy::done(Value::from(i)))
+            .collect::<Vec<_>>();
+        let list = List::with_rest(Vec::new(), Some(Lazy::done(Value::List(List::new(items)))));
+        assert_eq!(list.get(3891).unwrap().to_string(), "3891");
+        assert!(list.get(4096).is_none());
+        let index = list.0.rest.as_ref().unwrap().index.get().unwrap();
+        assert_eq!(index.entries.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pending_length_checkpoints_follow_the_reached_prefix_without_owning_it() {
+        let first = Lazy::entry();
+        let second = Lazy::entry();
+        let list = partial(first.clone());
+        assert_eq!(list.len(), None);
+        let index = list.0.rest.as_ref().unwrap().index.get().unwrap();
+        assert!(index.entries.lock().unwrap().is_empty());
+        let part = index.pending.lock().unwrap().clone();
+        assert!(List(part.upgrade().unwrap()).rest().unwrap().same(&first));
+        *first.lock() = State::running(place(1), RunId::new());
+        first.fill(Value::List(partial(second.clone())));
+        assert_eq!(list.len(), None);
+        let later = index.pending.lock().unwrap().clone();
+        assert!(List(later.upgrade().unwrap()).rest().unwrap().same(&second));
+        *second.lock() = State::running(place(2), RunId::new());
+        second.fill(Value::List(List::new(Vec::new())));
+        assert_eq!(list.len(), Some(2048));
+        drop(first);
+        drop(list);
+        assert!(part.upgrade().is_none());
+        assert!(later.upgrade().is_none());
     }
 
     #[test]
@@ -181,9 +253,9 @@ mod tests {
         let rest = list.0.rest.as_ref().unwrap();
         assert!(rest.whole.get().is_none());
         let index = rest.index.get().unwrap();
-        assert_eq!(index.0.lock().unwrap().len(), (511 - 1) / STRIDE);
+        assert_eq!(index.entries.lock().unwrap().len(), (511 - 1) / STRIDE);
         assert_eq!(index.start(&list, 1, 510).position(), 1 + 15 * STRIDE);
-        let first = index.0.lock().unwrap()[0].0.clone();
+        let first = index.entries.lock().unwrap()[0].0.clone();
         drop(list);
         assert!(first.upgrade().is_none());
     }
