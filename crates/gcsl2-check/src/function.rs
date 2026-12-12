@@ -831,6 +831,13 @@ impl Checker<'_> {
             self.note_binding(binding, false);
             let at = self.span(def.syntax());
             self.def_at.insert(at, DefId(self.defs.len()));
+            if let Some(type_binding) = type_binding
+                && let Some(crate::named::TypeBinding::Decl(ty)) =
+                    &self.scopes.bindings[type_binding.0].ty_binding
+                && form == DefForm::Function
+            {
+                ty.constructor.get_or_init(|| at);
+            }
             let provider = def
                 .extern_token()
                 .map(|_| self.extern_provider(def.extern_provider()));

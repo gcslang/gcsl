@@ -251,6 +251,9 @@ pub struct TypeDef {
     /// The checker can ask for a field's widened type while it is still
     /// declaring the other types of the block.
     recursion_checked: AtomicBool,
+    /// The attached function, even when this declaration outlives the
+    /// scope in which the checker could resolve its definition.
+    pub(crate) constructor: OnceLock<Span>,
 }
 
 /// How a trait's members use one of its type parameters: whether they
@@ -493,6 +496,7 @@ impl TypeDef {
             shape: Mutex::new(None),
             recursive: AtomicBool::new(false),
             recursion_checked: AtomicBool::new(false),
+            constructor: OnceLock::new(),
         }
     }
 
