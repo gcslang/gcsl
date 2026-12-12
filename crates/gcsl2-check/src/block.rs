@@ -3185,8 +3185,7 @@ impl Checker<'_> {
         let mut meant = Vec::new();
         match &found[..] {
             [] => {
-                let names: Vec<String> = self.scopes.names().map(str::to_owned).collect();
-                if let Some(similar) = similar(name, names.iter().map(String::as_str)) {
+                if let Some(similar) = similar(name, self.scopes.names()) {
                     diagnostic = diagnostic.with_possible_suggestion(
                         format!("a binding with a similar name exists: {}", quoted(similar)),
                         span,
