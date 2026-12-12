@@ -109,6 +109,7 @@ python3 tools/bench.py target/release/gcsl2
 python3 tools/bench.py --suite unions target/release/gcsl2
 python3 tools/bench.py --suite effects target/release/gcsl2
 python3 tools/bench.py --suite definitions target/release/gcsl2
+python3 tools/bench.py --suite strings target/release/gcsl2
 RUSTFLAGS="--cfg gcsl2_uncounted" cargo build --release --locked -p gcsl2 --examples
 target/release/examples/scale gen "$PWD/target/m1000" 1000
 target/release/examples/session "$PWD/target/m1000" 1 10
@@ -127,6 +128,8 @@ and check their results. The default suites cover records and lists.
 The unions suite includes records that repeat values in every column,
 with both literal and wider fields. The definitions suite compares
 independent definitions with call chains in both declaration orders.
+The strings suite builds individual paths and accumulates the same text
+with interpolation and concatenation.
 The effects suite checks independent files and a chain of dependencies,
 comparing all diagnostics across runs.
 

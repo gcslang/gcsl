@@ -3901,22 +3901,21 @@ impl<'p> Machine<'p> {
                 Ok(Value::Bool(compare(op, kind, &left, &right)))
             }
             NodeKind::Interpolate { texts, values } => {
-                let parts = self.values.split_off(self.values.len() - values.len());
-                let mut text = texts[0].to_string();
-                for (value, after) in parts.iter().zip(&texts[1..]) {
-                    text.push_str(
-                        &value
-                            .to_text()
-                            .expect("the checker guarantees a value with text"),
-                    );
-                    text.push_str(after);
-                }
-                Ok(Value::String(text.into()))
+                let start = self.values.len() - values.len();
+                let text = Value::interpolate(texts, &self.values[start..]);
+                self.values.truncate(start);
+                Ok(Value::String(text))
             }
             NodeKind::Join(JoinKind::String, ..) => {
                 let right = string(self.pop());
                 let left = string(self.pop());
-                Ok(Value::String(format!("{left}{right}").into()))
+                Ok(Value::String(if left.is_empty() {
+                    right
+                } else if right.is_empty() {
+                    left
+                } else {
+                    format!("{left}{right}").into()
+                }))
             }
             NodeKind::Join(JoinKind::List, ..) => {
                 let (Value::List(right), Value::List(left)) =

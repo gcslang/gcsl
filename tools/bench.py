@@ -85,6 +85,28 @@ def collections(n):
     yield "iterate-head", even + head, total
 
 
+def strings(n):
+    piece = 'prefix-{i}/source-v{i}'
+    size = sum(len(f"prefix-{i}/source-v{i}") for i in range(n))
+    names = f'let mut count = 0\nfor i in 0..{n} {{ let s = "{piece}"; count += s.len() }}'
+    yield "paths", names + "\ncount", str(size)
+    # Include a long unmodified input such as a generated include path.
+    path = "package/lib/" * 1024
+    prefix = f'let path = "{path}"\nlet mut same = 0\n'
+    for name, expression in [
+        ("interpolate-path", '"{path}"'),
+        ("join-empty", 'path + ""'),
+    ]:
+        source = prefix + f'for i in 0..{n} {{ if {expression} == path {{ same += i }} }}\nsame'
+        yield name, source, str(n * (n - 1) // 2)
+    for name, expression in [
+        ("interpolate", '"{s}' + piece + '"'),
+        ("concatenate", 's + "' + piece + '"'),
+    ]:
+        source = f'let mut s = ""\nfor i in 0..{n} {{ s := {expression} }}\ns.len()'
+        yield name, source, str(size)
+
+
 def definitions(directory, n):
     # Checking a module asks for every answer. Put the caller on either
     # side of the callee, and include a wide independent control.
@@ -141,7 +163,7 @@ def main():
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--suite", choices=("records", "collections", "unions", "effects",
-                                            "definitions", "both"), default="both")
+                                            "definitions", "strings", "both"), default="both")
     parser.add_argument("--sizes", nargs="+", type=int)
     args = parser.parse_args()
     if args.repeat < 1 or any(n < 1 for n in args.sizes or []):
@@ -161,6 +183,7 @@ def main():
         for suite, sizes in [
             (records, [500, 1000, 2000]),
             (collections, [2000, 4000, 8000]),
+            (strings, [2000, 4000, 8000]),
             (unions, [500, 1000, 2000]),
         ]:
             if suite.__name__ not in selected:

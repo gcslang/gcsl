@@ -1340,11 +1340,18 @@ impl Value {
     /// if it has one: a string's own text, or a number or boolean as it is
     /// written.
     pub fn to_text(&self) -> Option<String> {
+        let mut text = String::new();
+        self.append_text(&mut text)?;
+        Some(text)
+    }
+
+    /// Write an interpolation straight into the enclosing string.
+    fn append_text(&self, text: &mut String) -> Option<()> {
         match self.plain_ref() {
-            Value::String(text) => Some(text.to_string()),
-            Value::Int(value) => Some(value.to_string()),
-            Value::Float(value) => Some(value.to_string()),
-            Value::Bool(value) => Some(value.to_string()),
+            Value::String(value) => text.push_str(value),
+            Value::Int(value) => write!(text, "{value}").expect("writing to a string"),
+            Value::Float(value) => write!(text, "{value}").expect("writing to a string"),
+            Value::Bool(value) => text.push_str(if *value { "true" } else { "false" }),
             Value::None
             | Value::Bytes(_)
             | Value::List(_)
@@ -1353,8 +1360,30 @@ impl Value {
             | Value::Function(_)
             | Value::Marked(_)
             | Value::Type(_)
-            | Value::Extern(_) => None,
+            | Value::Extern(_) => return None,
         }
+        Some(())
+    }
+
+    /// The values on the evaluator's stack have already been computed.
+    /// Borrow them, including long string operands, until the result is ready.
+    pub(crate) fn interpolate(texts: &[Arc<str>], values: &[Value]) -> Arc<str> {
+        debug_assert_eq!(texts.len(), values.len() + 1);
+        if let [value] = values
+            && texts[0].is_empty()
+            && texts[1].is_empty()
+            && let Value::String(text) = value.plain_ref()
+        {
+            return text.clone();
+        }
+        let mut text = texts[0].to_string();
+        for (value, after) in values.iter().zip(&texts[1..]) {
+            value
+                .append_text(&mut text)
+                .expect("the checker guarantees a value with text");
+            text.push_str(after);
+        }
+        text.into()
     }
 }
 
