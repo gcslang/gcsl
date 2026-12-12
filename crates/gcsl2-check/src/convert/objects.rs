@@ -67,8 +67,9 @@ pub(super) fn same_plain_rows(source: &Ty, target: &Ty) -> bool {
     }
 
     // For a List<T> parameter the tuple supplies the alternatives
-    // directly, before the item types have been joined.
-    let (inputs, target) = match (source, target) {
+    // directly, before the item types have been joined. As in the
+    // regular conversion, follow aliases but stop at distinct types.
+    let (inputs, target) = match (source, target.unfold()) {
         (Ty::Union(inputs), _) => (inputs, target),
         (Ty::Tuple(items), Ty::List(element)) => (items, element.as_ref()),
         _ => return false,

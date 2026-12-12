@@ -1154,15 +1154,34 @@ mod tests {
             let tuple = Ty::Tuple(source.members().into());
             let list = Ty::List(Arc::new(source.clone()));
             let separate_list = Ty::List(Arc::new(separate.clone()));
+            let wrapped = alias(&declaration(list.clone()));
+            let distinct = Arc::new(TypeDef::new(
+                DeclId::At(
+                    Span::new(FileId::from_index(1), Default::default()),
+                    Role::Type,
+                ),
+                "Packages".into(),
+                vec![],
+                DefKind::Distinct,
+            ));
+            distinct.set_target(list.clone());
+            let marked = Ty::Named(Arc::new(NamedTy::new(distinct, vec![])));
             assert!(objects::same_plain_rows(&source, &source));
             assert!(!objects::same_plain_rows(&source, &separate));
             assert!(objects::same_plain_rows(&tuple, &list));
+            assert!(objects::same_plain_rows(&tuple, &wrapped));
+            assert!(!objects::same_plain_rows(&tuple, &marked));
+            assert!(!objects::same_plain_rows(
+                &tuple,
+                &alias(&declaration(marked))
+            ));
             assert!(!objects::same_plain_rows(&tuple, &separate_list));
             // Separately constructed records take the ordinary path.
             for strip in [false, true] {
                 assert!(checker.coercion(&source, &separate, strip).is_none());
                 assert!(checker.coercion(&source, &source, strip).is_none());
                 assert!(checker.coercion(&tuple, &list, strip).is_none());
+                assert!(checker.coercion(&tuple, &wrapped, strip).is_none());
                 assert!(checker.coercion(&tuple, &separate_list, strip).is_none());
             }
         }
