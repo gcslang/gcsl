@@ -325,6 +325,38 @@ fn type_arguments_are_inferred_or_written() {
 }
 
 #[test]
+fn unguarded_parameter_bounds_stop_before_the_function_body() {
+    for text in [
+        "fn bad<T: T>(x: T): Int { x }\n1",
+        "fn bad<T: U, U: T>(x: T) { x + 1 }\n1",
+        "fn bad<T: U, U: V, V: T?>(x: T) { x.missing }\n1",
+        "fn bad<T: T | Int>(x: T): Int { x }\n1",
+        "type Id<A> = A\nfn bad<T: Id<Id<T>>>(x: T): Int { x }\n1",
+        "type Node<T> = T | { next: Node<T> }\nfn bad<T: Node<T>>(x: T): Int { x }\n1",
+        "type Bad<T: T> = { value: T }\n1",
+        "type Bad<T: Id<T>> = { value: T }\ntype Id<A> = A\n1",
+    ] {
+        let message = failure(text);
+        assert!(
+            message.contains("refers back to itself"),
+            "{text}: {message}"
+        );
+    }
+}
+
+#[test]
+fn structures_can_guard_a_recursive_parameter_bound() {
+    values(&[
+        ("fn first<T: List<T>>(items: T) { items[0] }\n1", "1"),
+        ("fn next<T: { next: T? }>(item: T) { item.next }\n1", "1"),
+        (
+            "type Node<T> = { next: Node<T>?; value: T }\nfn read<T: Node<T>>(item: T) { item.value }\n1",
+            "1",
+        ),
+    ]);
+}
+
+#[test]
 fn comparing_generic_aliases_keeps_the_arguments_on_both_sides() {
     let types = "type Box<T> = { value: T }
 type Pair<T, U> = { a: Box<T>; b: Box<U> }

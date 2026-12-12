@@ -73,6 +73,14 @@ let jobs: Setting<Int, 1> = { value = 8; initial = 1 }
 jobs.value - jobs.initial    # 7
 ```
 
+A bound can mention its own parameter inside a trait or a structure.
+For example, `T: Add<T, T>` requires addition on two values of `T` to
+give a `T`, and `T: { next: T? }` requires a field called `next`.
+
+GCSL 2 rejects `T: T` and `T: U, U: T`. Following those bounds would
+lead straight back to the same parameter. An alias or a union can
+introduce the same problem. For example, `T: T?` expands to `T: T | None`.
+
 A declaration that takes types can only be used with them: `Pair` alone is
 an error.
 

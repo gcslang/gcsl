@@ -477,7 +477,8 @@ The same function written with `{ jobs: Int }` in place of `T` would
 give back an object with only `jobs`, since an argument becomes exactly
 its parameter's type.
 
-A type parameter can have a bound, written after a `:`. Each call's type
+A type parameter can have a [bound](~gcsl2/language/declaring-types#types-that-take-types),
+written after a `:`. Each call's type
 for it must fit inside the bound, and the body can use a value of the
 parameter only as the bound allows. Without a bound, a parameter takes any
 type, and the body can only hold and pass on its values:

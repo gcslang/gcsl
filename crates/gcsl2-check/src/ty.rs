@@ -896,6 +896,15 @@ impl TypeVar {
             .get_or_insert(bound);
     }
 
+    /// Break a cycle discovered when the aliases in a forward bound
+    /// resolve. The diagnostic is on the parameter declaration.
+    pub(crate) fn reject_bound(&self) {
+        *self
+            .bound
+            .lock()
+            .expect("a parameter's bound is never poisoned") = Some(Ty::Error);
+    }
+
     /// Forgets the type it fits inside, as [`TypeDef::clear`] forgets a
     /// meaning.
     fn clear_bound(&self) {

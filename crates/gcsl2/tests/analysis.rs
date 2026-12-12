@@ -1330,6 +1330,21 @@ fn lambdas_patterns_and_catch_arms() {
 }
 
 #[test]
+fn a_circular_parameter_bound_leaves_other_definitions_available() {
+    for source in [
+        "fn bad<T: T>(x: T): Int { x }\nbase = 1\ncopy = base",
+        "fn bad<T: U, U: T>(x: T) { x.missing }\nbase = 1\ncopy = base",
+        "type Bad<T: Id<T>> = { item: T }\ntype Id<U> = U\nbase = 1\ncopy = base",
+    ] {
+        let a = module_with(&[(MOD, source)], &Sequential);
+        let message = render(&a.analysis.diagnostics, &a.sources, Color::Never);
+        assert!(message.contains("refers back to itself"), "{message}");
+        let base = a.symbol(MOD, "base = 1", "base");
+        assert_eq!(a.at(MOD, "copy = base", "base"), (base, Access::Read));
+    }
+}
+
+#[test]
 fn diagnostics_are_those_checking_gives() {
     let files = [
         (

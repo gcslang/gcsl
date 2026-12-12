@@ -652,6 +652,18 @@ impl Checker<'_> {
         for (def, _, _) in &declared {
             def.check_recursion();
         }
+        // An alias in a parameter's bound can have been declared later
+        // in this block. Its meaning is now available and validated.
+        for (def, _, file) in &declared {
+            for var in &def.params {
+                if let DeclId::At(span, _) = var.id()
+                    && circular_bound(var, &var.bound())
+                {
+                    self.switch_file(*file);
+                    self.reject_circular_bound(var, *span);
+                }
+            }
+        }
         // A member of an enum bounded by a trait must implement it.
         for (def, decl, file) in &declared {
             self.switch_file(*file);
@@ -764,10 +776,27 @@ impl Checker<'_> {
                 continue;
             };
             if let Some(bound) = param.bound() {
-                let bound = self.type_expr(&bound, true).unwrap_or(Ty::Error);
-                var.set_bound(bound);
+                let ty = self.type_expr(&bound, true).unwrap_or(Ty::Error);
+                if circular_bound(var, &ty) {
+                    self.reject_circular_bound(var, self.span(bound.syntax()));
+                } else {
+                    var.set_bound(ty);
+                }
             }
         }
+    }
+
+    fn reject_circular_bound(&mut self, var: &TypeVar, span: Span) {
+        var.reject_bound();
+        self.report(
+            Diagnostic::error(
+                format!("the bound of {} refers back to itself", quoted(&var.name)),
+                span,
+            )
+            .with_note(
+                "a bound can refer to its parameter inside a trait or a structure, such as a field or a list's items",
+            ),
+        );
     }
 
     /// The type `name` names; `None` if it names none, which is reported if
@@ -1957,6 +1986,36 @@ pub(crate) fn unguarded(ty: &Ty, path: &mut Vec<DeclId>) -> bool {
         }
         _ => false,
     }
+}
+
+/// Following the bound of a type parameter must reach something other
+/// than that parameter. Other parameters, aliases and union alternatives
+/// can lead back to it. A trait is a constraint in its own right:
+/// `T: Plus<T, T>` does not require expanding its implementing types.
+fn circular_bound(var: &TypeVar, bound: &Ty) -> bool {
+    if !bound.holds_var() {
+        return false;
+    }
+    let mut pending = vec![bound.clone()];
+    let mut followed = HashSet::new();
+    while let Some(ty) = pending.pop() {
+        match ty {
+            Ty::Var(other) if other.id() == var.id() => return true,
+            Ty::Var(other) if followed.insert(other.id().clone()) => pending.push(other.bound()),
+            Ty::Union(items) => pending.extend_from_slice(&items),
+            Ty::Named(named) if !named.def.is_trait() && named.def.is_resolved() => {
+                // During declaration, a forward reference can still be
+                // incomplete or an invalid recursive alias awaiting its
+                // own diagnostic. Never expand such an alias here.
+                if !named.def.recursion_checked() && References::default().recursive(&named.def) {
+                    continue;
+                }
+                pending.push(named.payload().clone());
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A use, in the meaning of the generic declaration `def`, of a type
