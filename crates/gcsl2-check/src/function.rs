@@ -50,6 +50,8 @@
 //! A call converts its arguments too, to the parameters' types it sees,
 //! since a generic definition's body cannot: see [`crate::infer`].
 
+mod answers;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -78,6 +80,15 @@ pub(crate) const MAX_NESTED_DEFINITIONS: usize = 64;
 /// Identifies a definition.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct DefId(pub(crate) usize);
+
+/// A top-level definition used while computing another answer.
+#[derive(Clone, Copy)]
+pub(crate) struct Dependency {
+    pub(crate) id: DefId,
+    /// Has a separate program answer, so checking another caller can
+    /// leave its replay to the program that eventually links the answers.
+    pub(crate) deferred: bool,
+}
 
 /// A definition, `fn name(…) { … }`.
 #[derive(Clone)]
@@ -1058,124 +1069,6 @@ impl Checker<'_> {
         }
     }
 
-    /// Takes top-level definition `id` from its answer, checked alone, if
-    /// this computation was given answers and has one it can take, rather
-    /// than checking it: whether it took one. It ends as checking it here
-    /// would have left it: the other top-level definitions its computation
-    /// checked are taken too, after it, as checking it would check them;
-    /// its type is its binding's; and its body, a fragment of its own, is
-    /// read through a global, which the program is linked with. Taken on
-    /// trial, it is undone as a definition checked on trial is.
-    ///
-    /// A computation that checks the program reports what is reported in
-    /// it, and notes the bindings it read and what it found of how they
-    /// are used. One that answers for another definition does not: those
-    /// are the answer's own, which the program takes too, since this one
-    /// lists it among the definitions it checked.
-    ///
-    /// If its answers stop giving answers, the computation gives up: it
-    /// takes this definition, and every other top-level one it meets, as
-    /// wrong, without reporting it or checking it, and gives no answer.
-    pub(crate) fn take_answer(&mut self, id: DefId) -> bool {
-        if id.0 >= self.declared_defs || !self.defs[id.0].is_top_level() || self.group.contains(&id)
-        {
-            return false;
-        }
-        let Some(answers) = self.answers else {
-            return false;
-        };
-        let answer = if self.stopped {
-            Err(crate::Stopped)
-        } else {
-            answers.answer(crate::Definition(id.0))
-        };
-        let answer = match answer {
-            Ok(Some(answer)) => answer,
-            Ok(None) => return false,
-            Err(crate::Stopped) => {
-                self.stopped = true;
-                self.log_def(id);
-                self.defs[id.0].state = DefState::Failed { ty: None };
-                let binding = self.defs[id.0].binding;
-                self.scopes.bindings[binding.0].declared = Ty::Error;
-                self.scopes.bindings[binding.0].current.ty = Ty::Error;
-                return true;
-            }
-        };
-        if !answer.takeable(self.entry_file.is_some()) {
-            return false;
-        }
-        let state = match &answer.result {
-            Ok(ty) => {
-                let global = self.builder.external_global();
-                self.linked.insert(global, (id, answer.clone()));
-                DefState::Checked {
-                    body: DefBody::Answered(global),
-                    ty: ty.clone(),
-                }
-            }
-            Err(ty) => DefState::Failed { ty: ty.clone() },
-        };
-        let ty = match &answer.result {
-            Ok(ty) | Err(Some(ty)) => Ty::Function(ty.clone()),
-            Err(None) => Ty::Error,
-        };
-        self.log_def(id);
-        let def = &mut self.defs[id.0];
-        def.state = state;
-        def.reads = answer.reads.clone();
-        let binding = def.binding;
-        self.scopes.bindings[binding.0].declared = ty.clone();
-        self.scopes.bindings[binding.0].current.ty = ty;
-        // Once it is taken, so that one that calls it back finds it so.
-        for &other in &answer.checked {
-            if matches!(self.defs[other.0].state, DefState::Unchecked) {
-                self.ensure_checked(other, None);
-            }
-        }
-        if self.answering {
-            self.checked_top_level.push(id);
-            self.propagate_throws();
-            return true;
-        }
-        self.note_field_links(&answer.links);
-        // An expression nested too deeply to check is reported once in a
-        // program.
-        let reported_too_deep = self.too_deep;
-        self.too_deep |= answer.too_deep.is_some();
-        for (index, diagnostic) in answer.diagnostics.iter().enumerate() {
-            if reported_too_deep && answer.too_deep == Some(index) {
-                continue;
-            }
-            self.report(diagnostic.clone());
-        }
-        for &(id, read, assigned, current_read) in &answer.flags {
-            let binding = &mut self.scopes.bindings[id.0];
-            binding.read |= read;
-            binding.assigned |= assigned;
-            binding.current.read |= current_read;
-        }
-        self.excused.extend(answer.excused.iter().copied());
-        let definition = self.checking_definition();
-        self.extern_uses.extend(
-            answer
-                .externs
-                .iter()
-                .map(|found| (definition, found.clone())),
-        );
-        for (mention, at) in &answer.mentions {
-            self.mentions.entry(*mention).or_insert(*at);
-        }
-        // What it learned, as what it reports, is the program's too.
-        if let Some(recorder) = &mut self.recorder
-            && let Some(facts) = answer.facts()
-        {
-            recorder.taken.insert(id.0, facts.clone());
-        }
-        self.propagate_throws();
-        true
-    }
-
     /// The unit whose top level a definition declared here is declared
     /// at, if it is: a unit's on the chain, or the prelude's, whose scope
     /// is around every chain.
@@ -1391,7 +1284,10 @@ impl Checker<'_> {
         self.scopes.bindings[binding.0].declared = ty.clone();
         self.scopes.bindings[binding.0].current.ty = ty;
         if self.answering && self.defs[id.0].is_top_level() {
-            self.checked_top_level.push(id);
+            self.checked_top_level.push(Dependency {
+                id,
+                deferred: false,
+            });
         }
         self.propagate_throws();
         match &self.defs[id.0].state {

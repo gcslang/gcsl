@@ -1134,10 +1134,15 @@ impl Declared {
                     flags: flags.clone(),
                     excused: excused.clone(),
                     too_deep,
+                    defer: ids.len() == 1
+                        && self.defs[id.0]
+                            .unit()
+                            .is_some_and(|unit| !self.modules.is_library(unit))
+                        && !links.iter().any(|link| matches!(link, Link::Field { .. })),
                     checked: checked_top_level
                         .iter()
                         .copied()
-                        .filter(|other| *other != id)
+                        .filter(|other| other.id != id)
                         .collect(),
                     lambda,
                     facts: facts.take().flatten(),
@@ -1453,7 +1458,11 @@ impl Declared {
             mentions,
             flags,
             excused: checker.excused.iter().copied().collect(),
-            checked: std::mem::take(&mut checker.checked_top_level),
+            checked: checker
+                .checked_top_level
+                .drain(..)
+                .map(|dep| dep.id)
+                .collect(),
             reached: std::mem::take(&mut checker.reached),
             _meanings: Arc::new(std::mem::take(&mut checker.type_defs)),
         })
@@ -1805,10 +1814,13 @@ pub struct CheckedDefinition {
     /// Which of its diagnostics says that an expression is nested too deeply
     /// to check, which a program reports once.
     too_deep: Option<usize>,
+    /// Whether callers can leave replay of this answer to the program.
+    /// Library code, recursive groups and links that require checking
+    /// another unit's statements need the surrounding checker's state.
+    defer: bool,
     /// The other top-level definitions its computation checked, in the
-    /// order they were finished: a program that takes this answer takes
-    /// theirs, as checking it there would have checked them.
-    checked: Vec<function::DefId>,
+    /// order they were finished. The program also takes their answers.
+    checked: Vec<function::Dependency>,
     /// Whether its type names a lambda checked at each call, whose
     /// instances only its computation can check: step 11 of
     /// `docs/design/checker-on-the-engine.md`.
@@ -3086,7 +3098,7 @@ pub(crate) struct Checker<'a> {
     declared_defs: usize,
     /// The top-level definitions an answering computation has checked, in
     /// the order they were finished.
-    checked_top_level: Vec<function::DefId>,
+    checked_top_level: Vec<function::Dependency>,
     /// The unit whose statements an answering computation answers for, if
     /// it does: see [`Declared::check_unit_statements`].
     answering_unit: Option<UnitId>,

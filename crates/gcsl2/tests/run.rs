@@ -67,6 +67,18 @@ fn values(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn deep_forward_calls_link_on_a_small_stack() {
+    // The first definition needs the last one before any of their
+    // statements have run. A recursive replay overflows the test thread.
+    let mut source = String::new();
+    for i in 0..1500 {
+        source.push_str(&format!("fn f{i}(): Int {{ f{}() }}\n", i + 1));
+    }
+    source.push_str("fn f1500(): Int { 7 }\n[f0(), f749()]");
+    assert_eq!(value(&source), "[7, 7]");
+}
+
+#[test]
 fn a_first_default_can_be_given_by_position_or_left_out() {
     values(&[
         (
