@@ -20,6 +20,54 @@ use crate::{DirEntry, Host, Jobs, MemoryHost, Options, Sequential};
 #[derive(Default)]
 struct Disk(RwLock<MemoryHost>);
 
+#[test]
+fn parsing_follows_unsaved_directories_and_keeps_earlier_sources() {
+    let host = Arc::new(MemoryHost::new().with_file("/m/mod.gcsl", ""));
+    let mut session = Session::new(host, &Options::new());
+    let top = Path::new("/m");
+    let member = Path::new("/m/a/b/new.gcsl");
+    session.set_text(member, "value = 1");
+    let first = session.parse_module(&Sequential, top).unwrap();
+    let sources = session.sources();
+    assert_eq!(first.files.len(), 2);
+    let file = first.files[1].file;
+    assert_eq!(first.files[1].path, member);
+    assert_eq!(session.file(member), Some(file));
+    let marker = Path::new("/m/a/mod.gcsl");
+    session.set_text(marker, "");
+    assert_eq!(session.parse_module(&Sequential, top).unwrap().files.len(), 1);
+    session.clear_text(marker);
+    session.set_text(member, "value = 2");
+    let updated = session.parse_module(&Sequential, top).unwrap();
+    assert_eq!(updated.files[1].file, file);
+    assert_eq!(session.sources().file(file).text().as_ref(), "value = 2");
+    session.clear_text(member);
+    assert_eq!(session.parse_module(&Sequential, top).unwrap().files.len(), 1);
+    assert_eq!(sources.file(file).text().as_ref(), "value = 1");
+}
+
+#[test]
+fn unsaved_files_do_not_mask_directory_errors() {
+    struct Denied;
+    impl Host for Denied {
+        fn read_dir(&self, _: &Path) -> io::Result<Vec<DirEntry>> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+
+        fn read_file(&self, _: &Path) -> io::Result<String> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+
+        fn find_module(&self, _: &str, _: Option<&Path>) -> Option<PathBuf> {
+            None
+        }
+    }
+    let mut session = Session::new(Arc::new(Denied), &Options::new());
+    session.set_text(Path::new("/secret/new.gcsl"), "");
+    let error = session.overlay.read_dir(Path::new("/secret")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}
+
 impl Disk {
     fn set(&self, files: &BTreeMap<PathBuf, String>) {
         *self.0.write().unwrap() = host_of(files);

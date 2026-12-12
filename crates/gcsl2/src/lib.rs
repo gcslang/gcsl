@@ -378,11 +378,21 @@ pub fn parse_module(
     jobs: &dyn Jobs,
     path: &Path,
 ) -> std::io::Result<ParsedModule> {
+    let front = files::Front::new(files::Env::new(host, options.clone(), sources));
+    let module = parse_module_in(&front, jobs, path)?;
+    files::add_files(&front, sources);
+    Ok(module)
+}
+
+fn parse_module_in(
+    front: &files::Front,
+    jobs: &dyn Jobs,
+    path: &Path,
+) -> std::io::Result<ParsedModule> {
     use files::{Parsed, Source, Text};
 
-    let front = files::Front::new(files::Env::new(host, options.clone(), sources));
-    let top = module_top(&front, path)?;
-    let paths = files::module_files(&front, jobs, &top);
+    let top = module_top(front, path)?;
+    let paths = files::module_files(front, jobs, &top);
     let texts: Vec<Text> = paths
         .iter()
         .map(|path| Text(Source::Path(path.clone())))
@@ -400,7 +410,6 @@ pub fn parse_module(
         .collect();
     let parses: Vec<Parsed> = found.iter().map(|(_, file)| Parsed(*file)).collect();
     let parses = front.ask_all(jobs, &parses);
-    files::add_files(&front, sources);
     let mut diagnostics: Vec<Diagnostic> = parses
         .iter()
         .flat_map(|parse| parse.diagnostics().iter().cloned())

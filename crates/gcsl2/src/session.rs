@@ -188,6 +188,19 @@ impl Session {
         Ok(target)
     }
 
+    /// Parses the module at `path` as [`crate::parse_module`] does, including
+    /// unsaved files and directories. The file identifiers refer to the
+    /// [sources](Self::sources) of this request.
+    ///
+    /// # Errors
+    ///
+    /// If `path` is in no module.
+    pub fn parse_module(&mut self, jobs: &dyn Jobs, path: &Path) -> io::Result<crate::ParsedModule> {
+        let module = crate::parse_module_in(&self.front, jobs, path)?;
+        self.sources = Arc::new(self.snapshot());
+        Ok(module)
+    }
+
     /// Checks every file of the module that the directory or file at
     /// `path` is in, as [`check_module`](crate::check_module) does, as jobs
     /// that `jobs` runs.
@@ -696,7 +709,13 @@ impl Files for Overlay {
         if added.is_empty() {
             return found;
         }
-        let mut entries = found.unwrap_or_default();
+        // Only a missing directory can be supplied by open buffers.
+        // Silencing other errors would invent an incomplete disk listing.
+        let mut entries = match found {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
         for entry in added {
             if !entries.contains(&entry) {
                 entries.push(entry);
