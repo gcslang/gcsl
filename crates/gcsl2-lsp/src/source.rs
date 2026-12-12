@@ -172,10 +172,39 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// Tokens usually continue on the same line or the one just after
+    /// it. Use that locality without walking over long gaps or assuming
+    /// that a recovered or overlapping span must move forward.
+    pub(crate) fn ordered_ranges(&self, encoding: Encoding) -> impl FnMut(TextRange) -> Range + '_ {
+        let starts = &self.index.0;
+        let mut line = 0;
+        let mut position = move |offset: usize| {
+            let offset = self.text.floor_char_boundary(offset);
+            if starts.get(line + 1).is_some_and(|&next| next <= offset) {
+                line += 1;
+            }
+            if starts[line] > offset || starts.get(line + 1).is_some_and(|&next| next <= offset) {
+                line = starts.partition_point(|&start| start <= offset) - 1;
+            }
+            self.position_on_line(line, offset, encoding)
+        };
+        move |range| {
+            Range::new(
+                position(usize::from(range.start())),
+                position(usize::from(range.end())),
+            )
+        }
+    }
+
     pub(crate) fn position(&self, offset: usize, encoding: Encoding) -> Position {
         let offset = self.text.floor_char_boundary(offset);
         let starts = &self.index.0;
         let line = starts.partition_point(|&start| start <= offset) - 1;
+        self.position_on_line(line, offset, encoding)
+    }
+
+    fn position_on_line(&self, line: usize, offset: usize, encoding: Encoding) -> Position {
+        let starts = &self.index.0;
         let prefix = self.text[starts[line]..offset].trim_end_matches(['\r', '\n']);
         let column = match encoding {
             Encoding::Utf8 => prefix.len(),
@@ -280,6 +309,32 @@ mod tests {
                     assert!(on_lines.iter().all(|&at| {
                         (start.line..=end.line).contains(&lines.position(at, encoding).line)
                     }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_ranges_agree_with_independent_positions_even_on_jumps() {
+        let text = "a😀bc\r\n\nβ\rπ\n😀\nlast";
+        let index = LineIndex::new(text);
+        let offsets = 0..=text.len() + 1;
+        for encoding in [Encoding::Utf8, Encoding::Utf16] {
+            let lines = index.lines(text);
+            let mut ordered = lines.ordered_ranges(encoding);
+            let reference = index.lines(text);
+            for start in offsets
+                .clone()
+                .chain(offsets.clone().rev())
+                .chain(offsets.clone().map(|i| i * 17 % (text.len() + 2)))
+            {
+                for end in start..=text.len() + 1 {
+                    let range = TextRange::new((start as u32).into(), (end as u32).into());
+                    assert_eq!(
+                        ordered(range),
+                        reference.range(range, encoding),
+                        "{range:?}"
+                    );
                 }
             }
         }

@@ -386,10 +386,12 @@ impl View<'_> {
     }
 
     fn tokens(&self) -> SemanticTokens {
-        let mut data = Vec::new();
+        let occurrences = self.analysis.occurrences(self.file);
+        let mut ordered = self.lines.ordered_ranges(self.encoding);
+        let mut data = Vec::with_capacity(occurrences.len());
         let mut previous = Range::default();
-        for occurrence in self.analysis.occurrences(self.file) {
-            let range = self.lines.range(occurrence.span.range, self.encoding);
+        for occurrence in occurrences {
+            let range = ordered(occurrence.span.range);
             if range.start.line != range.end.line
                 || range.start >= range.end
                 || range.start < previous.end
