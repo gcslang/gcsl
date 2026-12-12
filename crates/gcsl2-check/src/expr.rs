@@ -557,9 +557,11 @@ impl Checker<'_> {
             PrefixOp::Not => ("Not", "invert", "`not`"),
         };
         let fixed = Self::fixed_behavior(&operand.ty);
+        let widened = operand.ty.operational().widen();
+        let number = NumericOperand::of(&widened);
         let native = match op {
-            PrefixOp::Neg => number_kind(&operand.ty).is_some(),
-            PrefixOp::Not => operand.ty.is_bool(),
+            PrefixOp::Neg => number.is_some(),
+            PrefixOp::Not => widened == Ty::Bool,
         };
         let through_trait = if native {
             self.has_own_behavior(&operand.ty, trait_name, method)
@@ -572,8 +574,8 @@ impl Checker<'_> {
         {
             return typed;
         }
-        match (op, operand.ty.num_kind()) {
-            (PrefixOp::Neg, Some(kind)) => {
+        match (op, number) {
+            (PrefixOp::Neg, Some(NumericOperand::Known(kind))) => {
                 // A negated integer literal is a literal too: `-1`.
                 let ty = match &operand.ty {
                     Ty::Literal(LiteralTy::Int(value)) => Ty::Literal(LiteralTy::Int(value.neg())),
@@ -582,11 +584,11 @@ impl Checker<'_> {
                 Typed::new(self.add(NodeKind::Neg(kind, operand.node), span), ty)
             }
             // An `Int | Float` stays one.
-            (PrefixOp::Neg, None) if number_kind(&operand.ty) == Some(None) => Typed::new(
+            (PrefixOp::Neg, Some(NumericOperand::Mixed)) => Typed::new(
                 self.add(NodeKind::Neg(NumKind::Float, operand.node), span),
-                operand.ty.operational().widen(),
+                widened,
             ),
-            (PrefixOp::Not, _) if operand.ty.is_bool() => {
+            (PrefixOp::Not, _) if native => {
                 Typed::new(self.add(NodeKind::Not(operand.node), span), Ty::Bool)
             }
             (PrefixOp::Neg, _) => {
@@ -1197,9 +1199,11 @@ impl Checker<'_> {
     /// integer operand is converted to a float, including one of type `Int
     /// | Float`. `None` if an operand is not a number.
     fn arith(&mut self, op: ArithOp, operands: &Operands, span: Span) -> Option<Typed> {
-        let left = number_kind(&operands.left.ty)?;
-        let right = number_kind(&operands.right.ty)?;
-        if left == Some(NumKind::Int) && right == Some(NumKind::Int) {
+        let left = NumericOperand::of(&operands.left.ty.operational().widen())?;
+        let right = NumericOperand::of(&operands.right.ty.operational().widen())?;
+        if left == NumericOperand::Known(NumKind::Int)
+            && right == NumericOperand::Known(NumKind::Int)
+        {
             let ty = if op == ArithOp::Div {
                 Ty::Float
             } else {
@@ -1211,24 +1215,26 @@ impl Checker<'_> {
             );
             return Some(Typed::new(node, ty));
         }
-        let left = self.as_float(&operands.left);
-        let right = self.as_float(&operands.right);
+        let left = self.as_float(&operands.left, left);
+        let right = self.as_float(&operands.right, right);
         let node = self.add(NodeKind::Arith(op, NumKind::Float, left, right), span);
         Some(Typed::new(node, Ty::Float))
     }
 
-    fn as_float(&mut self, operand: &Operand) -> NodeId {
-        match number_kind(&operand.ty) {
-            Some(Some(NumKind::Int)) => self.add(NodeKind::IntToFloat(operand.node), operand.span),
+    fn as_float(&mut self, operand: &Operand, kind: NumericOperand) -> NodeId {
+        match kind {
+            NumericOperand::Known(NumKind::Int) => {
+                self.add(NodeKind::IntToFloat(operand.node), operand.span)
+            }
             // An `Int | Float` is converted if it is an integer.
-            Some(None) => self.add(
+            NumericOperand::Mixed => self.add(
                 NodeKind::Coerce(
                     operand.node,
                     std::sync::Arc::new(gcsl2_runtime::ir::Coercion::Float),
                 ),
                 operand.span,
             ),
-            _ => operand.node,
+            NumericOperand::Known(NumKind::Float) => operand.node,
         }
     }
 
@@ -1376,17 +1382,27 @@ fn operator_trait(op: BinaryOp) -> (&'static str, &'static str) {
     }
 }
 
-/// The kind of number every value of `ty` is: `Some(Some(kind))` if they
-/// are all numbers of one kind, and `Some(None)` if they are of type `Int |
-/// Float`, which arithmetic takes as a float.
-fn number_kind(ty: &Ty) -> Option<Option<NumKind>> {
-    if let Some(kind) = ty.num_kind() {
-        return Some(Some(kind));
+/// A known numeric representation or `Int | Float`, which arithmetic
+/// converts at runtime and comparison handles exactly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumericOperand {
+    Known(NumKind),
+    Mixed,
+}
+
+impl NumericOperand {
+    /// The operand's operational type has already been widened. Reuse it
+    /// throughout dispatch and conversion, even for large literal unions.
+    fn of(widened: &Ty) -> Option<Self> {
+        match widened {
+            Ty::Int => Some(Self::Known(NumKind::Int)),
+            Ty::Float => Some(Self::Known(NumKind::Float)),
+            Ty::Union(items) if matches!(&**items, [Ty::Int, Ty::Float] | [Ty::Float, Ty::Int]) => {
+                Some(Self::Mixed)
+            }
+            _ => None,
+        }
     }
-    let widened = ty.operational().widen();
-    let members = widened.members();
-    let mixed = members.len() == 2 && members.contains(&Ty::Int) && members.contains(&Ty::Float);
-    mixed.then_some(None)
 }
 
 pub(crate) fn quoted(name: &str) -> String {
@@ -1413,8 +1429,7 @@ fn cmp_op(op: CompareOp) -> CmpOp {
 /// Numbers of either kind compare with each other exactly; strings compare
 /// with strings; booleans compare with booleans for equality only. Any
 /// other values that may be equal, such as `none` and a value that may be
-/// `none`, compare for equality by their contents, unless they may be
-/// objects, which cannot be compared yet.
+/// `none`, compare for equality by their contents.
 fn cmp_kind(op: CmpOp, left: &Ty, right: &Ty) -> Option<CmpKind> {
     let equality = matches!(op, CmpOp::Eq | CmpOp::Ne);
     // A distinct type's values carry a mark, which equality compares; an
@@ -1427,19 +1442,16 @@ fn cmp_kind(op: CmpOp, left: &Ty, right: &Ty) -> Option<CmpKind> {
     if equality && (nominal(left) || nominal(right)) {
         return left.may_equal(right).then_some(CmpKind::Deep);
     }
-    // A number of either kind is compared exactly with any other number.
-    if number_kind(left).is_some() && number_kind(right).is_some() {
-        let mixed = number_kind(left) == Some(None) || number_kind(right) == Some(None);
-        if mixed {
-            return Some(CmpKind::Number);
-        }
-    }
     let (left, right) = (left.operational().widen(), right.operational().widen());
     Some(match (&left, &right) {
         (Ty::Int, Ty::Int) => CmpKind::Int,
         (Ty::Float, Ty::Float) => CmpKind::Float,
         (Ty::Int, Ty::Float) => CmpKind::IntFloat,
         (Ty::Float, Ty::Int) => CmpKind::FloatInt,
+        // At least one operand can be either kind of number.
+        _ if NumericOperand::of(&left).is_some() && NumericOperand::of(&right).is_some() => {
+            CmpKind::Number
+        }
         (Ty::Bool, Ty::Bool) if matches!(op, CmpOp::Eq | CmpOp::Ne) => CmpKind::Bool,
         (Ty::String, Ty::String) => CmpKind::String,
         _ if equality && left.may_equal(&right) && !has_range(&left) && !has_range(&right) => {
@@ -1447,4 +1459,25 @@ fn cmp_kind(op: CmpOp, left: &Ty, right: &Ty) -> Option<CmpKind> {
         }
         _ => return None,
     })
+}
+
+#[test]
+fn comparison_recognizes_either_order_of_a_widened_numeric_union() {
+    let ints = || (0..64).map(|i| Ty::Literal(LiteralTy::Int(Int::from(i))));
+    for mixed in [
+        Ty::written_union(ints().chain([Ty::Float])),
+        Ty::written_union([Ty::Float].into_iter().chain(ints())),
+    ] {
+        assert_eq!(
+            cmp_kind(CmpOp::Eq, &mixed, &Ty::Float),
+            Some(CmpKind::Number)
+        );
+        assert_eq!(cmp_kind(CmpOp::Lt, &Ty::Int, &mixed), Some(CmpKind::Number));
+        assert_eq!(cmp_kind(CmpOp::Gt, &mixed, &Ty::String), None);
+    }
+    let integers = Ty::written_union(ints());
+    assert_eq!(
+        cmp_kind(CmpOp::Eq, &integers, &Ty::Float),
+        Some(CmpKind::IntFloat)
+    );
 }
