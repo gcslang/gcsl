@@ -5,7 +5,7 @@
 use super::{Machine, Task, values_equal};
 use crate::ir::Program;
 use crate::lazy::Lazy;
-use crate::types::{RtType, TypeDefKind};
+use crate::types::{RtType, TestedAliases, TypeDefKind};
 use crate::value::Value;
 
 /// A test of whether a value is of a type, made a step at a time, so that
@@ -28,11 +28,51 @@ enum TestFrame {
     All(Vec<Goal>),
     /// If the last test failed, test the value against these, the last
     /// first; the answer is whether any passes.
-    Any(Lazy, Vec<RtType>),
+    Any(Lazy, Alternatives),
     /// If the last test passed, the answer is whether this passes too;
     /// otherwise it is `true`. A field a type for other fields takes must
     /// be of its type.
     Then(Lazy, RtType),
+}
+
+/// One union test on one value. A nested alias or union adds choices to
+/// this test. Entering a field, item or marked payload tests a different
+/// value and gets a fresh set of choices.
+struct Alternatives {
+    pending: Vec<RtType>,
+    expanded: usize,
+    seen: Option<Box<TestedAliases>>,
+}
+
+impl Alternatives {
+    fn new(members: &[RtType]) -> Self {
+        Self {
+            pending: members.iter().rev().cloned().collect(),
+            expanded: 0,
+            seen: None,
+        }
+    }
+
+    /// Follow aliases only as far as the next test, in written order.
+    /// Repeating a failed test of the same type cannot change its answer.
+    fn next(&mut self, program: &Program) -> Option<RtType> {
+        while let Some(ty) = self.pending.pop() {
+            match &ty {
+                RtType::Union(items) => self.pending.extend(items.iter().rev().cloned()),
+                RtType::Named(named)
+                    if matches!(program.type_def(named.def).kind, TypeDefKind::Alias) =>
+                {
+                    self.expanded += 1;
+                    if self.expanded > 16 && self.seen.get_or_insert_default().repeated(&ty) {
+                        continue;
+                    }
+                    self.pending.push(program.payload(named));
+                }
+                _ => return Some(ty),
+            }
+        }
+        None
+    }
 }
 
 /// What a test of a value's type must find.
@@ -108,13 +148,16 @@ impl TypeTesting {
                         }
                         (answer, _) => self.answer = Some(answer),
                     },
-                    Some(TestFrame::Any(lazy, mut rest)) => match (answer, rest.pop()) {
-                        (false, Some(ty)) => {
-                            self.frames.push(TestFrame::Any(lazy.clone(), rest));
+                    Some(TestFrame::Any(lazy, mut rest)) => {
+                        if !answer && let Some(ty) = rest.next(program) {
+                            if !rest.pending.is_empty() {
+                                self.frames.push(TestFrame::Any(lazy.clone(), rest));
+                            }
                             self.frames.push(TestFrame::Test(lazy, ty));
+                        } else {
+                            self.answer = Some(answer);
                         }
-                        (answer, _) => self.answer = Some(answer),
-                    },
+                    }
                     Some(TestFrame::Then(lazy, ty)) => {
                         if answer {
                             self.frames.push(TestFrame::Test(lazy, ty));
@@ -188,12 +231,13 @@ impl TypeTesting {
             ),
             RtType::Union(members) => {
                 let lazy = Lazy::done(value);
-                let mut rest: Vec<RtType> = members.iter().cloned().collect();
-                rest.reverse();
-                let Some(first) = rest.pop() else {
+                let mut rest = Alternatives::new(&members);
+                let Some(first) = rest.next(program) else {
                     return answer(self, false);
                 };
-                self.frames.push(TestFrame::Any(lazy.clone(), rest));
+                if !rest.pending.is_empty() {
+                    self.frames.push(TestFrame::Any(lazy.clone(), rest));
+                }
                 self.frames.push(TestFrame::Test(lazy, first));
             }
             // A list's rest is tested last, as a list of the same type, so

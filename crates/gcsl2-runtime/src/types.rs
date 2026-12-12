@@ -511,23 +511,21 @@ impl RtObject {
     }
 }
 
-/// A shared branch can be compared to a scalar, for example when
-/// fitting `Twice<Twice<Int>>` to `Int` with `Twice<T> = T | T`. The
-/// two types kept with each answer keep all allocation keys alive.
+/// A type within a single comparison or test. The type must stay alive
+/// while its key is in use. Allocation addresses are only compared,
+/// including across a suspension of a runtime test.
 #[derive(Eq, Hash, PartialEq)]
-enum FitKey {
-    Shared(Branch),
+enum TypeKey {
+    Allocation(std::mem::Discriminant<RtType>, usize),
     Declared(u32, Box<[Self]>),
     Builtin(std::mem::Discriminant<RtType>),
     Int(crate::Int),
     Bool(bool),
     String(Arc<str>),
-    Wrapped(std::mem::Discriminant<RtType>, *const RtType),
-    Implicit(*const RtImplicit),
     Param(u32),
 }
 
-impl FitKey {
+impl TypeKey {
     fn pair(a: &RtType, b: &RtType) -> Option<(Self, Self)> {
         if a.branch().is_none() && b.branch().is_none() {
             return None;
@@ -550,6 +548,7 @@ impl FitKey {
 
     fn argument(ty: &RtType) -> Option<Self> {
         use RtType as T;
+        let allocation = |address| Self::Allocation(std::mem::discriminant(ty), address);
         Some(match ty {
             T::Any
             | T::Never
@@ -566,12 +565,35 @@ impl FitKey {
             T::Literal(Value::String(s)) => Self::String(s.clone()),
             T::Literal(_) => return None,
             T::List(item) | T::StringMap(item) | T::Type(item) | T::Exact(item) => {
-                Self::Wrapped(std::mem::discriminant(ty), Arc::as_ptr(item))
+                allocation(Arc::as_ptr(item).addr())
             }
-            T::Implicit(member) => Self::Implicit(Arc::as_ptr(member)),
+            T::Implicit(member) => allocation(Arc::as_ptr(member).addr()),
+            T::Named(named) => allocation(Arc::as_ptr(named).addr()),
+            T::Tuple(items) | T::Union(items) => allocation(Arc::as_ptr(items).addr()),
+            T::Object(object) => allocation(Arc::as_ptr(object).addr()),
+            T::Callable(function) => allocation(Arc::as_ptr(function).addr()),
             T::Param(i) => Self::Param(*i),
-            _ => Self::Shared(ty.branch()?),
         })
+    }
+}
+
+/// One value's alternatives can reuse a failed test of the same alias.
+/// Retain each use while its key can refer to its arguments.
+#[derive(Default)]
+pub(crate) struct TestedAliases {
+    seen: HashMap<TypeKey, RtType>,
+}
+
+impl TestedAliases {
+    pub(crate) fn repeated(&mut self, ty: &RtType) -> bool {
+        let Some(key) = TypeKey::of(ty) else {
+            return false;
+        };
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.seen.entry(key) {
+            slot.insert(ty.clone());
+            return false;
+        }
+        true
     }
 }
 
@@ -668,7 +690,7 @@ struct Fitting<'p> {
     visits: usize,
     /// Results for this exact set of assumptions. Hold both types alive
     /// since temporarily instantiated payloads can supply the keys.
-    complete: HashMap<(FitKey, FitKey), (RtType, RtType, bool)>,
+    complete: HashMap<(TypeKey, TypeKey), (RtType, RtType, bool)>,
 }
 
 impl<'p> Fitting<'p> {
@@ -687,7 +709,7 @@ impl<'p> Fitting<'p> {
         self.visits += 1;
         let mut key = None;
         if self.visits > 32 {
-            let Some(pair) = FitKey::pair(a, b) else {
+            let Some(pair) = TypeKey::pair(a, b) else {
                 return self.compare(a, b);
             };
             if let Some((_, _, result)) = self.complete.get(&pair) {
@@ -699,7 +721,7 @@ impl<'p> Fitting<'p> {
         // A long first path can cross the threshold before we return.
         // Keep its answers too, ready for the next path to the same node.
         if self.visits > 32
-            && let Some(pair) = key.or_else(|| FitKey::pair(a, b))
+            && let Some(pair) = key.or_else(|| TypeKey::pair(a, b))
         {
             self.complete.insert(pair, (a.clone(), b.clone(), result));
         }

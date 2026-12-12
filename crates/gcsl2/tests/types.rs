@@ -1404,6 +1404,69 @@ fn scalar_alias_unions_keep_integer_choices_and_strip_marks_as_usual() {
 }
 
 #[test]
+fn dynamic_union_tests_keep_argument_identity_and_test_order() {
+    let test = |first: &str, last: &str, expression: &str| {
+        let earlier = format!("Id<{first}> | ").repeat(24);
+        format!(
+            "type Id<T> = T
+type A = distinct Int
+type B = distinct Int
+type Cases = {earlier}Id<{last}> | {{ later: Int }}
+type Pair = {{ first: Cases; second: Cases }}
+fn accepts(x: Any, t: Type) {{ x is t }}
+{expression}"
+        )
+    };
+    values(&[
+        (
+            &test(
+                "{ n: Int }",
+                "{ n: String }",
+                r#"accepts({ first = { n = "ok"; later = abort "unused" }; second = { n = 3; later = abort "unused" } }, Pair)"#,
+            ),
+            "true",
+        ),
+        (
+            &test(
+                "{ [1]: Int }",
+                "{ [1]: Bool }",
+                "accepts({ [1] = false }, Cases)",
+            ),
+            "true",
+        ),
+        (
+            &test(
+                "List<Int>",
+                "List<String>",
+                r#"[accepts(["ok"], Cases), accepts([false], Cases)]"#,
+            ),
+            "[true, false]",
+        ),
+        (
+            &test("A", "B", "[accepts(B{ 1 }, Cases), accepts(1, Cases)]"),
+            "[true, false]",
+        ),
+        (&test("true", "false", "accepts(false, Cases)"), "true"),
+    ]);
+    let message = failure(&test(
+        "{ n: Int }",
+        "{ n: String }",
+        r#"accepts({ n = false; later = abort "used" }, Cases)"#,
+    ));
+    assert!(message.contains("error: used"), "{message}");
+
+    let mut source = String::from("type A0<T> = { n: T }\ntype B0<T> = { n: String }\n");
+    for i in 1..=24 {
+        let j = i - 1;
+        source.push_str(&format!(
+            "type A{i}<T> = A{j}<T> | B{j}<T>\ntype B{i}<T> = B{j}<T> | A{j}<T>\n"
+        ));
+    }
+    source.push_str("fn accepts(x: Any, t: Type) { x is t }\n[accepts({ n = false }, A24<Int>), accepts({ n = false }, A24<Bool>)]");
+    assert_eq!(value(&source), "[false, true]");
+}
+
+#[test]
 fn repeated_alias_tests_keep_the_first_success_and_check_later_arguments() {
     values(&[
         (
