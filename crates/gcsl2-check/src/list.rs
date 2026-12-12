@@ -11,89 +11,106 @@ use crate::expr::{Operand, Operands};
 use crate::ty::Literal as LiteralTy;
 use crate::{Checker, Ty, Typed};
 
+/// Source list literals and command arguments have identical slot and spread
+/// semantics. Keep the individual types until a spread has unknown length.
+#[derive(Default)]
+pub(super) struct ListBuilder {
+    dynamic: bool,
+    missing: bool,
+    types: Vec<Ty>,
+    spreads: Vec<NodeId>,
+    items: Vec<ListSource>,
+}
+
+impl ListBuilder {
+    pub(super) fn item(&mut self, checker: &mut Checker<'_>, typed: Typed) {
+        self.types.push(typed.ty);
+        if let Some(node) = typed.node {
+            let slot = checker.slot(node);
+            self.items.push(ListSource::Slot(checker.slot_ref(slot)));
+        } else {
+            self.missing = true;
+        }
+    }
+
+    pub(super) fn spread(&mut self, typed: Typed) -> Result<(), Ty> {
+        if let Ty::Tuple(items) = &typed.ty {
+            self.types.extend(items.iter().cloned());
+        } else {
+            let Some(element) = typed.ty.as_list() else {
+                self.missing = true;
+                return Err(typed.ty);
+            };
+            self.types.push(element);
+            self.dynamic = true;
+        }
+        if let Some(node) = typed.node {
+            let index = u32::try_from(self.spreads.len()).expect("fewer than 2 ** 32 spreads");
+            self.items.push(ListSource::Spread(index));
+            self.spreads.push(node);
+        } else {
+            self.missing = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self, checker: &mut Checker<'_>, span: Span) -> Typed {
+        let ty = if self.dynamic {
+            Ty::List(Arc::new(Ty::union(self.types)))
+        } else {
+            Ty::Tuple(self.types.into())
+        };
+        let node = (!self.missing).then(|| {
+            checker.add(
+                NodeKind::List(ListNode {
+                    spreads: self.spreads,
+                    items: self.items,
+                }),
+                span,
+            )
+        });
+        Typed { node, ty }
+    }
+}
+
 impl Checker<'_> {
     /// `[a, b, ...rest]`. Each item gets a slot of its own, so that it is
     /// computed only if it is needed.
-    ///
-    /// A list literal has a tuple type, whose items keep their types: `[1,
-    /// "a"]` is `[1, "a"]`. A spread of a tuple adds its items; a spread of
-    /// a list of unknown length makes the whole a list of the union of
-    /// every item's type.
     pub(crate) fn list(&mut self, list: &ListExpr) -> Typed {
-        let span = self.span(list.syntax());
-        // Keep the positions until a spread of unknown length requires a union.
-        let mut fixed_length = true;
-        let mut element_types = Vec::new();
-        let mut spreads = Vec::new();
-        let mut items = Vec::new();
-        let mut ok = true;
+        let mut result = ListBuilder::default();
         for item in list.items() {
             match item {
                 ListItem::Expr(expr) => {
                     let typed = self.expr(&expr);
-                    element_types.push(typed.ty);
-                    match typed.node {
-                        Some(node) => {
-                            let slot = self.slot(node);
-                            items.push(ListSource::Slot(self.slot_ref(slot)));
-                        }
-                        None => ok = false,
-                    }
+                    result.item(self, typed);
                 }
                 ListItem::Spread(spread) => {
                     let Some(value) = spread.value() else {
-                        ok = false;
+                        result.missing = true;
                         continue;
                     };
                     let typed = self.expr(&value);
                     let value_span = self.span(value.syntax());
                     let typed = self.spread_iterable(typed, value_span);
-                    if let Ty::Tuple(spread_items) = &typed.ty {
-                        element_types.extend(spread_items.iter().cloned());
-                    } else if let Some(element) = typed.ty.as_list() {
-                        element_types.push(element);
-                        fixed_length = false;
-                    } else {
-                        if typed.ty != Ty::Error {
-                            let other = &typed.ty;
-                            self.report(
-                                Diagnostic::error(
-                                    format!(
-                                        "`...` in a list copies the items of a list, not of {}",
-                                        other.with_article()
-                                    ),
-                                    value_span,
-                                )
-                                .with_primary_label(format!("this is {}", other.with_article())),
-                            );
-                        }
-                        ok = false;
-                        continue;
-                    }
-                    match typed.node {
-                        Some(node) => {
-                            let index =
-                                u32::try_from(spreads.len()).expect("fewer than 2 ** 32 spreads");
-                            items.push(ListSource::Spread(index));
-                            spreads.push(node);
-                        }
-                        None => ok = false,
+                    if let Err(other) = result.spread(typed)
+                        && other != Ty::Error
+                    {
+                        self.report(
+                            Diagnostic::error(
+                                format!(
+                                    "`...` in a list copies the items of a list, not of {}",
+                                    other.with_article()
+                                ),
+                                value_span,
+                            )
+                            .with_primary_label(format!("this is {}", other.with_article())),
+                        );
                     }
                 }
             }
         }
-        let ty = if fixed_length {
-            Ty::Tuple(element_types.into())
-        } else {
-            Ty::List(Arc::new(Ty::union(element_types)))
-        };
-        if !ok {
-            return Typed { node: None, ty };
-        }
-        Typed::new(
-            self.add(NodeKind::List(ListNode { spreads, items }), span),
-            ty,
-        )
+        let span = self.span(list.syntax());
+        result.finish(self, span)
     }
 
     /// `a..b` or `a..=b`. Either end can be left out only in a slice, which

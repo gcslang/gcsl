@@ -831,6 +831,43 @@ fn multi_line_strings_lose_their_indentation() {
 }
 
 #[test]
+fn command_words_split_only_the_literal_text() {
+    programs(&[
+        (r#"cmd"""#, "[]"),
+        (
+            r#"cmd"  make\t-j{2 + 2}  a\nb ""#,
+            r#"["make", "-j4", "a", "b"]"#,
+        ),
+        (
+            r#"let s = "a b"; let empty = ""; cmd"cc -I{s}/include {empty} {s}{s}""#,
+            r#"["cc", "-Ia b/include", "", "a ba b"]"#,
+        ),
+        (
+            r#"let flags: List<String> = ["-g", "-DNAME=a b"]; cmd"cc {flags} {[]} -o {["my app", "x"]}""#,
+            r#"["cc", "-g", "-DNAME=a b", "-o", "my app", "x"]"#,
+        ),
+        (
+            r#"cmd"echo * 'x' $HOME ; | &&""#,
+            r#"["echo", "*", "'x'", "$HOME", ";", "|", "&&"]"#,
+        ),
+        (r#"cmd"ok {1 // 0}"[0]"#, r#""ok""#),
+        (
+            r#"let args: ["one", "two", String] = cmd"one {["two"]} {3}"; args"#,
+            r#"["one", "two", "3"]"#,
+        ),
+    ]);
+    for text in [
+        r#"cmd"pre{["a"]}""#,
+        r#"cmd"{["a"]}post""#,
+        r#"cmd"{["a"]}{1}""#,
+    ] {
+        let shown = failure(text);
+        assert!(shown.contains("a list needs a word of its own"), "{shown}");
+    }
+    assert!(failure(r#"cmd"echo {[1, 2]}""#).contains("list of strings"));
+}
+
+#[test]
 fn interpolation() {
     programs(&[
         (

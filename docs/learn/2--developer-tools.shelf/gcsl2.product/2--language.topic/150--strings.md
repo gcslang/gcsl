@@ -126,8 +126,26 @@ A raw string still loses the indentation of a multi-line string. A raw
 string can't hold its own delimiter; open it with more quotes instead:
 `r"""say "hi" """`.
 
-A name directly before a quote is always a tag. `r` is the only tag so far,
-and any other is an error.
+A name directly before a quote is always a tag.
+
+## Command arguments
+
+Use `cmd` to build a list of arguments. It splits the literal text on
+whitespace. Each interpolated value stays in its word, even an empty
+string or a name containing spaces. A list of strings in a word of its
+own contributes one argument per item.
+
+```gcsl
+let jobs = 4
+let flags = ["-s", "install"]
+let dir = "my build"
+cmd"make -j{jobs} {flags} DESTDIR={dir}"
+# ["make", "-j4", "-s", "install", "DESTDIR=my build"]
+```
+
+The tag builds the list without running a command. Shell operators,
+quotes and wildcards are ordinary text. To pass a single argument
+containing spaces, interpolate it as in the example.
 
 ## Operations
 
