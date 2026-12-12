@@ -1052,3 +1052,19 @@ type Error::KeyNotFound = { key: String }
 impl Error for Error::KeyNotFound {
     fn message(): String { "the object has no field {this.key}" }
 }
+
+# Ordered callbacks run in place. The checker selects these implementations
+# only when the argument is ordered. An unordered map or filter stays lazy.
+let fn mapInOrder<T, U>(items: Iterable<T>, f: (T) -> U): List<U> {
+    for item in items { f(item) }
+}
+
+let fn filterInOrder<T>(items: Iterable<T>, test: (T) -> Bool): List<T> {
+    for item in items if test(item) { item }
+}
+
+let fn foldInOrder<T, A>(items: Iterable<T>, start: A, f: (A, T) -> A): A {
+    let mut value = start
+    for item in items { value := f(value, item) }
+    value
+}

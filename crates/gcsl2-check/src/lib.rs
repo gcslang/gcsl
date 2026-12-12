@@ -2423,6 +2423,7 @@ impl Checker<'_> {
             overloads: std::collections::HashMap::new(),
             throughs: std::collections::HashMap::new(),
             object_calls: std::collections::HashMap::new(),
+            ordered_methods: std::collections::HashMap::new(),
             through_given: None,
             open_type_ok: None,
             open_types: std::collections::HashMap::new(),
@@ -2506,6 +2507,7 @@ impl Checker<'_> {
                 && self.def_calls.is_empty()
                 && self.changed_defs.is_empty()
                 && self.dispatches.is_empty()
+                && self.ordered_methods.is_empty()
                 && self.overloads.is_empty()
                 && self.throughs.is_empty()
                 && self.open_types.is_empty()
@@ -2696,6 +2698,7 @@ impl Checker<'_> {
             overloads: HashMap::new(),
             throughs: HashMap::new(),
             object_calls: HashMap::new(),
+            ordered_methods: HashMap::new(),
             through_given: None,
             open_type_ok: None,
             open_types: HashMap::new(),
@@ -3159,6 +3162,9 @@ pub(crate) struct Checker<'a> {
     /// object, read as what a call calls, by where each is read, until the
     /// call works out its result's type from the value it is called on.
     object_calls: std::collections::HashMap<Span, traits::ObjectCall>,
+    /// Direct calls of bundled methods that have a separate implementation
+    /// when their callback is ordered. Consumed as each call is checked.
+    ordered_methods: std::collections::HashMap<Span, function::OrderedMethod>,
     /// The type of the value last given to a method read through a type,
     /// before it was given the type named.
     through_given: Option<Ty>,

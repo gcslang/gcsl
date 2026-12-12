@@ -4217,10 +4217,16 @@ impl Checker<'_> {
                 None => receiver,
             };
             let node = self.candidate_node(*only, receiver, span)?;
+            if self.method_callee == Some(span) {
+                self.offer_ordered_method(span, receiver, name, [only.source]);
+            }
             return Some(Typed::new(node, Ty::Function(ty)));
         }
         // Found while the program runs: each candidate tested, most
         // specific first, and the last taking every value left.
+        if self.method_callee == Some(span) {
+            self.offer_ordered_method(span, receiver, name, candidates.iter().map(|c| c.source));
+        }
         let mut tests = Vec::with_capacity(candidates.len());
         let mut arms = Vec::with_capacity(candidates.len());
         let mut guards = Vec::new();

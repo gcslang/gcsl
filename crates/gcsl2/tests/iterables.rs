@@ -540,6 +540,36 @@ let xs: List<Int> = [1, 2, 3]
 }
 
 #[test]
+fn ordered_callbacks_do_not_escape_into_lazy_results() {
+    let defs = r#"
+fn test(n: Int) -> Bool { if n == 3 { throw "third" }; n == 1 }
+fn map(n: Int) -> Int { if n == 3 { throw "third" }; n * 10 }
+fn add(a: Int, b: Int) -> Int { if b == 3 { throw "third" }; a + b }
+let xs: List<Int> = [1, 2, 3]
+"#;
+    for call in [
+        "xs.map(map)",
+        "xs.filter(test)",
+        "xs.map(n => map(n)).first()",
+        "xs.fold(0, add)",
+        "xs.reduce(add)",
+        "(1..4).map(map)",
+        "(1..4).filter(test)",
+    ] {
+        let shown = failure(&format!("{defs}let _unused = {call}\nxs"));
+        assert!(shown.starts_with("error: third"), "{call}: {shown}");
+    }
+    let text = format!(
+        "{defs}let ys = xs.take(2)\n[ys.map(map), ys.filter(test), ys.fold(0, add), ys.reduce(add), try xs.map(map) catch []]"
+    );
+    assert_eq!(value(&text), "[[10, 20], [1], 3, 3, []]");
+    let text = format!(
+        "{defs}let mut seen = []\nlet ys = xs.take(2).map(n => {{ seen += [n]; map(n) }})\n[seen, ys]"
+    );
+    assert_eq!(value(&text), "[[1, 2], [10, 20]]");
+}
+
+#[test]
 fn unordered_accumulators_still_leave_unused_work_alone() {
     for call in [
         "xs.fold(0, (_prev, n) => if n == 1 { throw \"one\" } else { n })",

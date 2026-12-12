@@ -409,3 +409,12 @@ let extern "builtin" fn isKey(value: Any): Bool
 # Each is `Any`, so that no object is converted to be given or taken.
 let extern "builtin" fn keysHave(levels: Any, single: Any): Bool
 let extern "builtin" fn keysWith(levels: Any, single: Any): Any
+
+let fn reduceInOrder<T>(items: Iterable<T>, f: (T, T) -> T): T? {
+    let started = listNext(items.toList())
+    if started is None { return none }
+    let [head, rest] = started
+    let mut value = head
+    for item in rest { value := f(value, item) }
+    value
+}

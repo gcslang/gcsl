@@ -54,8 +54,10 @@ mod answers;
 mod arguments;
 mod dependencies;
 mod inspect;
+mod ordered_method;
 
 pub(crate) use arguments::{ArgumentTarget, Matched};
+pub(crate) use ordered_method::OrderedMethod;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -3692,6 +3694,7 @@ impl Checker<'_> {
             self.note_def_call(def);
         }
         let site = self.calling();
+        let ordered_method = self.ordered_methods.remove(&callee_span);
         let function = match callee.ty.unfold() {
             Ty::Function(function) => function.clone(),
             Ty::Lambda(lambda) => {
@@ -3739,6 +3742,10 @@ impl Checker<'_> {
             }
         };
 
+        let mut function = function;
+        if let Some(method) = ordered_method {
+            method.allow_ordered(&mut function);
+        }
         let mut spreads = self.spreads(args);
         let matched = self.match_args(
             &function.params,
@@ -3811,6 +3818,11 @@ impl Checker<'_> {
             // could not come back.
             if let Some(provider) = callee_operation
                 && let (StateArg::Changes(changed), Some(at)) = (&state, given_span)
+                && !(ordered_method.is_some()
+                    && self
+                        .last_given
+                        .as_ref()
+                        .is_some_and(|given| self.ordered_argument(given)))
             {
                 let names: Vec<String> = changed
                     .iter()
@@ -3862,11 +3874,23 @@ impl Checker<'_> {
                 ty: function.result.clone(),
             };
         }
+        let mut function = function;
+        let mut callee_node = callee.node.expect("checked above");
+        if let Some(method) = ordered_method
+            && self.ordered_argument(&given_args[method.index])
+        {
+            let Some(node) = self.ordered_implementation(method, span) else {
+                return Typed::ERROR;
+            };
+            callee_node = node;
+            method.run_in_place(&mut function, &mut states);
+            slots.insert(0, Some(method.receiver));
+            omitted.insert(0, false);
+        }
         let ty = self.call_result(&function, &given_args);
         let throws = self.call_throws(&function, &given_args, in_place.or(callee_binding));
         // An ordered call is a step of the code it is in: see `steps`.
         let stepped = self.call_ordered(&function, &given_args, in_place.is_some(), span);
-        let mut callee_node = callee.node.expect("checked above");
         let given_slots = slots.clone();
         let mut args: Vec<Option<gcsl2_runtime::ir::SlotRef>> = slots
             .into_iter()
@@ -4423,6 +4447,7 @@ impl Checker<'_> {
             ));
             return (None, false, false);
         }
+        self.last_given = Some(crate::failure::GivenArg::Value(item.ty.clone()));
         self.argument_slot(item, &param.ty, span, true)
     }
 

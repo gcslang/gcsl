@@ -158,7 +158,18 @@ bounds, without going through its integers:
 
 ## How much is computed
 
-The methods compute only as much as is asked of them, as a list does.
+An ordered callback makes the method run where you write it. For example,
+the following `map` prints all three numbers in order, even though only the
+first result is read. `filter`, `fold`, and `reduce` also run ordered
+callbacks in place.
+
+```gcsl
+let doubled = [1, 2, 3].map(n => { print(n); n * 2 })
+doubled.first()    # 2
+```
+
+With unordered callbacks the methods compute only as much as is asked of
+them, as a list does.
 
 - A method that gives a sequence makes it at once, and finds its items,
   and its length, as they are needed:
@@ -170,9 +181,8 @@ The methods compute only as much as is asked of them, as a list does.
 
 - Each item is tested at most once, however many times the result is read,
   and the methods that ask a question stop at the item that answers it.
-- A sequence keeps the callable it was given, and calls it as its items are
-  needed. So a callable given to one can't be ordered, and can't be a lambda
-  that changes its caller's bindings. A method that gives one value, such as
+- A lazy sequence keeps the callable it was given and calls it as its items
+  are needed. That callable can't change its caller's bindings. A method that gives one value, such as
   `isAny` or `fold`, runs its callable where it is called, so a lambda given
   to it can change bindings:
 
