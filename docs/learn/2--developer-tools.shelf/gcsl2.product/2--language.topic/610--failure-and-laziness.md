@@ -37,8 +37,15 @@ x
 In a language that computes `bad` where it is written, the failure happens
 on the second line, before the `try` exists. GCSL 2 computes `bad` only
 when the `try` needs it, but the failure still belongs to the second line,
-so the `try` doesn't catch it. The checker warns that the `try` is around
-code that can't fail, since nothing written inside it can.
+so the `try` doesn't catch it. The checker points to the declaration of
+`bad`. Put the `try` around the operation that can fail. If each caller
+needs to choose its own fallback, put the operation in a function.
+
+```gcsl
+let xs: List<Int> = [1, 2]
+fn read(): Int { xs[5] }
+try read() catch 0
+```
 
 Each value remembers the `try` that was running where it was made, if any.
 However late the value is computed, a failure in it goes to that `try`, if

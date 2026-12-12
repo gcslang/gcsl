@@ -96,6 +96,18 @@ fn a_failure_is_handled_where_its_code_is_written() {
 }
 
 #[test]
+fn a_try_around_a_name_explains_where_to_handle_the_failure() {
+    let shown = failure(&with_xs("let bad = xs[5]\ntry (bad)"));
+    assert!(shown.contains("`bad` is declared here"), "{shown}");
+    assert!(shown.contains("around the call"), "{shown}");
+    assert!(!shown.contains("its `catch`"), "{shown}");
+    assert_eq!(
+        value(&with_xs("fn read(): Int { xs[5] }\ntry read() catch 0")),
+        "0"
+    );
+}
+
+#[test]
 fn an_unused_local_in_a_try_never_runs() {
     assert_eq!(
         value(&with_xs(

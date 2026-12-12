@@ -1147,8 +1147,23 @@ impl Checker<'_> {
                 .try_token()
                 .map_or(span, |token| Span::new(self.file, token.text_range()));
             let mut diagnostic =
-                Diagnostic::warning("this `try` is around code that cannot fail", at)
-                    .with_note("nothing in it can throw, so its `catch` never runs");
+                Diagnostic::warning("this `try` is around code that cannot fail", at);
+            if let Some(gcsl2_syntax::ast::Expr::Name(name)) =
+                body_expr.as_ref().map(crate::function::unparenthesized)
+                && let Some(read) = self.read_of(&name)
+            {
+                let binding = &self.scopes.bindings[read.binding.0];
+                diagnostic = diagnostic
+                    .with_label(binding.name_span, format!("`{}` is declared here", binding.name))
+                    .with_note("reading a name cannot catch a failure in the code that gave it its value")
+                    .with_help("put `try` around that code, or move it into a function and put `try` around the call");
+            } else if expr.catch().is_some() {
+                diagnostic =
+                    diagnostic.with_note("nothing in it can throw, so its `catch` never runs");
+            } else {
+                diagnostic = diagnostic
+                    .with_note("nothing in it can throw, so it always gives the original value");
+            }
             // It still waits for the ordered calls in it, which changes
             // only when a host is given the calls after it.
             if errors.steps > 0 {

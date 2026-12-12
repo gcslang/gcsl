@@ -5,10 +5,13 @@ expression: "failure(&with_xs(\"let bad = xs[5]\\nlet x = try bad catch 0\\nx\")
 warning: this `try` is around code that cannot fail
   ╭▸ input:3:9
   │
+2 │ let bad = xs[5]
+  │     ─── `bad` is declared here
 3 │ let x = try bad catch 0
   │         ━━━
   │
-  ╰ note: nothing in it can throw, so its `catch` never runs
+  ├ note: reading a name cannot catch a failure in the code that gave it its value
+  ╰ help: put `try` around that code, or move it into a function and put `try` around the call
 
 error: this index is out of range
   ╭▸ input:2:14

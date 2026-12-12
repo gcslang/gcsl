@@ -6,9 +6,12 @@ warning: this `try` is around code that cannot fail
   ╭▸ input:1:28
   │
 1 │ fn safe(value: Int): Int { try value catch 0 }
-  │                            ━━━
+  │         ┬────              ━━━
+  │         │
+  │         `value` is declared here
   │
-  ╰ note: nothing in it can throw, so its `catch` never runs
+  ├ note: reading a name cannot catch a failure in the code that gave it its value
+  ╰ help: put `try` around that code, or move it into a function and put `try` around the call
 
 error: division by zero
   ╭▸ input:2:11
