@@ -37,6 +37,32 @@ fn values(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn duplicate_type_fields_are_local_to_each_run_between_spreads() {
+    for count in [0, 15, 16, 17, 40] {
+        let pad = (0..count)
+            .map(|i| format!("v{i}: Int; "))
+            .collect::<String>();
+        for (first, next, name) in [
+            ("f", "f?", "f"),
+            ("f?", "f", "f"),
+            ("f", r#"["f"]"#, "f"),
+            (r#"["f"]"#, "f", "f"),
+            ("[true | 7]", "[7]", "[7]"),
+            ("[none]", "[none]", "[None]"),
+        ] {
+            let source = format!("type R = {{ {first}: Int; {pad}{next}: String }}; 1");
+            let error = failure(&source);
+            assert!(
+                error.contains(&format!("lists the field `{name}` twice")),
+                "{source}: {error}"
+            );
+        }
+        let source = format!("type R = {{ f: Int; {pad}...{{ p: String }}; f: String }}; 1");
+        assert_eq!(value(&source), "1");
+    }
+}
+
+#[test]
 fn wide_views_keep_runtime_order_and_hide_unlisted_names_and_other_keys() {
     for count in [31, 32, 64] {
         let fields = (0..count)
