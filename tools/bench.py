@@ -114,13 +114,15 @@ def strings(n):
     start = f"i * 8 % {len(text) - 6}"
     loops = f'let t = "{text}"\nlet mut count = 0\nfor i in 0..{n} '
     yield "unicode-window", loops + f"{{ count += t[{start}..{start} + 6].len() }}\ncount", str(6 * n)
+    lengths = f'let t = "é/📦".repeat(120000)\nlet mut count = 0\nfor _i in 0..{n} '
+    yield "unicode-length", lengths + "{ count += t.len() }\ncount", str(360000 * n)
     byte_loop = f'let b = "{text}".toBytes()\nlet mut count = 0\nfor _i in 0..{n} '
     yield "whole-bytes", byte_loop + "{ count += b[..].len() }\ncount", str(len(text.encode()) * n)
 
 
 def catalogue(directory, recipes):
     """Sample legacy recipe metadata as data only, without running any recipe."""
-    groups, expected = [], []
+    groups, expected, packages = [], [], {}
     (directory / "mod.gcsl").write_text("")
     for path in sorted(recipes.glob("*/package.gcsl")):
         build = path.with_name("build.gcsl")
@@ -135,6 +137,9 @@ def catalogue(directory, recipes):
             deps = re.findall(r'"([A-Za-z0-9_.+-]+)"\s*=', body)
             rows.append(f'{{ name = "{name}"; version = "{version}"; deps = {json.dumps(deps)} }}')
             expected.append(f"{name}-{version} {','.join(deps)}")
+            # Several recipes can declare the same output. Retain all of
+            # them in the object workloads, in the original source order.
+            packages[f"{name}@{len(packages)}"] = rows[-1]
         if rows:
             group = f"p{len(groups):04}"
             (directory / group).mkdir()
@@ -152,6 +157,31 @@ def catalogue(directory, recipes):
         for suffix, prefix, values in [("", "", flat), ("-imports", imports, spreads)]:
             text = f"{prefix}let packages{annotation} = [{values}]\n{result}"
             yield name + suffix, text, json.dumps(expected)
+
+    fields = ";\n".join(f"[{json.dumps(key)}] = {row}" for key, row in packages.items())
+    code = f"let packages = {{ {fields} }}\n"
+    keys = list(packages)
+    chosen = ", ".join(map(json.dumps, keys[::2]))
+    yield "entries", code + "packages.entries().len()", str(len(keys))
+    yield "pick", code + f"packages.pick({chosen}).keys()", json.dumps(keys[::2])
+    yield "omit", code + f"packages.omit({chosen}).keys()", json.dumps(keys[1::2])
+    probes = keys[::max(1, len(keys) // 64)]
+    calls = ", ".join(f"packages.has({json.dumps(key)})" for key in probes)
+    # Check a miss as well, with a key whose absence is decided at run time.
+    probe = code + 'let absent: String = "missing"\n' + f"[{calls}, packages.has(absent)]"
+    yield "membership", probe, json.dumps([True] * len(probes) + [False])
+
+
+def arguments(n):
+    # Keep the amount of argument syntax roughly fixed as the signature grows.
+    params = ", ".join(f"_p{i}: Int" for i in range(n))
+    declaration = f"fn select({params}): Int {{ _p0 }}\n"
+    for case in ("positional", "named"):
+        args = ", ".join(
+            str(i) if case == "positional" else f"_p{i} = {i}" for i in reversed(range(n))
+        )
+        calls = ", ".join([f"select({args})"] * max(1, 24576 // n))
+        yield case, declaration + f"[{calls}][0]", str(n - 1 if case == "positional" else 0)
 
 
 def definitions(directory, n):
@@ -226,7 +256,7 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument("--suite", choices=("records", "collections", "unions", "effects",
-                                           "definitions", "strings", "imports", "both"), default="both")
+                                           "definitions", "strings", "imports", "arguments", "both"), default="both")
     choice.add_argument("--catalogue", type=Path, help="read metadata from a Peios pkgs checkout")
     parser.add_argument("--sizes", nargs="+", type=int)
     args = parser.parse_args()
@@ -255,6 +285,7 @@ def main():
             (records, [500, 1000, 2000]),
             (collections, [2000, 4000, 8000]),
             (strings, [2000, 4000, 8000]),
+            (arguments, [512, 4096, 8192]),
             (unions, [500, 1000, 2000]),
         ]:
             if suite.__name__ not in selected:
