@@ -663,10 +663,17 @@ impl Checker<'_> {
     /// computation's builder's table, in the table's order: what a
     /// definition checked alone gives with its part, so that the program
     /// that links it finds each.
-    pub(crate) fn operation_places(&self) -> Vec<Span> {
-        let mut places = self.operations.clone();
-        places.sort_by_key(|(_, op)| op.index());
-        places.into_iter().map(|(place, _)| place).collect()
+    pub(crate) fn take_operation_places(&mut self) -> Vec<Span> {
+        // Appended in lockstep with the builder, including when a
+        // declaration's provisional operations are rolled back.
+        std::mem::take(&mut self.operations)
+            .into_iter()
+            .enumerate()
+            .map(|(index, (place, op))| {
+                debug_assert_eq!(index, op.index());
+                place
+            })
+            .collect()
     }
 
     /// The place in the program's table of the operation of the `extern

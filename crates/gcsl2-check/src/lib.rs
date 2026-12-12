@@ -1110,25 +1110,7 @@ impl Declared {
             .filter(|_| !self.unlinked)
             .and_then(|node| std::mem::take(&mut checker.builder).finish_apart(node));
         let part = part.map(Arc::new);
-        // What is at each place of its own tables, which a program that
-        // links its fragment puts in its own: its builder's started empty.
-        let types = std::mem::take(&mut checker.rt_decls);
-        let mut coercions = std::mem::take(&mut checker.recursive_coercions);
-        coercions.sort_by_key(|(_, index)| *index);
-        let coercions: Vec<Ty> = coercions.into_iter().map(|(ty, _)| ty).collect();
-        let operations = checker.operation_places();
-        if let Some(part) = &part {
-            debug_assert_eq!(
-                part.table_sizes(),
-                (types.len(), coercions.len()),
-                "what is at each place of an answer's tables is known"
-            );
-            debug_assert_eq!(
-                part.operations().len(),
-                operations.len(),
-                "where each operation of an answer's table is declared is known"
-            );
-        }
+        let tables = checker.take_tables(part.as_deref());
         // What this computation changed of the program's bindings that
         // says how they are used, which checking the program needs.
         let flags: Vec<_> = checker
@@ -1163,9 +1145,7 @@ impl Declared {
             builds_apart: builds_apart || part.is_some(),
             needs_message,
             links,
-            types,
-            coercions,
-            operations,
+            tables,
             mentions,
             flags,
             excused,
@@ -1458,11 +1438,7 @@ impl Declared {
                 .finish_apart(root)
                 .map(Arc::new)
         };
-        let types = std::mem::take(&mut checker.rt_decls);
-        let mut coercions = std::mem::take(&mut checker.recursive_coercions);
-        coercions.sort_by_key(|(_, index)| *index);
-        let coercions: Vec<Ty> = coercions.into_iter().map(|(ty, _)| ty).collect();
-        let operations = checker.operation_places();
+        let tables = checker.take_tables(part.as_deref());
         let flags = checker
             .scopes
             .bindings
@@ -1506,9 +1482,7 @@ impl Declared {
             once: reports.once.into_boxed_slice(),
             part,
             links,
-            types,
-            coercions,
-            operations,
+            tables,
             scope,
             bindings,
             constants,
@@ -1557,11 +1531,8 @@ pub struct CheckedUnit {
     needs_message: bool,
     /// What each of its part's globals reads.
     links: Vec<Link>,
-    /// What is at each place of its part's own tables: see
-    /// [`CheckedDefinition`].
-    types: Vec<Arc<ty::TypeDef>>,
-    coercions: Vec<Ty>,
-    operations: Vec<Span>,
+    /// Metadata for linking the unit's fragment, only if it uses tables.
+    tables: Option<Box<Tables>>,
     /// Its scope, as checking left it, its bindings numbered in the
     /// computation: those from `threshold` on are its own. `bindings` holds
     /// those, and those of the program's that its statements changed.
@@ -1921,18 +1892,8 @@ struct DefinitionCheck {
     /// there: the definitions it took from their answers, and the fields of
     /// units whose statements it took from theirs.
     links: Vec<Link>,
-    /// The type declaration at each place of its part's own table, which
-    /// a program that links the part puts in its own: see
-    /// [`gcsl2_runtime::ir::Fragment::retabled`].
-    types: Vec<Arc<ty::TypeDef>>,
-    /// The type, an alias that refers to itself, that the conversion at
-    /// each place of its part's own table converts to, which a program
-    /// that links the part puts in its own.
-    coercions: Vec<Ty>,
-    /// Where the `extern fn` of the operation at each place of its part's
-    /// own table is written, by which a program that links the part finds
-    /// it in its own: see [`operation`].
-    operations: Vec<Span>,
+    /// Metadata for linking the shared fragment, only if it uses tables.
+    tables: Option<Box<Tables>>,
     /// Each file its computation's code mentions, by the file the code is
     /// in, with where it first does: see [`steps`].
     mentions: Vec<((FileId, FileId), Span)>,
@@ -1980,6 +1941,23 @@ impl CheckedDefinition {
     }
 }
 
+/// What is at each place of a part's own tables, which a program that
+/// links the part puts in its own: see [`Checker::retabled`].
+struct Tables {
+    /// The type declaration at each place of its part's own table, which
+    /// a program that links the part puts in its own: see
+    /// [`gcsl2_runtime::ir::Fragment::retabled`].
+    types: Vec<Arc<ty::TypeDef>>,
+    /// The type, an alias that refers to itself, that the conversion at
+    /// each place of its part's own table converts to, which a program
+    /// that links the part puts in its own.
+    coercions: Vec<Ty>,
+    /// Where the `extern fn` of the operation at each place of its part's
+    /// own table is written, by which a program that links the part finds
+    /// it in its own: see [`operation`].
+    operations: Vec<Span>,
+}
+
 /// A top-level definition's body, checked alone, built apart from any
 /// program: a fragment whose root holds a function of it, which captures
 /// nothing, in `slot`.
@@ -1989,14 +1967,6 @@ impl CheckedDefinition {
 /// an answer then keeps its builder, which holds far more than the
 /// fragment, and a run of 3,000 directories took 40 MB more and was
 /// slower, for 2% less time checking the module on one thread.
-/// What is at each place of a part's own tables, which a program that
-/// links the part puts in its own: see [`Checker::retabled`].
-struct Tables<'a> {
-    types: &'a [Arc<ty::TypeDef>],
-    coercions: &'a [Ty],
-    operations: &'a [Span],
-}
-
 struct Body {
     slot: Slot,
     /// Its fragment, which the other definitions of its group share.
@@ -2004,6 +1974,22 @@ struct Body {
 }
 
 impl Checker<'_> {
+    /// Only linked fragments need to translate table indices. An editor
+    /// answer or a fragment without tables keeps no translation data.
+    fn take_tables(&mut self, part: Option<&gcsl2_runtime::ir::Part>) -> Option<Box<Tables>> {
+        let part = part.filter(|part| part.uses_tables())?;
+        let types = std::mem::take(&mut self.rt_decls);
+        let coercions = std::mem::take(&mut self.recursive_coercions);
+        let operations = self.take_operation_places();
+        debug_assert_eq!(part.table_sizes(), (types.len(), coercions.len()));
+        debug_assert_eq!(part.operations().len(), operations.len());
+        Some(Box::new(Tables {
+            types,
+            coercions,
+            operations,
+        }))
+    }
+
     fn unlinked(&self) -> bool {
         self._declared.as_ref().is_some_and(|d| d.unlinked)
     }
@@ -2074,14 +2060,9 @@ impl Checker<'_> {
                             .as_ref()
                             .expect("a definition read through a global has a body");
                         let answer = &answer.computation;
-                        let tables = Tables {
-                            types: &answer.types,
-                            coercions: &answer.coercions,
-                            operations: &answer.operations,
-                        };
                         let links = self.part_links(&answer.links);
                         gcsl2_runtime::ir::Linked {
-                            fragment: self.retabled(&tables, &body.part),
+                            fragment: self.retabled(answer.tables.as_deref(), &body.part),
                             slot: body.slot,
                             links,
                         }
@@ -2095,14 +2076,9 @@ impl Checker<'_> {
                             .part
                             .as_ref()
                             .expect("a unit's answer whose slot is read has a part");
-                        let tables = Tables {
-                            types: &answer.types,
-                            coercions: &answer.coercions,
-                            operations: &answer.operations,
-                        };
                         let links = self.part_links(&answer.links);
                         gcsl2_runtime::ir::Linked {
-                            fragment: self.retabled(&tables, part),
+                            fragment: self.retabled(answer.tables.as_deref(), part),
                             slot,
                             links,
                         }
@@ -2115,7 +2091,7 @@ impl Checker<'_> {
                 let inspect = self.modules.inspects();
                 let members = inspect.then(|| self.inspected_members());
                 let traits = self.runtime_traits(inspect);
-                operations = self.operation_places();
+                operations = self.take_operation_places();
                 let mut program = self.builder.finish_linked(node, linked);
                 program.set_listed_definitions(listed);
                 if let Some(members) = members {
@@ -2192,12 +2168,13 @@ impl Checker<'_> {
     /// written, so that identical calls of it are one call.
     fn retabled(
         &mut self,
-        tables: &Tables<'_>,
+        tables: Option<&Tables>,
         part: &Arc<gcsl2_runtime::ir::Part>,
     ) -> Arc<gcsl2_runtime::ir::Fragment> {
-        if !part.uses_tables() {
+        let Some(tables) = tables else {
+            debug_assert!(!part.uses_tables());
             return Arc::clone(part.fragment());
-        }
+        };
         let key = Arc::as_ptr(part.fragment());
         if let Some(fragment) = self.retabled.get(&key) {
             return Arc::clone(fragment);
@@ -3077,9 +3054,9 @@ pub(crate) struct Checker<'a> {
     /// The members of implicit enums, by their identities, which are their
     /// enums' and their names: see [`Checker::implicit_member`].
     implicit_members: layered::Layered<ty::DeclId, std::sync::Arc<ty::TypeDef>>,
-    /// The conversions made for types that refer to themselves, and where
-    /// each is in the program's table.
-    recursive_coercions: Vec<(Ty, u32)>,
+    /// The type converted to at each position in the program's table of
+    /// recursive conversions.
+    recursive_coercions: Vec<Ty>,
     /// The operation of each `extern fn` this computation put in the
     /// program's table, by where the `extern fn` is written: see
     /// [`operation`].

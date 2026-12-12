@@ -870,11 +870,12 @@ impl Checker<'_> {
     /// that refers to itself, whose conversion does too, putting it there
     /// if it is not yet.
     pub(crate) fn recursive_coercion(&mut self, ty: &Ty) -> u32 {
-        if let Some((_, index)) = self.recursive_coercions.iter().find(|(made, _)| made == ty) {
-            return *index;
+        if let Some(index) = self.recursive_coercions.iter().position(|made| made == ty) {
+            return u32::try_from(index).expect("the builder reserved this conversion");
         }
         let index = self.builder.reserve_coercion();
-        self.recursive_coercions.push((ty.clone(), index));
+        debug_assert_eq!(index as usize, self.recursive_coercions.len());
+        self.recursive_coercions.push(ty.clone());
         let Ty::Named(named) = ty else {
             unreachable!("a conversion that refers to itself is to a declared type")
         };
