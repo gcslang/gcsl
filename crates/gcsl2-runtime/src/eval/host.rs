@@ -74,6 +74,11 @@ impl Machine<'_> {
                 .take(fixed)
                 .skip(args.len())
                 .any(|param| !param.default)
+            // A generic instance can require an argument whose default
+            // does not fit this instance (a document's target type).
+            || instance.as_ref().is_some_and(|instance| {
+                instance.shape.params.iter().skip(args.len()).any(|param| !param.default && !param.rest)
+            })
         {
             return Err(host_call_error(
                 place,

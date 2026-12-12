@@ -950,6 +950,89 @@ fn a_host_can_call_a_callable_with_arguments_including_rest_arguments() {
 }
 
 #[test]
+fn a_document_reader_infers_its_type_only_from_the_selected_witness() {
+    for text in [
+        r#"import "json"
+import Data from "data"
+let data: Data = json.parse("1")
+data"#,
+        r#"import "json"
+type Config = { jobs: Int }
+let n: Int = json.parse("{{\"jobs\": 4}}", into = Config).jobs
+n"#,
+        r#"import parse from "json"
+let read = parse<Int>
+let n: Int = read("2", into = Int)
+n"#,
+    ] {
+        program(load(Bindings::new(), text));
+    }
+    for (text, expected) in [
+        (
+            r#"import "json"
+let n: Int = json.parse("1")
+n"#,
+            "its value is a `Data`",
+        ),
+        (
+            r#"import parse from "json"
+parse<Int>("1")"#,
+            "missing the parameter `into`",
+        ),
+        (
+            r#"import parse from "json"
+let read = parse<Int>
+read("1")"#,
+            "missing the parameter `into`",
+        ),
+        (
+            r#"type Data = String
+fn parse<T>(into: Type<T> = Data) { into }
+parse()"#,
+            "this default",
+        ),
+        (
+            r#"extern "builtin" fn dataDecode<T>(value: Any, into: Type, allowExtra: Bool): T
+dataDecode<Int>(1, String, false)"#,
+            "does not fit the primitive",
+        ),
+    ] {
+        let loaded = load(Bindings::new(), text);
+        assert!(
+            loaded.program.is_none()
+                && loaded
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains(expected)),
+            "{text}\n{:?}",
+            loaded.diagnostics
+        );
+    }
+}
+
+#[test]
+fn a_host_cannot_omit_the_witness_of_a_specialized_reader() {
+    let program = program(load(
+        Bindings::new(),
+        "import parse from \"json\"\nparse<Int>",
+    ));
+    let handle = drive(program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::Callable(callable)) = handle.view() else {
+        panic!("expected a callable")
+    };
+    let failure = drive(program.test_request(Want::Call {
+        callable,
+        args: vec![program.handle("1".into()).unwrap()],
+    }))
+    .unwrap_err();
+    assert!(
+        failure.diagnostic.message.contains("host could not call"),
+        "{:?}",
+        failure.diagnostic
+    );
+}
+
+#[test]
 fn a_host_call_still_converts_an_unprojected_record_argument() {
     let program = program(load(
         Bindings::new(),

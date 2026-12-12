@@ -890,6 +890,9 @@ pub struct TypeVar {
     /// a parameter of: a bound can name that declaration, as in `type
     /// Box<T: Box<Int> | Int>`, a cycle of references. See [`Meanings`].
     bound: Mutex<Option<Ty>>,
+    /// The concrete type supplied by a bundled document reader's
+    /// omitted Type<T> argument. It does not constrain explicit types.
+    pub(crate) default_type: OnceLock<Arc<Ty>>,
     /// Whether an object type spreads it, so that only objects can be
     /// given for it.
     spread: AtomicBool,
@@ -905,6 +908,7 @@ impl TypeVar {
             id,
             name,
             bound: Mutex::new(None),
+            default_type: OnceLock::new(),
             spread: AtomicBool::new(false),
             keyed: AtomicBool::new(false),
         }

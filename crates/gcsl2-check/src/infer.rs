@@ -38,6 +38,35 @@ use crate::{Checker, Ty, Typed};
 pub(crate) type Found = HashMap<DeclId, Vec<(Ty, Span)>>;
 
 impl Checker<'_> {
+    /// The bundled readers accept Type<T> = Data. Their default supplies
+    /// T only when no type is given. Ordinary user defaults must still
+    /// fit every instantiation, as must a replacement module's defaults.
+    pub(crate) fn document_default(
+        &self,
+        id: Option<crate::function::DefId>,
+        expected: &Ty,
+        given: &Ty,
+    ) -> bool {
+        let (Some(id), Ty::Type(inner), Ty::Exact(default)) = (id, expected, given) else {
+            return false;
+        };
+        let (Ty::Var(var), Ty::Named(data)) = (inner.as_ref(), default.as_ref()) else {
+            return false;
+        };
+        let Some(unit) = self.defs[id.0].unit() else {
+            return false;
+        };
+        if !(self.modules.is_library(unit) || self.modules.is_standard_contract(unit))
+            || !matches!(self.modules.module_name(unit), Some("json" | "toml"))
+            || &*self.def_name(id) != "parse"
+            || &*data.def.name != "Data"
+            || !default.fits(&var.bound())
+        {
+            return false;
+        }
+        var.default_type.get_or_init(|| default.clone()) == default
+    }
+
     /// The argument at `range`, if it was checked already to work out a
     /// generic call's type arguments.
     pub(crate) fn take_prechecked(&mut self, range: TextRange) -> Option<Typed> {
@@ -224,15 +253,18 @@ impl Checker<'_> {
             unify(&param.ty, &typed.ty, vars, &mut found, at);
         }
 
-        // Each type parameter takes the union of the types found for it, or
-        // its bound if none was.
+        // An omitted type witness can supply a concrete default. Other
+        // unconstrained parameters still take their bounds.
         let mut map: HashMap<DeclId, Ty> = HashMap::new();
         let mut ok = true;
         for var in vars {
             let candidates = found.remove(var.id()).unwrap_or_default();
             let at = candidates.first().map_or(span, |(_, at)| *at);
             let ty = if candidates.is_empty() {
-                var.bound().substitute(&map)
+                var.default_type.get().map_or_else(
+                    || var.bound().substitute(&map),
+                    |default| (**default).clone(),
+                )
             } else {
                 Ty::union(candidates.into_iter().map(|(ty, _)| ty))
             };
@@ -390,7 +422,23 @@ pub(crate) fn instance(function: &FnTy, map: &HashMap<DeclId, Ty>) -> FnTy {
     }))
     .substitute(map);
     match substituted {
-        Ty::Function(function) => (*function).clone(),
+        Ty::Function(mut instance) => {
+            // Specializing parse<Config> must not permit an omitted
+            // argument to supply Data where Config was promised. This
+            // applies to a function kept as a value as well as a call.
+            for (index, param) in function.params.iter().enumerate() {
+                if param.default
+                    && let Ty::Type(witness) = &param.ty
+                    && let Ty::Var(var) = witness.as_ref()
+                    && let Some(default) = var.default_type.get()
+                    && let Some(given) = map.get(var.id())
+                    && !default.fits(given)
+                {
+                    Arc::make_mut(&mut instance).params[index].default = false;
+                }
+            }
+            Arc::unwrap_or_clone(instance)
+        }
         _ => unreachable!("a callable type stays one"),
     }
 }

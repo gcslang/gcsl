@@ -460,9 +460,17 @@ impl Checker<'_> {
         let input = receiver
             .iter()
             .chain(ty.params.iter().map(|param| &param.ty));
-        // A property isn't an arbitrary value. Its type argument is the
-        // result type, including the optional or repeated case.
-        let fits = if builtin == Builtin::InspectProperty {
+        let fits = if builtin == Builtin::DataDecode {
+            // The runtime only produces the type it was given. A
+            // wider witness would let a declaration promise any result.
+            matches!((&*ty.type_params, &*ty.params, &ty.result),
+                ([t], [value, into, extra], Ty::Var(result))
+                    if value.ty == Ty::Any && extra.ty == Ty::Bool
+                    && result.id() == t.id() && matches!(&into.ty, Ty::Type(inner) if **inner == ty.result)
+                    && !ty.params.iter().any(|param| param.default))
+        } else if builtin == Builtin::InspectProperty {
+            // A property isn't an arbitrary value. Its type argument is
+            // the result type, including the optional or repeated case.
             matches!((&*ty.type_params, &*ty.params, &ty.result),
                 ([p], [f, property], Ty::Var(result))
                     if f.ty == Ty::Callable && result.id() == p.id()

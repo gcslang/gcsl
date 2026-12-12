@@ -2328,6 +2328,7 @@ impl Checker<'_> {
                     // It runs only if no argument is given.
                     let typed = this.lazily(false, default_span, |this| this.expr(default));
                     let converted = match &ty {
+                        Some(expected) if this.document_default(spec.def, expected, &typed.ty) => typed,
                         Some(expected) => match this.convert(typed.clone(), expected, default_span) {
                             Some(converted) => converted,
                             None => {
