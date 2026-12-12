@@ -548,6 +548,23 @@ impl Checker<'_> {
                 if let Some(plan) = record_items(source, target_element, strip) {
                     return plan;
                 }
+                // Joining a tuple's item types first can lose the only
+                // evidence of which projection an item fits. Its length
+                // is already known, so each lazy item can keep its plan.
+                if let Ty::Tuple(items) = source
+                    && items.len() > 1
+                    && matches!(target_element.unfold(), Ty::Union(_))
+                    && object_choice(&target_element.members())
+                {
+                    let plans: Vec<_> = items
+                        .iter()
+                        .map(|item| self.field_plan(item, target_element, strip, plans))
+                        .collect();
+                    return plans
+                        .iter()
+                        .any(Option::is_some)
+                        .then_some(Coercion::Tuple(plans));
+                }
                 let element = source.as_list()?;
                 self.field_plan(&element, target_element, strip, plans)
                     .map(Coercion::List)

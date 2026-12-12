@@ -62,19 +62,57 @@ impl Checker<'_> {
             *last = self.project_branches(*last, target, span)?;
             return Some(self.add(NodeKind::Guarded(nodes), span));
         }
+        // A bound choice is shared by its readers. Reuse the value in
+        // its existing slot in every arm, never the initializer's code.
+        // Only follow local reads directly to a choice: crossing a guard
+        // here could run its selector before the original steps.
+        let mut root = node;
+        while let NodeKind::Load(slot) = self.builder.kind(root)
+            && slot.up == 0
+        {
+            root = self.builder.local_initializer(slot.slot)?;
+        }
+        self.project_choice(root, (root != node).then_some(node), target, span)
+    }
+
+    fn project_choice(
+        &mut self,
+        node: NodeId,
+        shared: Option<NodeId>,
+        target: &Ty,
+        span: Span,
+    ) -> Option<NodeId> {
         let sources = self.branch_sources.sources.get(&node)?.clone();
+        // A read might be narrowed to only some of the original arms.
+        if shared.is_some() && !sources.iter().all(|source| source.fits_converting(target)) {
+            return None;
+        }
         let mut kind = self.builder.kind(node).clone();
         let arms: &mut [NodeId] = match &mut kind {
             NodeKind::If { branches, .. } => branches,
+            // Reusing a selector slot is cheap. Do not replay a dynamic
+            // type test when converting a previously bound match.
+            NodeKind::Match { guards, .. } if shared.is_some() && !guards.is_empty() => {
+                return None;
+            }
             NodeKind::Match { arms, .. } => arms,
             _ => unreachable!("only branch joins carry source types"),
         };
         // A catch's synthetic final rethrow has no corresponding source.
         for (arm, source) in arms.iter_mut().zip(sources.iter()) {
+            let original = *arm;
+            if let Some(load) = shared {
+                *arm = load;
+            }
             if *source == Ty::Never {
                 continue;
             }
-            if let Some(nested) = self.project_branches(*arm, target, span) {
+            let nested = if shared.is_some() {
+                self.project_choice(original, shared, target, span)
+            } else {
+                self.project_branches(original, target, span)
+            };
+            if let Some(nested) = nested {
                 *arm = nested;
             } else if let Some(plan) = self.coercion(source, target, true) {
                 *arm = self.add(NodeKind::Coerce(*arm, Arc::new(plan)), span);

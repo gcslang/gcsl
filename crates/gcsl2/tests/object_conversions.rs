@@ -263,6 +263,54 @@ fn f(flag: Bool): Result {
 }
 
 #[test]
+fn a_bound_branch_can_be_projected_without_changing_the_shared_object() {
+    check(
+        r#"fn choose(flag: Bool) {
+    let item = if flag { { a = 1; b = "bad" } } else { { a = "bad"; b = 2 } }
+    let first: { a: Int } | { b: Float } = item
+    let second: { a: String } | { b: String } = item
+    [item, first, second]
+}
+[choose(true), choose(false)]"#,
+        r#"[[{ a = 1; b = "bad" }, { a = 1 }, { b = "bad" }], [{ a = "bad"; b = 2 }, { b = 2.0 }, { a = "bad" }]]"#,
+    );
+    check(
+        r#"fn choose(flag: Bool): { a: Int } | { b: Float } {
+    let item = match flag {
+        true => { a = 1; b = "bad" }
+        false => { a = "bad"; b = 2 }
+    }
+    item
+}
+[choose(true), choose(false)]"#,
+        "[{ a = 1 }, { b = 2.0 }]",
+    );
+}
+
+#[test]
+fn a_tuple_given_as_a_list_keeps_each_items_projection() {
+    check(
+        r#"let items: List<{ a: Int } | { b: Float }> = [
+    { a = 1; b = "bad" },
+    { a = "bad"; b = 2 },
+    { a = 1 // 0; b = "bad" },
+]
+[items[0], items[1]]"#,
+        "[{ a = 1 }, { b = 2.0 }]",
+    );
+    check(
+        r#"type A = { tag: "a"; value: { x: Int } }
+type B = { tag: "b"; value: { y: Float } }
+fn rows(): List<A | B> {
+    [{ tag = "a"; value = { x = 1; y = 1 // 0 } },
+     { tag = "b"; value = { x = 1 // 0; y = 2 } }]
+}
+[rows()[0].value, rows()[1].value]"#,
+        "[{ x = 1 }, { y = 2.0 }]",
+    );
+}
+
+#[test]
 fn branch_conversion_preserves_a_discriminant_and_does_not_read_discarded_fields() {
     check(
         r#"type A = { tag: "a"; value: { x: Int } }
