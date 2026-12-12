@@ -12,3 +12,12 @@ type Error::NotData = { path: String; found: String }
 impl ToData for Bytes {
     fn toData(): Data { this.base64() }
 }
+
+# Visit the value before its fields so a custom conversion can ignore
+# fields that are expensive to compute or cannot be written.
+fn converted(value: Any): Any {
+    if value is ToData { return value.toData() }
+    if value is List<Any> { return value.map(converted) }
+    if value is Object { return value.mapValues(converted) }
+    value
+}

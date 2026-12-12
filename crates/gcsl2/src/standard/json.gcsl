@@ -1,4 +1,4 @@
-import Data, ToData from "data"
+import Data, converted from "data"
 
 let extern "builtin" fn jsonRead(text: String): [Any] | { line: Int; column: Int; reason: String }
 let extern "builtin" fn jsonWrite(value: Any, indent: Int?, sortKeys: Bool): String | { path: String; found: String }
@@ -13,8 +13,7 @@ fn parse<T>(text: String, into: Type<T> = Data, allowExtra: Bool = false): T thr
 
 # Write one line of JSON unless indentation is requested.
 fn write(value: Any, indent: Int? = none, sortKeys: Bool = false): String throws Error::NotData {
-    let converted = if value is ToData { value.toData() } else { value }
-    let result = jsonWrite(converted, indent, sortKeys)
+    let result = jsonWrite(converted(value), indent, sortKeys)
     if result is String { return result }
     throw Error::NotData{ path = result.path; found = result.found }
 }
