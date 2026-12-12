@@ -125,8 +125,11 @@ pub fn rebuild(text: &str, prepared: &[u8]) -> Parse {
         })
         .collect();
     let mut nodes: Vec<GreenNode> = Vec::with_capacity(node_count);
+    let mut has_properties = false;
     for _ in 0..node_count {
         let kind = kind(next());
+        has_properties |=
+            kind.0 == SyntaxKind::PropertyDecl as u16 || kind.0 == SyntaxKind::PropertyUse as u16;
         let count = next();
         let node = GreenNode::new(
             kind,
@@ -145,6 +148,7 @@ pub fn rebuild(text: &str, prepared: &[u8]) -> Parse {
         green: nodes.pop().expect("a prepared tree has a root"),
         diagnostics: Vec::new(),
         too_deep: false,
+        has_properties,
     }
 }
 
@@ -168,6 +172,8 @@ mod tests {
         for text in [
             "",
             "1",
+            "property retries(count: Int = 3)",
+            "fn f() { #[slow] let value = 1; value }",
             "x = 1\ny = x + 1 # a comment\n",
             "fn f(x: Int): String { \"{x} and {\"inner {x + 1}\"}\" }\nf(1)\nf(1)",
             "type T = { a: Int; b: List<String> }\nimpl T { fn len(): Int { this.a } }",
@@ -178,6 +184,7 @@ mod tests {
             let prepared = prepare(text, &parsed).expect("parsed cleanly");
             let rebuilt = rebuild(text, &prepared);
             assert_eq!(rebuilt.green(), parsed.green(), "{text}");
+            assert_eq!(rebuilt.has_properties(), parsed.has_properties(), "{text}");
             assert_eq!(rebuilt.syntax().to_string(), text);
             assert!(rebuilt.diagnostics().is_empty());
             assert!(!rebuilt.nested_too_deeply());

@@ -190,6 +190,9 @@ pub struct Modules {
     /// The unit each file is in, worked out the first time it is asked for
     /// after the units last changed: see [`Modules::unit_of`].
     files: std::sync::OnceLock<HashMap<FileId, UnitId>>,
+    /// A property declared in one unit can read a constant from another.
+    /// Share this answer across the checkers working on the same program.
+    has_properties: std::sync::OnceLock<bool>,
     /// The program's files in the order they were found, and each file's
     /// place in it, its first if it is there twice: see
     /// [`Modules::set_order`].
@@ -290,6 +293,7 @@ impl Modules {
         let id = UnitId(u32::try_from(self.units.len()).expect("fewer than 2 ** 32 units"));
         self.units.push(unit);
         self.files = std::sync::OnceLock::new();
+        self.has_properties = std::sync::OnceLock::new();
         id
     }
 
@@ -301,7 +305,18 @@ impl Modules {
     /// The unit `id` identifies, to change.
     pub fn unit_mut(&mut self, id: UnitId) -> &mut Unit {
         self.files = std::sync::OnceLock::new();
+        self.has_properties = std::sync::OnceLock::new();
         &mut self.units[id.index()]
+    }
+
+    /// Whether any file can need a constant for an argument or a default.
+    pub(crate) fn has_properties(&self) -> bool {
+        *self.has_properties.get_or_init(|| {
+            self.units
+                .iter()
+                .flat_map(|unit| &unit.files)
+                .any(|file| file.parse.has_properties())
+        })
     }
 
     /// The unit `file` is a file of, if it is one's.

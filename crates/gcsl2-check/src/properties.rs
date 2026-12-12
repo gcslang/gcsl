@@ -749,7 +749,7 @@ impl Checker<'_> {
     /// [`binding_value`](Self::binding_value). So the fields of the objects
     /// written in functions, most bindings, keep nothing.
     pub(crate) fn may_name_constant(&self) -> bool {
-        self.unit_at(self.scopes.scopes.len() - 1).is_some()
+        self.unit_at(self.scopes.scopes.len() - 1).is_some() && self.modules.has_properties()
     }
 
     /// The value of a binding whose value, written as `expr`, has just

@@ -134,7 +134,7 @@
 use std::cell::Cell;
 
 use gcsl2_diagnostics::{Applicability, Diagnostic, Edit, FileId, Span};
-use rowan::{GreenNode, GreenNodeBuilder, TextRange, TextSize};
+use rowan::{GreenNodeBuilder, TextRange, TextSize};
 
 use crate::SyntaxKind;
 use crate::ast::CompareOp;
@@ -164,11 +164,7 @@ pub const MAX_NESTING: u32 = 512;
 /// one with them.
 pub const PARSE_STACK: usize = MAX_NESTING as usize * 2048;
 
-pub(crate) fn parse(
-    file: FileId,
-    text: &str,
-    tokens: &[Token],
-) -> (GreenNode, Vec<Diagnostic>, bool) {
+pub(crate) fn parse(file: FileId, text: &str, tokens: &[Token]) -> crate::Parse {
     let mut parser = Parser {
         file,
         text,
@@ -193,10 +189,16 @@ pub(crate) fn parse(
         names_read: (1, 0, false),
         dot_left: None,
         properties: None,
+        has_properties: false,
     };
     parser.check_backslashes();
     parser.root();
-    (parser.builder.finish(), parser.diagnostics, parser.too_deep)
+    crate::Parse {
+        green: parser.builder.finish(),
+        diagnostics: parser.diagnostics,
+        too_deep: parser.too_deep,
+        has_properties: parser.has_properties,
+    }
 }
 
 /// Where a definition is written, which decides how its head is read.
@@ -300,6 +302,7 @@ struct Parser<'t> {
     /// parsed start, if there are any: its node starts there, so that they
     /// are its first children. See [`Parser::start_declaration`].
     properties: Option<rowan::Checkpoint>,
+    has_properties: bool,
 }
 
 /// What [`Parser::read_type_args`] found: for each `<` it passed, whether
@@ -3007,6 +3010,7 @@ impl Parser<'_> {
     /// on the declaration after it. Returns its depth.
     fn property_use(&mut self) -> u32 {
         use SyntaxKind as K;
+        self.has_properties = true;
         self.start(K::PropertyUse);
         let pound = self.current_range();
         self.bump();
@@ -3071,6 +3075,7 @@ impl Parser<'_> {
     /// and parsed so that what follows is not. Returns its depth.
     fn property_decl(&mut self) -> u32 {
         use SyntaxKind as K;
+        self.has_properties = true;
         self.start_declaration(K::PropertyDecl);
         if self.current() == K::LetKw {
             self.bump();

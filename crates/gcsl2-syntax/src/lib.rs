@@ -33,6 +33,7 @@ pub struct Parse {
     green: GreenNode,
     diagnostics: Vec<Diagnostic>,
     too_deep: bool,
+    has_properties: bool,
 }
 
 impl Parse {
@@ -61,6 +62,12 @@ impl Parse {
         self.too_deep
     }
 
+    /// Whether the parser found a property declaration or a `#[…]`
+    /// annotation, including inside a block.
+    pub fn has_properties(&self) -> bool {
+        self.has_properties
+    }
+
     /// The immutable tree, which can be shared between threads.
     pub fn green(&self) -> &GreenNode {
         &self.green
@@ -71,10 +78,5 @@ impl Parse {
 /// statements.
 pub fn parse(file: FileId, text: &str) -> Parse {
     let tokens = lexer::lex(text);
-    let (green, diagnostics, too_deep) = parser::parse(file, text, &tokens);
-    Parse {
-        green,
-        diagnostics,
-        too_deep,
-    }
+    parser::parse(file, text, &tokens)
 }
