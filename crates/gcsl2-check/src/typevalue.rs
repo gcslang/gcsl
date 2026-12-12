@@ -624,29 +624,35 @@ impl Checker<'_> {
     /// `scrutinee`: if it can hold a callable type, whose parameters' types
     /// a test cannot tell, or a type parameter. Returns whether it did.
     pub(crate) fn report_untestable(&mut self, scrutinee: &Ty, bound: &Ty, span: Span) -> bool {
+        // The binding can hold a more specific callable than its bound.
+        // Keep this restriction distinct from an exact written pattern.
         let callable =
-            bound.members().iter().any(
+            bound.test_members().iter().any(
                 |member| matches!(member, Ty::Function(function) if !function.decided_by_shape()),
-            ) && scrutinee.members().iter().any(|member| {
+            ) && scrutinee.test_members().iter().any(|member| {
                 matches!(
                     member,
                     Ty::Callable | Ty::Function(_) | Ty::Lambda(_) | Ty::Any
                 )
             });
-        if callable {
-            self.report(
-                Diagnostic::error(
-                    "whether a value is of this type cannot always be decided while the program runs",
-                    span,
-                )
-                .with_note(
-                    "the type can be a callable type, and the value can be a callable, whose parameters' types a test cannot tell",
-                )
-                .with_help("narrow the value to what is not a callable first"),
-            );
+        if callable || Self::undecidable_callable_test(scrutinee, bound) {
+            self.report_callable_test(span);
             return true;
         }
         false
+    }
+
+    pub(crate) fn report_callable_test(&mut self, span: Span) {
+        self.report(
+            Diagnostic::error(
+                "whether a value is of this type cannot always be decided while the program runs",
+                span,
+            )
+            .with_note(
+                "the type can be a callable type, and the value can be a callable, whose parameters' types a test cannot tell",
+            )
+            .with_help("narrow the value to what is not a callable first"),
+        );
     }
 
     /// The type a value of type `ty`, a type held in a variable, can be:

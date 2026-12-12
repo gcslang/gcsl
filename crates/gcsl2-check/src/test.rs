@@ -31,6 +31,8 @@ use gcsl2_runtime::{Int, Sequence, Value};
 use crate::ty::{DeclId, FnTy, Literal, SharedType, replaced_by_rests};
 use crate::{Checker, SlotAt, Ty};
 
+mod callable;
+
 /// How a test of a value's type is made.
 pub(crate) enum Test {
     /// Every value passes.
@@ -209,6 +211,10 @@ impl Checker<'_> {
         // TestType checks every list item and other field. A static
         // guard instead descends through just tuple items and listed
         // fields. Check that their shallow tests can decide the answer.
+        if test.runtime && Self::undecidable_callable_test(scrutinee, pattern) {
+            self.report_callable_test(span);
+            return true;
+        }
         self.report_shallow(
             scrutinee,
             pattern,
@@ -244,7 +250,13 @@ impl Checker<'_> {
         for part in parts.iter() {
             if nested && matches!(part, Ty::Object(_) | Ty::Tuple(_)) {
                 for member in source().test_members().iter() {
-                    if !member.fits(part) && self.report_inside(member, part, span) {
+                    if !member.fits(part)
+                        && Self::test_fields(member, part).is_some_and(|fields| {
+                            fields
+                                .into_iter()
+                                .any(|(a, b)| self.report_shallow(&a, b, span, true))
+                        })
+                    {
                         return true;
                     }
                 }
@@ -289,7 +301,7 @@ impl Checker<'_> {
     /// Match fields within one alternative at a time. When the tag or
     /// tuple length already rules this alternative out, its other fields
     /// cannot make the test ambiguous.
-    fn report_inside(&mut self, source: &Ty, target: &Ty, span: Span) -> bool {
+    fn test_fields<'a>(source: &Ty, target: &'a Ty) -> Option<Vec<(Ty, &'a Ty)>> {
         let mut checks = Vec::new();
         match target {
             Ty::Tuple(items) => match source {
@@ -298,13 +310,13 @@ impl Checker<'_> {
                 }
                 Ty::List(item) => checks.extend(items.iter().map(|ty| ((**item).clone(), ty))),
                 Ty::Any => checks.extend(items.iter().map(|ty| (Ty::Any, ty))),
-                _ => return false,
+                _ => return None,
             },
             Ty::Object(row) => {
                 let actual = match source {
                     Ty::Object(row) => Some(row),
                     Ty::Any => None,
-                    _ => return false,
+                    _ => return None,
                 };
                 for (name, ty) in row.fields() {
                     let field = actual.and_then(|a| {
@@ -326,14 +338,12 @@ impl Checker<'_> {
                     checks.push((field.unwrap_or(Ty::Any), ty));
                 }
             }
-            _ => return false,
+            _ => return None,
         }
         if checks.iter().any(|(a, b)| rules_out(a, b)) {
-            return false;
+            return None;
         }
-        checks
-            .into_iter()
-            .any(|(a, b)| self.report_shallow(&a, b, span, true))
+        Some(checks)
     }
 
     /// Reports, if a test against the callable type `pattern` cannot be

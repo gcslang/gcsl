@@ -159,6 +159,13 @@ It can't tell callables apart by the types of their parameters, so a test
 whose type can be a callable type, on a value that can be a callable, is an
 error. See [Types](~gcsl2/language/types) for what tests can tell.
 
+This limit also applies to a callable in a list, a tuple or an object.
+For example, a test on an `Any` value can tell whether a field holds a
+callable that takes one argument, using `(Never): Any`. It cannot tell
+whether the callable takes an `Int` and gives a `String`. A field holding a
+*type* can still be tested against `Type<(Int): String>`, because a type
+value includes the signature.
+
 A [trait](~gcsl2/language/traits-and-methods) used as a type value keeps
 its type arguments. For example, a range gives integers, so it passes a
 test against `Iterable<Int>` and fails one against `Iterable<String>`.

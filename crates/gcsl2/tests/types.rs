@@ -1357,6 +1357,90 @@ fn types_that_refer_to_themselves_are_compared_as_values() {
 }
 
 #[test]
+fn dynamic_guards_cannot_decide_nested_callables_by_parameter_type() {
+    for text in [
+        r#"type Row = { callback: (Int): Int }
+fn bad(_n: String): String { "oops" }
+fn check(x: Any, t: Type<Row>) { if x is t { x.callback(1) + 1 } else { 0 } }
+check({callback = bad}, Row)"#,
+        r#"type Items = List<(Int): Int>
+fn bad(_n: String): String { "oops" }
+fn check(x: Any, t: Type<Items>) { if x is t { x[0](1) + 1 } else { 0 } }
+check([bad], Items)"#,
+        r#"type Row = { cb: (Int): Int; ty: Type }
+fn bad(_n: String): String { "oops" }
+let x: Any = {cb = bad; ty = String}
+if x is Row { x.cb(1) + 1 } else { 0 }"#,
+        r#"type Row = { cb: (Int): Int; child: Row? }
+fn bad(_n: String): String { "oops" }
+let x: Any = {cb = bad; child = none}
+if x is Row { x.cb(1) + 1 } else { 0 }"#,
+        r#"type F = (Int): Int
+type Mark = distinct (String): String
+fn bad(_n: String): String { "oops" }
+fn check(x: Mark, t: Type<F>) { x is t }
+check(Mark{bad}, F)"#,
+        r#"type Row = { cb: (Int): Int }
+fn bad(_n: String): String { "oops" }
+let x: Any = {cb = bad}
+let t: Type<Row> = Row
+if x is t { x.cb(1) + 1 } else { 0 }"#,
+        r#"type Box<T> = distinct { value: T }
+type Call = Box<(Int): Int>
+fn bad(_n: String): String { "oops" }
+fn cast(x:Any,t:Type<Call>){ if x is t { x.value(1) + 1 } else { 0 } }
+cast(Box<(String): String>{ value = bad }, Call)"#,
+        r#"type Row = { [String]: (Int): Int }
+fn bad(_n: String): String { "oops" }
+fn apply(x:Any,t:Type<Row>){ if x is t { x["cb"](1) + 1 } else { 0 } }
+apply({cb = bad},Row)"#,
+    ] {
+        let message = failure(text);
+        assert!(
+            message.contains("cannot always be decided while the program runs"),
+            "{text}\n{message}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_guards_can_still_test_callable_shapes_and_type_values() {
+    values(&[
+        (
+            r#"type F = (Int): Int
+fn one(n: Int): Int { n }
+fn check(x: List<F>, t: Type<List<F>>) { x is t }
+check([one], List<F>)"#,
+            "true",
+        ),
+        (
+            r#"type Expected = { cb: (Int): Int }
+fn two(a: Int, b: Int): Int { a + b }
+fn check(x: { cb: (Int, Int): Int }, t: Type<Expected>) { x is t }
+check({cb = two}, Expected)"#,
+            "false",
+        ),
+        (
+            r#"type Row = { cb: (Never): Any }
+fn bad(_n: String): String { "ok" }
+fn check(x: Any, t: Type<Row>) { x is t }
+check({ cb = bad }, Row)"#,
+            "true",
+        ),
+        (
+            r#"type Fn = (Int): Int
+fn check(x: Any, t: Type<Type<Fn>>) { x is t }
+[check(Fn, Type<Fn>), check(type (String): Int, Type<Fn>)]"#,
+            "[true, false]",
+        ),
+        (
+            "type Row = { next: Row?; list: List<Int> }\nlet x: Any = {next = none; list = [1]}\nx is Row",
+            "true",
+        ),
+    ]);
+}
+
+#[test]
 fn static_guards_check_ambiguous_item_types_inside_records_and_tuples() {
     for source in [
         r#"type Row = { items: List<String> }
