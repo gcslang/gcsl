@@ -73,7 +73,7 @@ impl Groups {
             // An empty parent may itself have a nonempty parent.
             let mut above = unit.parent;
             while let Some(parent) = above {
-                if !declared.units[parent.index()].statements.is_empty() {
+                if !declared.units[parent.index()].declarations.order.is_empty() {
                     join(id, parent);
                     break;
                 }
@@ -108,7 +108,8 @@ impl Groups {
         let mut by_unit = vec![0; edges.len()];
         let mut count = 1;
         for &id in units {
-            if by_unit[id.index()] != 0 || declared.units[id.index()].statements.is_empty() {
+            if by_unit[id.index()] != 0 || declared.units[id.index()].declarations.order.is_empty()
+            {
                 continue;
             }
             let mut pending = vec![id];
@@ -320,7 +321,7 @@ impl Statements {
         for &unit in &groups.units {
             if active[groups.by_unit[unit.index()]] {
                 check.push(unit);
-            } else if !declared.units[unit.index()].statements.is_empty() {
+            } else if !declared.units[unit.index()].declarations.order.is_empty() {
                 skipped += 1;
             }
         }

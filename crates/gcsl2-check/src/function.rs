@@ -4811,7 +4811,7 @@ impl crate::Declared {
             .iter()
             .map(|file| file.file)
             .collect();
-        for name in self.units[unit.index()].reads.iter() {
+        for name in &self.units[unit.index()].declarations.reads {
             for &owner in &chain {
                 let state = &self.units[owner.index()];
                 let scope = state.scope.as_ref();

@@ -1290,7 +1290,7 @@ impl Declared {
 
     /// How many top-level statements unit `unit` has.
     pub fn statement_count(&self, unit: UnitId) -> usize {
-        self.units[unit.index()].statements.len()
+        self.units[unit.index()].declarations.order.len()
     }
 
     /// What `checker`, which checked unit `unit`'s statements, or, if

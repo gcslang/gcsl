@@ -490,12 +490,8 @@ pub(crate) struct UnitState {
     /// time a computation that answers for one definition needs them: see
     /// [`Checker::unit_binds`].
     pub(crate) bound: Arc<std::sync::OnceLock<HashSet<Arc<str>>>>,
-    /// Its statements, in the order they are checked, each as the file it
-    /// is in and its place among that file's statements: see
-    /// [`Checker::unit_statements`].
-    pub(crate) statements: Arc<[(FileId, u32)]>,
-    /// The names its statements that are not definitions read.
-    pub(crate) reads: Arc<[Arc<str>]>,
+    /// The statement order and names read, shared with the loader.
+    pub(crate) declarations: Arc<Declarations>,
     /// The guards at its top level, which run before its object is given,
     /// once it is checked.
     pub(crate) guards: Vec<SlotAt>,
@@ -576,6 +572,29 @@ pub(crate) struct Suspended {
 /// Each is given by its file's place among `files`, and its place among
 /// that file's statements.
 pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<str>>) {
+    // No other file can supply a prerequisite. In particular, a chain
+    // of functions needs no transitive walk of the bodies here.
+    let mut populated = files
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, stmts))| !stmts.is_empty());
+    if let Some((file, (_, statements))) = populated.next()
+        && populated.next().is_none()
+    {
+        let mut seen = HashSet::new();
+        let reads = statements
+            .iter()
+            .filter(|stmt| reads_at_top_level(stmt))
+            .flat_map(|stmt| name_references(stmt.syntax()))
+            .filter(|name| seen.insert(name.clone()))
+            .collect();
+        return (
+            (0..place(statements.len()))
+                .map(|index| (place(file), index))
+                .collect(),
+            reads,
+        );
+    }
     // The names each file's definitions read, for those that name them.
     let mut def_reads: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
     for (_, statements) in files {
@@ -632,21 +651,13 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
             statements
                 .iter()
                 .map(|statement| {
-                    let mut reads = names_read(statement.syntax());
-                    if !matches!(
-                        statement,
-                        Stmt::FnDef(_)
-                            | Stmt::Impl(_)
-                            | Stmt::TypeDecl(_)
-                            | Stmt::KindDef(_)
-                            | Stmt::KindedDef(_)
-                            | Stmt::Property(_)
-                    ) {
-                        for name in &reads {
-                            if read_set.insert(name.clone()) {
-                                read.push(name.clone());
-                            }
+                    let top_level = reads_at_top_level(statement);
+                    let mut reads = HashSet::new();
+                    for name in name_references(statement.syntax()) {
+                        if top_level && read_set.insert(name.clone()) {
+                            read.push(name.clone());
                         }
+                        reads.insert(name);
                     }
                     let mut pending: Vec<Arc<str>> = reads.iter().cloned().collect();
                     while let Some(name) = pending.pop() {
@@ -688,6 +699,25 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
         next[file] += 1;
     }
     (ordered, read)
+}
+
+#[test]
+fn ordering_keeps_file_positions_and_first_reads() {
+    let parse = |file, text| {
+        let file = FileId::from_index(file);
+        let tree = gcsl2_syntax::parse(file, text);
+        assert!(tree.diagnostics().is_empty());
+        (file, tree.root().statements().collect())
+    };
+    let marker = parse(5, "");
+    let functions = parse(2, "fn f() { z }\nfn g() { f() }\nx = g() + y + g()");
+    let (places, reads) = order(&[marker.clone(), functions.clone()]);
+    assert_eq!(places, [(1, 0), (1, 1), (1, 2)]);
+    assert_eq!(reads, [Arc::from("g"), Arc::from("y")]);
+    let fields = parse(0, "y = 1\nz = 2");
+    let (places, reads) = order(&[marker, functions, fields]);
+    assert_eq!(places, [(2, 0), (2, 1), (1, 0), (1, 1), (1, 2)]);
+    assert_eq!(reads, [Arc::from("g"), Arc::from("y")]);
 }
 
 /// `index` as a place in a list.
@@ -853,9 +883,20 @@ fn name_bound(statement: &Stmt) -> Option<Arc<str>> {
     Some(name.text()?.into())
 }
 
-/// Every name `node` reads, as far as its syntax tells: each name used in
-/// an expression or a type, wherever it is.
-fn names_read(node: &SyntaxNode) -> HashSet<Arc<str>> {
+fn reads_at_top_level(statement: &Stmt) -> bool {
+    !matches!(
+        statement,
+        Stmt::FnDef(_)
+            | Stmt::Impl(_)
+            | Stmt::TypeDecl(_)
+            | Stmt::KindDef(_)
+            | Stmt::KindedDef(_)
+            | Stmt::Property(_)
+    )
+}
+
+/// Each name used in an expression or type, in source order.
+fn name_references(node: &SyntaxNode) -> impl Iterator<Item = Arc<str>> + '_ {
     node.descendants()
         .filter(|node| node.kind() == SyntaxKind::NameRef)
         .filter_map(|node| {
@@ -864,7 +905,10 @@ fn names_read(node: &SyntaxNode) -> HashSet<Arc<str>> {
                 .ok()
                 .map(Into::into)
         })
-        .collect()
+}
+
+fn names_read(node: &SyntaxNode) -> HashSet<Arc<str>> {
+    name_references(node).collect()
 }
 
 /// Whether a file's statements declare or spread any field, so that its
@@ -1088,10 +1132,12 @@ impl Checker<'_> {
             {
                 match answers.unit(id) {
                     Ok(crate::UnitAnswer::Checked(answer)) => vec![answer],
-                    Ok(crate::UnitAnswer::Split) => (0..self.units[id.index()].statements.len())
-                        .map(|index| answers.statement(id, index).ok().flatten())
-                        .collect::<Option<Vec<_>>>()
-                        .unwrap_or_default(),
+                    Ok(crate::UnitAnswer::Split) => {
+                        (0..self.units[id.index()].declarations.order.len())
+                            .map(|index| answers.statement(id, index).ok().flatten())
+                            .collect::<Option<Vec<_>>>()
+                            .unwrap_or_default()
+                    }
                     _ => Vec::new(),
                 }
             }
@@ -1654,14 +1700,12 @@ impl Checker<'_> {
             })
             .collect();
         self.units[id.index()]
-            .statements
+            .declarations
+            .order
             .iter()
             .map(|&(file, index)| {
-                let (_, statements) = files
-                    .iter()
-                    .find(|(other, _)| *other == file)
-                    .expect("a unit's statements are in its files");
-                (file, statements[index as usize].clone())
+                let (id, statements) = &files[file as usize];
+                (*id, statements[index as usize].clone())
             })
             .collect()
     }
@@ -1830,11 +1874,6 @@ impl Checker<'_> {
                     .collect();
                 Arc::new(declarations(&files))
             });
-            let statements = found
-                .order
-                .iter()
-                .map(|&(file, index)| (unit.files[file as usize].file, index))
-                .collect();
             let public: HashMap<Arc<str>, Span> = found.public.iter().cloned().collect();
             let declared = public.keys().cloned().collect();
             let mut scope = Scope::default();
@@ -1866,8 +1905,7 @@ impl Checker<'_> {
                 public: Arc::new(public),
                 declared: Arc::new(declared),
                 bound: Arc::default(),
-                reads: found.reads.clone().into(),
-                statements,
+                declarations: found.clone(),
                 guards: Vec::new(),
                 exports: Vec::new(),
             });
