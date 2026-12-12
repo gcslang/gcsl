@@ -1164,6 +1164,20 @@ fn type_tests_inspect_the_listed_keys_even_without_named_fields() {
 }
 
 #[test]
+fn implicit_member_conflicts_keep_both_origins_after_repeated_aliases() {
+    let text = "type Problem = enum implicit
+type One = typeof (Problem::A{ x = 1 })
+type Two = typeof (Problem::A{ y = 2 })
+fn f(x: One | One | Two) { x }
+1";
+    let message = failure(text);
+    assert!(message.contains("different fields"), "{message}");
+    assert!(message.contains("Problem::A{ x = 1 }"), "{message}");
+    assert!(message.contains("Problem::A{ y = 2 }"), "{message}");
+    assert_eq!(value(&text.replace("y = 2", "x = 2")), "1");
+}
+
+#[test]
 fn operators_consider_each_application_of_a_union_alias() {
     assert_eq!(
         value(

@@ -1434,12 +1434,12 @@ impl Checker<'_> {
         if matches!(def.kind, DefKind::Enum { implicit: true })
             && let Some(scope) = &self.implicit_scope
         {
-            let found: Vec<Ty> = implicit_members(scope)
-                .into_iter()
+            let found: Vec<Ty> = implicit_members(&scope.members())
                 .filter(|named| {
                     named.def.family().is_some_and(|of| of.id() == def.id())
                         && named.def.member_name() == member_name
                 })
+                .cloned()
                 .map(Ty::Named)
                 .collect();
             if let [Ty::Named(named)] = &found[..] {
@@ -1814,7 +1814,10 @@ impl Checker<'_> {
     /// have different names, which meet in `ty`, the type of the value at
     /// `span`.
     pub(crate) fn report_implicit_conflicts(&mut self, ty: &Ty, span: Span) {
-        let members = implicit_members(ty);
+        // Repeating an alias cannot introduce a new clash. Distinct
+        // declarations and different applications keep their origins.
+        let alternatives = ty.test_members();
+        let members: Vec<_> = implicit_members(&alternatives).collect();
         for (index, first) in members.iter().enumerate() {
             let clash = members[index + 1..].iter().find(|other| {
                 crate::ty::same_member(&first.def, &other.def)
@@ -1937,16 +1940,12 @@ impl Checker<'_> {
     }
 }
 
-/// The members of implicit enums that `ty` can be, looking into unions and
-/// aliases.
-fn implicit_members(ty: &Ty) -> Vec<Arc<NamedTy>> {
-    ty.members()
-        .iter()
-        .filter_map(|member| match member {
-            Ty::Named(named) if named.def.is_implicit() => Some(named.clone()),
-            _ => None,
-        })
-        .collect()
+/// The members of implicit enums among these alternatives.
+fn implicit_members(members: &[Ty]) -> impl Iterator<Item = &Arc<NamedTy>> {
+    members.iter().filter_map(|member| match member {
+        Ty::Named(named) if named.def.is_implicit() => Some(named),
+        _ => None,
+    })
 }
 
 /// `name`, a type's name, as it is written: a member's as its enum's name
