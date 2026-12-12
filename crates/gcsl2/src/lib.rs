@@ -438,7 +438,9 @@ fn parse_module_in(
 /// If `path` is in no module.
 fn module_top(front: &files::Front, path: &Path) -> std::io::Result<PathBuf> {
     let path = host::normalize(path);
-    let dir = if front.ask(&files::Listing(path.clone())).readable {
+    // A root or unresolved parent can only name a directory, even if
+    // the host has no entries to show there.
+    let dir = if path.file_name().is_none() || front.ask(&files::Listing(path.clone())).readable {
         path.clone()
     } else {
         path.parent().map(Path::to_path_buf).unwrap_or_default()

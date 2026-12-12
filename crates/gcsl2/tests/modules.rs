@@ -901,6 +901,70 @@ fn a_directory_that_imports_itself() {
 }
 
 #[test]
+fn relative_imports_keep_unmatched_parents_but_stop_at_a_root() {
+    let files = [
+        (
+            "main.gcsls",
+            "import \"./lib\" as near\nimport \"../../lib\" as far\n[near.answer, far.answer]",
+        ),
+        ("lib/mod.gcsl", "answer = 1"),
+        ("../../lib/mod.gcsl", "answer = 2"),
+        ("/app/main.gcsls", "import \"../../lib\"\nlib.answer"),
+        ("/lib/mod.gcsl", "answer = 3"),
+    ];
+    assert_eq!(value(&files, "main.gcsls"), "[1, 2]");
+    assert_eq!(value(&files, "/app/main.gcsls"), "3");
+    assert_eq!(
+        target(&files, "../sub/../../lib/mod.gcsl"),
+        Target::Member {
+            top: "../../lib".into(),
+            directory: "../../lib".into(),
+        }
+    );
+    assert_eq!(
+        target(&files, "/../lib/mod.gcsl"),
+        target(&files, "/lib/mod.gcsl")
+    );
+}
+
+#[test]
+fn relative_module_membership_does_not_follow_parent_entries_or_roots() {
+    use std::path::Path;
+
+    let files = [
+        ("mod.gcsl", "x = 1"),
+        ("sub/member.gcsl", "y = 2"),
+        ("../outside.gcsl", "x = 3"),
+        ("/absolute.gcsl", "x = 4"),
+    ];
+    let parse = |host: MemoryHost, path: &str| {
+        gcsl2::parse_module(
+            &mut SourceMap::new(),
+            Arc::new(host),
+            &Options::new(),
+            &Sequential,
+            path.as_ref(),
+        )
+    };
+    let module = parse(host(&files), ".").unwrap();
+    let paths: Vec<_> = module
+        .files
+        .iter()
+        .map(|file| file.path.as_path())
+        .collect();
+    assert_eq!(paths, [Path::new("mod.gcsl"), Path::new("sub/member.gcsl")]);
+    assert_eq!(
+        target(&files, "../outside.gcsl"),
+        Target::Alone { module: None }
+    );
+    // An empty parent or root cannot be a file of the local module.
+    for path in ["..", "/"] {
+        let missing = parse(host(&files[..1]), path).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    }
+}
+
+#[test]
 fn quoted_paths() {
     let host_files = [
         ("/proj/mod.gcsl", ""),

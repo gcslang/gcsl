@@ -170,6 +170,14 @@ pub(crate) fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Only a named directory has a parent given by removing a component.
+/// In a normalized relative path such as `../..`, removing a leading
+/// `..` would take us back towards the current directory.
+fn parent_directory(dir: &Path) -> Option<&Path> {
+    dir.file_name()?;
+    dir.parent()
+}
+
 /// The top of the module the directory at `dir` is in: the nearest
 /// directory, at or above it, with a marker file.
 pub(crate) fn find_top<A: Ask>(ask: &A, dir: &Path) -> Result<Option<PathBuf>, A::Stop> {
@@ -178,7 +186,7 @@ pub(crate) fn find_top<A: Ask>(ask: &A, dir: &Path) -> Result<Option<PathBuf>, A
         if !ask.ask(&Listing(dir.clone()))?.markers.is_empty() {
             return Ok(Some(dir));
         }
-        at = dir.parent().map(Path::to_path_buf);
+        at = parent_directory(&dir).map(Path::to_path_buf);
     }
     Ok(None)
 }
@@ -214,7 +222,7 @@ impl Question<Env> for DirUnit {
         let path = &self.0;
         let listing = cx.ask(&Listing(path.clone()))?;
         let markers = listing.markers.clone();
-        let parent = match path.parent() {
+        let parent = match parent_directory(path) {
             Some(parent) if markers.is_empty() => Some((
                 parent.to_path_buf(),
                 cx.ask(&DirUnit(parent.to_path_buf()))?,

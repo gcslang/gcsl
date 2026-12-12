@@ -253,22 +253,27 @@ pub(crate) fn children<'a, T>(
         .take_while(move |file| file.starts_with(path))
         .filter_map(move |file| {
             let mut parts = file.strip_prefix(path).ok()?.components();
-            let name = parts.next()?.as_os_str().to_string_lossy();
-            Some((name, parts.next().is_some()))
+            // A root or a leading `..` is not a child of the current
+            // directory, even though every path starts with the empty path.
+            let Component::Normal(name) = parts.next()? else {
+                return None;
+            };
+            Some((name.to_string_lossy(), parts.next().is_some()))
         })
 }
 
-/// `path` with each `.` taken out, and each `..` taking out the name
-/// before it, without reading anything: so that two paths to one place
-/// are the same.
+/// Normalize a path without reading anything. A `..` cancels a name,
+/// stops at a root, and otherwise remains part of a relative path.
 pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut normal = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !normal.pop() {
-                    normal.push("..");
+                if normal.file_name().is_some() {
+                    normal.pop();
+                } else if !normal.has_root() {
+                    normal.push(component);
                 }
             }
             component => normal.push(component),
