@@ -1436,6 +1436,36 @@ fn has_lambda_in(ty: &Ty, seen: &mut Vec<Ty>) -> bool {
     }
 }
 
+/// If a named field has a different literal in every row, none of the
+/// records can absorb another. No sorting or origin merging is needed.
+/// Inspect columns in place so even wide rows cost at most one pass over
+/// their fields. A different field order falls back to structural fitting.
+fn disjoint_records(members: &[Ty]) -> bool {
+    let Some(Ty::Object(first)) = members.first() else {
+        return false;
+    };
+    let mut values = HashSet::new();
+    first
+        .fields()
+        .iter()
+        .enumerate()
+        .any(|(index, (name, ty))| {
+            if !matches!(ty, Ty::Literal(_)) {
+                return false;
+            }
+            values.clear();
+            members.iter().all(|member| {
+                let Ty::Object(object) = member else {
+                    return false;
+                };
+                let Some((field, Ty::Literal(value))) = object.fields().get(index) else {
+                    return false;
+                };
+                object.is_plain() && field == name && values.insert(value)
+            })
+        })
+}
+
 impl Ty {
     /// The empty object's type, `{}`.
     pub fn empty_object() -> Self {
@@ -1460,6 +1490,9 @@ impl Ty {
             }
         }
         let flat = join_implicit(flat);
+        if flat.len() >= 16 && disjoint_records(&flat) {
+            return Ty::Union(flat.into());
+        }
         // Literals once each; other members compared with each other.
         let mut literals: Vec<(usize, Ty)> = Vec::new();
         let mut seen: HashSet<Literal> = HashSet::new();
@@ -3463,6 +3496,28 @@ mod tests {
         assert!(!Ty::Any.fits(&Ty::Int));
         assert_eq!(Ty::Any.intersect(&Ty::Int), Ty::Int);
         assert_eq!(Ty::union([Ty::Int, Ty::Any]), Ty::Any);
+    }
+
+    #[test]
+    fn record_union_preserves_discriminants_and_absorbs_covered_rows() {
+        let rows: Vec<_> = (0..128)
+            .map(|n| {
+                object(&[
+                    ("group", string("a")),
+                    ("key", string(&format!("item-{n}"))),
+                ])
+            })
+            .collect();
+        assert_eq!(&*Ty::union(rows.clone()).members(), rows.as_slice());
+        let broad = object(&[("group", string("a")), ("key", Ty::String)]);
+        assert_eq!(
+            Ty::union(rows.iter().cloned().chain([broad.clone()])),
+            broad
+        );
+        assert_eq!(
+            Ty::union(rows.iter().chain(&rows).cloned()).members().len(),
+            rows.len()
+        );
     }
 
     #[test]
