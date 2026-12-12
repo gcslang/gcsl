@@ -2981,9 +2981,21 @@ impl Ty {
             _ => {}
         }
         walk.narrow(self, pattern, |walk| {
-            let parts = pattern.members();
+            // A scalar intersection ends in a simplified union. Repeating
+            // the same scalar pairs cannot affect it. Keep every path for
+            // records and nominal types, whose origins and marks matter.
+            let members = self.test_members();
+            let parts = pattern.test_members();
+            let (members, parts) = if (matches!(members, Cow::Owned(_))
+                || matches!(parts, Cow::Owned(_)))
+                && !members.iter().chain(parts.iter()).all(narrowing_scalar)
+            {
+                (self.members(), pattern.members())
+            } else {
+                (members, parts)
+            };
             let mut kept = Vec::new();
-            for member in self.members().iter() {
+            for member in members.iter() {
                 for part in parts.iter() {
                     kept.push(intersect_member(member, part, walk));
                 }
@@ -3005,23 +3017,28 @@ impl Ty {
             return Ty::Error;
         }
         walk.narrow(self, pattern, |walk| {
+            let mut objects = None;
             let mut kept = Vec::new();
-            for member in self.members().iter() {
-                let expanded: Vec<Ty> = match member {
-                    Ty::Bool => vec![
+            for member in self.narrowing_members().iter() {
+                let expanded = match member {
+                    Ty::Bool => &[
                         Ty::Literal(Literal::Bool(true)),
                         Ty::Literal(Literal::Bool(false)),
-                    ],
-                    other => vec![other.clone()],
+                    ][..],
+                    other => std::slice::from_ref(other),
                 };
                 for part in expanded {
                     if part.fits(pattern) {
                         continue;
                     }
-                    let narrowed = pattern
-                        .members()
-                        .iter()
-                        .fold(part, |part, pattern| subtract_object(&part, pattern, walk));
+                    // Only a record can lose part of itself when it
+                    // does not fit the pattern as a whole.
+                    let mut narrowed = part.clone();
+                    if matches!(part, Ty::Object(_)) {
+                        for pattern in objects.get_or_insert_with(|| pattern.members()).iter() {
+                            narrowed = subtract_object(&narrowed, pattern, walk);
+                        }
+                    }
                     kept.push(narrowed);
                 }
             }
@@ -3029,11 +3046,21 @@ impl Ty {
         })
     }
 
+    /// Only collapse repeated paths when the result is a simplified
+    /// union of scalars, as for scalar subtraction or literal equality.
+    fn narrowing_members(&self) -> Cow<'_, [Ty]> {
+        let members = self.test_members();
+        if matches!(members, Cow::Owned(_)) && !members.iter().all(narrowing_scalar) {
+            return self.members();
+        }
+        members
+    }
+
     /// The values of this type that can equal `literal`, a literal type or
     /// `None`: an `Int` that equals `1` is `1`, but a `Float` that equals
     /// `1` is still a `Float`.
     pub fn narrow_equal(&self, literal: &Ty) -> Ty {
-        let members = self.members();
+        let members = self.narrowing_members();
         let kept = members.iter().filter_map(|member| {
             if member.fits(literal) {
                 Some(member.clone())
@@ -3731,6 +3758,20 @@ impl Narrowing {
     }
 }
 
+fn narrowing_scalar(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int
+            | Ty::Float
+            | Ty::Bool
+            | Ty::String
+            | Ty::Bytes
+            | Ty::Range
+            | Ty::None
+            | Ty::Literal(_)
+    )
+}
+
 /// The values of `member` that are also values of `part`, neither of
 /// which is a union.
 fn intersect_member(member: &Ty, part: &Ty, walk: &mut Narrowing) -> Ty {
@@ -4017,6 +4058,29 @@ mod tests {
         assert_eq!(modes.subtract(&string("debug")), string("release"));
         assert_eq!(modes.subtract(&Ty::String), Ty::Never);
         assert_eq!(Ty::Int.intersect(&Ty::Float), Ty::Never);
+    }
+
+    #[test]
+    fn narrowing_shared_scalar_aliases_keeps_the_first_member_order() {
+        let mut ty = Ty::written_union([string("source"), Ty::Int, Ty::Bool, Ty::None]);
+        for i in 0..32 {
+            let span = Span::new(gcsl2_diagnostics::FileId::from_index(i), Default::default());
+            let id = DeclId::At(span, Role::Type);
+            let def = Arc::new(TypeDef::new(id, "Choice".into(), vec![], DefKind::Alias));
+            def.set_target(ty);
+            let alias = || Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])));
+            ty = Ty::written_union([alias(), alias()]);
+        }
+        assert_eq!(
+            ty.intersect(&ty).to_string(),
+            r#""source" | Int | Bool | None"#
+        );
+        assert_eq!(
+            ty.subtract(&boolean(true)).to_string(),
+            r#""source" | Int | false | None"#
+        );
+        assert_eq!(ty.narrow_equal(&int(4)), int(4));
+        assert_eq!(Ty::None.subtract(&ty), Ty::Never);
     }
 
     #[test]

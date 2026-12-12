@@ -250,17 +250,13 @@ impl Checker<'_> {
         use gcsl2_runtime::ir::Coercion;
         let load = self.load(slot, span);
         let base = &self.scopes.bindings[id.0].current.ty;
-        let marked = |member: &Ty| match member {
-            Ty::Any | Ty::Var(_) => true,
-            Ty::Named(named) => !named.def.is_alias() || named.def.is_trait(),
-            _ => false,
-        };
-        if *base == *ty || !written_members(base).iter().any(marked) {
+        let marked = |member: &Ty| matches!(member, Ty::Any | Ty::Var(_) | Ty::Named(_));
+        if *base == *ty || !written_members(base, true).any(marked) {
             return load;
         }
         let mut tests = Vec::new();
         let mut plain = false;
-        for member in &written_members(ty) {
+        for member in written_members(ty, false) {
             match member {
                 Ty::Any | Ty::Var(_) => return load,
                 Ty::Named(named) if named.def.is_trait() => return load,
@@ -1237,21 +1233,29 @@ fn narrow_path(ty: &Ty, path: &[String], narrow: &dyn Fn(&Ty) -> Ty) -> Ty {
     Ty::union(members.collect::<Vec<_>>())
 }
 
-/// The members of `ty` as written: those of the types aliases name, but
-/// a trait as itself rather than the types of its `impl`s.
-fn written_members(ty: &Ty) -> Vec<Ty> {
-    let mut members = Vec::new();
-    let mut pending = vec![ty.clone()];
-    while let Some(ty) = pending.pop() {
-        match ty {
-            Ty::Union(inner) => pending.extend(inner.iter().rev().cloned()),
-            Ty::Named(named) if named.def.is_alias() && !named.def.is_trait() => {
-                pending.push(named.payload().clone());
+/// Written members stop at traits even when they are aliases. When
+/// testing for any mark, one visit per shared alias suffices. Keep every
+/// occurrence when emitting the runtime tests that go into code identity.
+fn written_members(ty: &Ty, testing: bool) -> impl Iterator<Item = &Ty> {
+    let mut pending = vec![ty];
+    let mut seen = std::collections::HashSet::new();
+    std::iter::from_fn(move || {
+        while let Some(ty) = pending.pop() {
+            match ty {
+                Ty::Union(inner) => pending.extend(inner.iter().rev()),
+                Ty::Named(named) if named.def.is_alias() && !named.def.is_trait() => {
+                    if !testing
+                        || crate::ty::SharedType::for_conversion(ty)
+                            .is_none_or(|key| seen.insert(key))
+                    {
+                        pending.push(named.payload());
+                    }
+                }
+                other => return Some(other),
             }
-            other => members.push(other),
         }
-    }
-    members
+        None
+    })
 }
 
 /// The literal type a token of `kind` and `text` stands for, negated if

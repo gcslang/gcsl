@@ -179,12 +179,12 @@ impl Checker<'_> {
                     error.fits(&scrutinee.ty)
                         || scrutinee
                             .ty
-                            .members()
+                            .test_members()
                             .iter()
                             .any(|caught| caught.fits(error))
                 };
                 let diagnostic = if subject.what == "catch"
-                    && !pattern.members().iter().any(can_happen)
+                    && !pattern.test_members().iter().any(can_happen)
                 {
                     Diagnostic::warning("this error cannot happen here", pattern_span)
                         .with_primary_label(format!("nothing in the `try` can throw `{pattern}`"))
@@ -221,7 +221,7 @@ impl Checker<'_> {
                     .with_primary_label(format!("this can also be `{remaining}`"))
                     .with_help("add an arm for what is missing, or an `else` arm")
             };
-            let open = remaining.members().iter().any(|member| {
+            let open = remaining.test_members().iter().any(|member| {
                 matches!(member, Ty::Named(named) if matches!(named.def.kind, crate::ty::DefKind::Enum { .. }))
             });
             if open {

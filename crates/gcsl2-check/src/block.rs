@@ -2160,7 +2160,7 @@ impl Checker<'_> {
             Diagnostic::error(format!("this object has no field {}", quoted(name)), span)
                 .with_note(format!("the object is `{ty}`"));
         let mut names: Vec<&str> = Vec::new();
-        let members = ty.members();
+        let members = ty.test_members();
         for member in members.iter() {
             if let Ty::Object(object) = member {
                 names.extend(object.fields().iter().map(|(name, _)| &**name));
@@ -3393,7 +3393,7 @@ pub(crate) enum ThisField {
 /// Whether a value of type `ty` can be a callable, which a field read can
 /// bind to its object.
 pub(crate) fn has_function(ty: &Ty) -> bool {
-    ty.members()
+    ty.test_members()
         .iter()
         .any(|member| matches!(member, Ty::Callable | Ty::Function(_) | Ty::Any))
 }
@@ -3402,7 +3402,7 @@ pub(crate) fn has_function(ty: &Ty) -> bool {
 /// first object member has it.
 pub(crate) fn field_hint(ty: &Ty, name: &str) -> u32 {
     let index = ty
-        .members()
+        .test_members()
         .iter()
         .find_map(|member| match member {
             Ty::Object(object) => object.field(name).map(|(index, _)| index),
