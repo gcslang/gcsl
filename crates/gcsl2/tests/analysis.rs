@@ -1274,6 +1274,22 @@ fn major(w: dev.peios.Version): Int { w.major }",
 }
 
 #[test]
+fn a_long_quoted_type_keeps_only_the_dotted_fields_that_exist() {
+    let path = format!("a.other.{}Leaf", "slot.".repeat(4096));
+    let a = one(&format!(
+        "a.other = 1\ntype `{path}` = distinct String\nz: {path} = {path}{{ \"ok\" }}\n"
+    ));
+    assert_eq!(a.goes_to(MOD, "z: a.other", "a"), ["/proj/mod.gcsl:1:1"]);
+    assert_eq!(
+        a.goes_to(MOD, "z: a.other", "other"),
+        ["/proj/mod.gcsl:1:3"]
+    );
+    assert!(a.goes_to(MOD, "z: a.other.slot", "slot").is_empty());
+    assert_eq!(a.goes_to(MOD, "Leaf = a", "Leaf"), ["/proj/mod.gcsl:2:6"]);
+    assert_eq!(a.goes_to(MOD, "Leaf{", "Leaf"), ["/proj/mod.gcsl:2:6"]);
+}
+
+#[test]
 fn lambdas_patterns_and_catch_arms() {
     let a = one("fn f(xs: List<Int>): Int {
     let [head, ...rest] = xs

@@ -138,6 +138,7 @@ use std::sync::Arc;
 
 use gcsl2_diagnostics::{FileId, Span, TextSize};
 use gcsl2_syntax::ast::{Arg, ArgList, BlockExpr, CallExpr, Expr};
+use gcsl2_syntax::green::GreenRef;
 
 use crate::Checker;
 use crate::block::BindingId;
@@ -968,6 +969,14 @@ impl FastHasher {
 /// A map keyed by place or binding, with [`FastHasher`].
 pub(crate) type Fast<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
 
+/// Paths through one dotted binding. A quoted type name can be read as
+/// an arbitrarily long path, even when only a short prefix names fields.
+#[derive(Default)]
+struct DottedPaths {
+    names: HashMap<Arc<str>, Target>,
+    longest: usize,
+}
+
 /// What a checker records while it checks: see the [module](self).
 #[derive(Default)]
 pub(crate) struct Recorder {
@@ -1004,7 +1013,7 @@ pub(crate) struct Recorder {
     kinds: Vec<(KindUse, Within)>,
     /// What each path through a dotted binding names, as `dev.peios` and
     /// `dev.peios.installerd` through `dev`: see [`Checker::note_dotted`].
-    dotted: HashMap<(BindingId, Arc<str>), Target>,
+    dotted: Fast<BindingId, DottedPaths>,
     /// The call whose callee was just checked, which is what it calls is
     /// found next: see [`Checker::calling`].
     calling: Option<gcsl2_syntax::ast::CallExpr>,
@@ -1716,11 +1725,11 @@ impl Checker<'_> {
                 full.push('.');
                 full.push_str(name);
                 field_ty = field_ty.and_then(|ty| ty.field(name));
-                let path: Arc<str> = full.as_str().into();
-                if let Some(target) = found.get(&path) {
+                if let Some(target) = found.get(full.as_str()) {
                     noted.push((*span, target.clone(), None));
                     continue;
                 }
+                let path: Arc<str> = full.as_str().into();
                 let declared = (index + 1 == names.len())
                     .then(|| self.dotted_declared(&path, *span))
                     .flatten();
@@ -1762,8 +1771,14 @@ impl Checker<'_> {
                 .occurrences
                 .insert(span, (target, Access::Declaration, owner));
         }
-        for (path, target) in found {
-            recorder.dotted.insert((id, path), target);
+        if let Some(longest) = found.keys().map(|path| path.len()).max() {
+            let paths = recorder.dotted.entry(id).or_default();
+            paths.longest = paths.longest.max(longest);
+            if paths.names.is_empty() {
+                paths.names = found;
+            } else {
+                paths.names.extend(found);
+            }
         }
     }
 
@@ -1802,18 +1817,17 @@ impl Checker<'_> {
         let Some(path) = self.dotted_path(field) else {
             return;
         };
-        self.note_dotted_name(span, &path);
+        if let Some((head, _)) = path.first().and_then(|head| self.scopes.lookup(head)) {
+            self.note_dotted_name(span, head, &path.join("."));
+        }
     }
 
     /// Notes that `span` names what `path`, a dotted path whose first name
     /// is a dotted binding in scope, names, if it names anything.
-    fn note_dotted_name(&mut self, span: Span, path: &[String]) {
-        let Some((head, _)) = path.first().and_then(|head| self.scopes.lookup(head)) else {
-            return;
-        };
-        let path: Arc<str> = path.join(".").into();
+    fn note_dotted_name(&mut self, span: Span, head: BindingId, path: &str) {
         if let Some((recorder, owner)) = self.recording()
-            && let Some(target) = recorder.dotted.get(&(head, path)).cloned()
+            && let Some(paths) = recorder.dotted.get(&head)
+            && let Some(target) = paths.names.get(path).cloned()
         {
             recorder
                 .occurrences
@@ -1861,20 +1875,32 @@ impl Checker<'_> {
             return;
         }
         self.note_occurrence(last, id, Access::Read);
-        let mut path = Vec::new();
-        for (index, name) in prefix.iter().enumerate() {
-            let Some(text) = name.text() else {
+        let Some((first, rest)) = prefix.split_first() else {
+            return;
+        };
+        let Some(mut path) = first.text() else {
+            return;
+        };
+        let Some((head, _)) = self.scopes.lookup(&path) else {
+            return;
+        };
+        self.note_occurrence(self.span(first.syntax()), head, Access::Read);
+        let Some(longest) = self
+            .recording()
+            .and_then(|(recorder, _)| recorder.dotted.get(&head).map(|paths| paths.longest))
+        else {
+            return;
+        };
+        for name in rest {
+            if path.len() >= longest {
+                break;
+            }
+            let Some(text) = GreenRef::of(name.syntax()).name() else {
                 return;
             };
-            path.push(text);
-            let span = self.span(name.syntax());
-            if index == 0 {
-                if let Some((head, _)) = self.scopes.lookup(&path[0]) {
-                    self.note_occurrence(span, head, Access::Read);
-                }
-            } else {
-                self.note_dotted_name(span, &path);
-            }
+            path.push('.');
+            path.push_str(text);
+            self.note_dotted_name(self.span(name.syntax()), head, &path);
         }
     }
 
