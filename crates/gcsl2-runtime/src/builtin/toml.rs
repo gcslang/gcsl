@@ -6,7 +6,8 @@ use std::sync::Arc;
 use ::toml::de::{DeTable, DeValue};
 use ::toml::{Spanned, Value as Toml};
 
-use super::{Answer, Value, length, string};
+use super::document::{field_path, location, not_data, problem};
+use super::{Answer, Value, string};
 use crate::ir::Program;
 use crate::types::{RtType, TypeDefKind};
 use crate::{Mark, Marked};
@@ -57,19 +58,8 @@ pub(crate) fn read(program: &Program, text: &Value, instant: &Value) -> Value {
 }
 
 fn syntax(source: &str, at: usize, reason: &str) -> Value {
-    let prefix = &source.as_bytes()[..at.min(source.len())];
-    let line = prefix.iter().filter(|&&b| b == b'\n').count() + 1;
-    let column = prefix.len()
-        - prefix
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |i| i + 1)
-        + 1;
-    Value::object([
-        ("line", length(line)),
-        ("column", length(column)),
-        ("reason", Value::from(reason)),
-    ])
+    let (line, column) = location(source, at);
+    problem(line, column, reason)
 }
 
 type Invalid = (usize, &'static str);
@@ -141,7 +131,7 @@ pub(super) fn write(args: &[Value]) -> Answer {
     };
     Ok(match result {
         Ok(text) => Value::from(text),
-        Err(found) => Value::object([("path", Value::from(path)), ("found", Value::from(found))]),
+        Err(found) => not_data(&path, found),
     })
 }
 
@@ -183,8 +173,7 @@ fn encode(value: &Value, path: &mut String, depth: usize) -> Result<Toml, &'stat
             for (field, item) in object.shape().fields().iter().zip(object.fields()) {
                 let name = field.key.as_name().ok_or("a non-string key")?;
                 let before = path.len();
-                path.push('.');
-                path.push_str(name);
+                field_path(path, name, None);
                 table.insert(
                     name.to_owned(),
                     encode(item.computed().expect("complete field"), path, depth + 1)?,

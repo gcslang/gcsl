@@ -6,7 +6,8 @@ use std::fmt::{self, Write};
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
-use super::{Answer, Int, Value, flag, length, string};
+use super::document::{field_path, location, not_data, problem};
+use super::{Answer, Int, Value, flag, string};
 
 /// Bound nesting independently of the input size and of serde's own
 /// recursion limit. Only a single level is deserialized at a time.
@@ -47,38 +48,26 @@ pub(super) fn read(args: &[Value]) -> Answer {
     })
 }
 
-fn problem(line: usize, column: usize, reason: String) -> Value {
-    Value::object([
-        ("line", length(line)),
-        ("column", length(column)),
-        ("reason", Value::from(reason)),
-    ])
-}
-
-fn location(source: &str, part: &str) -> (usize, usize) {
+fn part_location(source: &str, part: &str) -> (usize, usize) {
     // Every part borrows a slice of the same original input.
-    let prefix = &source[..part.as_ptr() as usize - source.as_ptr() as usize];
-    (
-        prefix.bytes().filter(|&b| b == b'\n').count() + 1,
-        prefix.rsplit('\n').next().unwrap_or_default().len() + 1,
-    )
+    location(source, part.as_ptr() as usize - source.as_ptr() as usize)
 }
 
 fn syntax(source: &str, part: &str, error: &serde_json::Error) -> Value {
-    let (line, column) = location(source, part);
+    let (line, column) = part_location(source, part);
     let relative = error.line().max(1);
     let col = if relative == 1 { column - 1 } else { 0 } + error.column().max(1);
     let reason = error.to_string();
     let reason = reason
         .rsplit_once(" at line ")
         .map_or(&*reason, |(text, _)| text);
-    problem(line + relative - 1, col, reason.to_owned())
+    problem(line + relative - 1, col, reason)
 }
 
 fn decode(source: &str, part: &str, depth: usize) -> Result<Value, Value> {
     let invalid = |why: &str| {
-        let (line, column) = location(source, part);
-        problem(line, column, why.to_owned())
+        let (line, column) = part_location(source, part);
+        problem(line, column, why)
     };
     let error = |e| syntax(source, part, &e);
     if depth == MAX_DEPTH && matches!(part.as_bytes()[0], b'[' | b'{') {
@@ -146,10 +135,6 @@ pub(super) fn write(args: &[Value]) -> Answer {
         Ok(()) => Value::from(writer.text),
         Err(reason) => not_data(&writer.path, reason),
     })
-}
-
-fn not_data(path: &str, found: &str) -> Value {
-    Value::object([("path", Value::from(path)), ("found", Value::from(found))])
 }
 
 struct Writer {
@@ -238,14 +223,7 @@ impl Writer {
                         self.text.push(' ');
                     }
                     let before = self.path.len();
-                    if name.starts_with(|c: char| c == '_' || c.is_alphabetic())
-                        && name.chars().all(|c| c == '_' || c.is_alphanumeric())
-                    {
-                        self.path.push('.');
-                        self.path.push_str(name);
-                    } else {
-                        write!(self.path, "[{key}]").expect("write to String");
-                    }
+                    field_path(&mut self.path, name, Some(&key));
                     self.value(item.computed().expect("a complete field"), depth + 1)?;
                     self.path.truncate(before);
                 }

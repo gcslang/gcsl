@@ -1,6 +1,7 @@
 //! The primitives and types supplied by the runtime.
 
 mod bytes;
+pub(crate) mod document;
 mod json;
 mod number;
 mod text;
