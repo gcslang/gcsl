@@ -1543,12 +1543,15 @@ impl ObjectTy {
     /// those a type for other fields whose keys are string literals takes,
     /// each with its type, in order.
     pub fn optional_fields(&self) -> Vec<(Arc<str>, Ty)> {
-        let mut found: Vec<(Arc<str>, Ty)> = Vec::new();
+        let mut found = Vec::new();
+        let mut seen = HashSet::new();
         for (key, value) in &self.rests {
-            for member in key.members().iter() {
+            // Repeated applications of the same alias cannot introduce
+            // another field. A key's first listing supplies its type.
+            for member in key.test_members().iter() {
                 if let Ty::Literal(Literal::String(name)) = member
                     && self.field(name).is_none()
-                    && !found.iter().any(|(listed, _)| listed == name)
+                    && seen.insert(name.clone())
                 {
                     found.push((name.clone(), value.clone()));
                 }

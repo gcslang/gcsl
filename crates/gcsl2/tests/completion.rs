@@ -1435,6 +1435,38 @@ v = o.‸",
 }
 
 #[test]
+fn optional_records_keep_the_first_listing_per_object_and_join_across_objects() {
+    let fields = (0..48).map(|i| format!("v{i}?: Int; ")).collect::<String>();
+    let found = one(&format!(
+        r#"type A = {{ ["x" | "y"]?: String; {fields}["x" | "z"]?: Bool }}
+type B = {{ z?: String; x?: Float; v47?: Bool }}
+fn read(r: A | B) {{ r.‸ }}"#
+    ))
+    .completions();
+    for (name, expected) in [
+        ("x", "String | Float | None"),
+        ("y", "String | None"),
+        ("z", "Bool | String | None"),
+        ("v47", "Int | Bool | None"),
+    ] {
+        let field = named(&found, name);
+        assert_eq!(field.role, Some(Role::Field));
+        assert_eq!(
+            field.ty.as_ref().map(|ty| &*ty.full),
+            Some(expected),
+            "{name}"
+        );
+        assert_eq!(
+            names(&found.candidates)
+                .iter()
+                .filter(|&&n| n == name)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn a_record_union_distinguishes_fields_hidden_methods_and_partial_fields() {
     let rows = (0..32)
         .map(|n| {

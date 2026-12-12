@@ -368,16 +368,23 @@ impl Checker<'_> {
         // fields.
         if objects {
             let mut optional: Vec<(Arc<str>, Vec<Ty>)> = Vec::new();
+            // Each object already lists a name only once. Across several
+            // objects collect its alternatives at its first position.
+            let mut positions = HashMap::new();
             for member in members.iter() {
                 if let Ty::Object(object) = member {
                     for (name, value) in object.optional_fields() {
                         if field_names.contains(&*name) {
                             continue;
                         }
-                        match optional.iter_mut().find(|(listed, _)| *listed == name) {
-                            Some((_, types)) => types.push(value),
-                            None => optional.push((name, vec![value])),
+                        if members.len() > 1 {
+                            let at = *positions.entry(name.clone()).or_insert(optional.len());
+                            if let Some((_, types)) = optional.get_mut(at) {
+                                types.push(value);
+                                continue;
+                            }
                         }
+                        optional.push((name, vec![value]));
                     }
                 }
             }
