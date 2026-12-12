@@ -610,6 +610,8 @@ pub struct Declared {
     syntax_errors: layered::Fixed<HashMap<FileId, Vec<gcsl2_diagnostics::TextRange>>>,
     modules: Arc<Modules>,
     units: Arc<Vec<module::UnitState>>,
+    /// Dependencies of individual statements, only for cyclic units.
+    split: module::SplitIndex,
     imported: Arc<std::collections::BTreeMap<BindingId, module::Imported>>,
     unit_imports: layered::Fixed<HashMap<Span, Vec<BindingId>>>,
     type_units: layered::Fixed<HashMap<ty::DeclId, UnitId>>,
@@ -2478,6 +2480,7 @@ impl Checker<'_> {
             syntax_errors: self.syntax_errors,
             modules: self.modules,
             units: self.units.into_shared(),
+            split: module::SplitIndex::default(),
             imported: self.imported.into_shared(),
             unit_imports: self.unit_imports,
             type_units: self.type_units,

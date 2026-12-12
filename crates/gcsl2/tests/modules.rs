@@ -105,6 +105,33 @@ fn a_lambda_probe_can_be_the_first_reader_of_an_import() {
 }
 
 #[test]
+fn a_cycle_can_read_bindings_through_definitions_in_another_file() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/lib/a.gcsl",
+            "base = 10\nfn twice(): Int { base + base }\nfn again(): Int { twice() + 1 }",
+        ),
+        (
+            "/proj/lib/b.gcsl",
+            "import other\npart = again()\nanswer = other.extra + part",
+        ),
+        ("/proj/other/a.gcsl", "import lib\nextra = lib.part"),
+        ("/proj/main.gcsl", "import answer from lib\nanswer"),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "42");
+    let checked = check_file(
+        &mut SourceMap::new(),
+        Arc::new(host(&files)),
+        &Options::new(),
+        &Threads,
+        "/proj/main.gcsl".as_ref(),
+    )
+    .unwrap();
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+}
+
+#[test]
 fn a_static_initializer_can_read_a_field_in_another_file_of_its_unit() {
     let files = [
         ("/proj/mod.gcsl", ""),

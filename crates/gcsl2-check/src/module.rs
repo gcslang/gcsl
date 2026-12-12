@@ -558,16 +558,31 @@ pub(crate) struct UnitState {
     pub(crate) exports: Vec<BindingId>,
 }
 
-/// What a unit's statements bind and may change, found from their syntax:
-/// see [`Checker::split_syntax`].
+/// A cycle can send every statement of a unit to a different checker.
+/// Build its dependency index just once for the declared program, including
+/// a negative answer for a unit that cannot be split. Programs without
+/// cycles need no per-unit storage for this.
+#[derive(Default)]
+pub(crate) struct SplitIndex(std::sync::OnceLock<Box<[SplitCell]>>);
+
+type SplitCell = std::sync::OnceLock<Option<Box<SplitSyntax>>>;
+
 struct SplitSyntax {
-    statements: Vec<(FileId, Stmt)>,
-    /// The name each binds, if it binds one.
-    bound: Vec<Option<Arc<str>>>,
-    /// The names each may change.
-    changed: Vec<HashSet<Arc<str>>>,
-    /// Each definition's place among them, and the names it reads.
-    defs: HashMap<Arc<str>, (usize, HashSet<Arc<str>>)>,
+    /// The name each statement binds, if any, and the names it reads.
+    statements: Vec<SplitStatement>,
+    /// All declarations of each binding in statement order. A repeated
+    /// name disqualifies its own statements, but a read still needs the
+    /// nearest preceding declaration when looking up its answer.
+    bindings: HashMap<Arc<str>, Vec<usize>>,
+    /// A change anywhere can affect the type of a read.
+    changed: HashSet<Arc<str>>,
+    /// The last declaration of each definition.
+    defs: HashMap<Arc<str>, usize>,
+}
+
+struct SplitStatement {
+    bound: Option<Arc<str>>,
+    reads: HashSet<Arc<str>>,
 }
 
 /// What the unit log records, to undo when checking on trial is undone.
@@ -1575,60 +1590,61 @@ impl Checker<'_> {
     /// syntax, for checking one of them alone: `None` if one is of a kind
     /// whose effect on the others that cannot follow, a part of a dotted
     /// declaration, a spread, an `export`, or a binding of a pattern.
-    fn split_syntax(&self, id: UnitId) -> Option<SplitSyntax> {
+    fn split_syntax(&self, id: UnitId) -> Option<&SplitSyntax> {
+        let declared = self._declared.as_ref()?;
+        let units = declared
+            .split
+            .0
+            .get_or_init(|| declared.units.iter().map(|_| SplitCell::new()).collect());
+        units[id.index()]
+            .get_or_init(|| self.index_statements(id).map(Box::new))
+            .as_deref()
+    }
+
+    fn index_statements(&self, id: UnitId) -> Option<SplitSyntax> {
         let statements = self.unit_statements(id);
-        let mut bound = Vec::with_capacity(statements.len());
-        let mut changed = Vec::with_capacity(statements.len());
-        let mut defs: HashMap<Arc<str>, (usize, HashSet<Arc<str>>)> = HashMap::new();
+        let mut syntax = SplitSyntax {
+            statements: Vec::with_capacity(statements.len()),
+            bindings: HashMap::new(),
+            changed: HashSet::new(),
+            defs: HashMap::new(),
+        };
         for (index, (_, statement)) in statements.iter().enumerate() {
             if crate::dotted::dotted_names(statement).is_some() {
                 return None;
             }
-            match statement {
+            let def = match statement {
                 Stmt::Spread(_) => return None,
                 Stmt::Import(import) if import.is_export() => return None,
                 Stmt::Binding(binding) if binding.name().is_none() => return None,
-                Stmt::FnDef(def) => {
-                    if let Some(name) = def.name().and_then(|name| name.text()) {
-                        defs.insert(name.into(), (index, names_read(def.syntax())));
-                    }
-                }
-                Stmt::KindDef(def) => {
-                    if let Some(name) = def.name().and_then(|name| name.text()) {
-                        defs.insert(name.into(), (index, names_read(def.syntax())));
-                    }
-                }
-                Stmt::KindedDef(def) => {
-                    if let Some(key) = def.key() {
-                        defs.insert(key.into(), (index, names_read(def.syntax())));
-                    }
-                }
-                _ => {}
+                Stmt::FnDef(def) => def.name().and_then(|name| name.text()),
+                Stmt::KindDef(def) => def.name().and_then(|name| name.text()),
+                Stmt::KindedDef(def) => def.key(),
+                _ => None,
+            };
+            if let Some(name) = def {
+                syntax.defs.insert(name.into(), index);
             }
-            bound.push(name_bound(statement));
-            // What it may change of the others: what it assigns, anywhere
-            // in it, and, if it is an expression, which may be a guard,
-            // anything it names, which it may narrow.
-            let mut changes: HashSet<Arc<str>> = statement
-                .syntax()
-                .descendants()
-                .filter_map(|node| match Stmt::cast(node)? {
-                    Stmt::Assignment(assignment) => assignment.target()?.text(),
-                    _ => None,
-                })
-                .map(Into::into)
-                .collect();
+            let bound = name_bound(statement);
+            if let Some(name) = &bound {
+                syntax.bindings.entry(name.clone()).or_default().push(index);
+            }
+            // Assigning anywhere in the statement can change a binding,
+            // as can a guard that narrows any of the names it reads.
+            for node in statement.syntax().descendants() {
+                if let Some(Stmt::Assignment(assignment)) = Stmt::cast(node)
+                    && let Some(target) = assignment.target().and_then(|name| name.text())
+                {
+                    syntax.changed.insert(target.into());
+                }
+            }
+            let reads = names_read(statement.syntax());
             if matches!(statement, Stmt::Expr(_) | Stmt::Assignment(_)) {
-                changes.extend(names_read(statement.syntax()));
+                syntax.changed.extend(reads.iter().cloned());
             }
-            changed.push(changes);
+            syntax.statements.push(SplitStatement { bound, reads });
         }
-        Some(SplitSyntax {
-            statements,
-            bound,
-            changed,
-            defs,
-        })
+        Some(syntax)
     }
 
     /// For checking statement `index` of unit `id` alone: each name it
@@ -1649,23 +1665,20 @@ impl Checker<'_> {
         index: usize,
     ) -> Option<Vec<(Arc<str>, usize)>> {
         let syntax = self.split_syntax(id)?;
-        if let Some(name) = &syntax.bound[index]
-            && syntax
-                .bound
-                .iter()
-                .enumerate()
-                .any(|(other, bound)| other != index && bound.as_ref() == Some(name))
+        let statement = &syntax.statements[index];
+        if let Some(name) = &statement.bound
+            && syntax.bindings[name].len() > 1
         {
             return None;
         }
-        let bound: HashSet<&Arc<str>> = syntax.bound.iter().flatten().collect();
         // What it reads, and what the definitions of the unit it names
         // read, in turn.
-        let mut reads = names_read(syntax.statements[index].1.syntax());
+        let mut reads = statement.reads.clone();
         let mut pending: Vec<Arc<str>> = reads.iter().cloned().collect();
         while let Some(name) = pending.pop() {
-            if let Some((at, read)) = syntax.defs.get(&name) {
-                if *at > index && read.iter().any(|name| bound.contains(name)) {
+            if let Some(&at) = syntax.defs.get(&name) {
+                let read = &syntax.statements[at].reads;
+                if at > index && read.iter().any(|name| syntax.bindings.contains_key(name)) {
                     return None;
                 }
                 for name in read {
@@ -1676,14 +1689,16 @@ impl Checker<'_> {
             }
         }
         let mut needs = Vec::new();
-        for name in reads.iter().filter(|name| bound.contains(name)) {
-            if syntax.changed.iter().any(|changes| changes.contains(name)) {
+        for name in reads {
+            let Some(bindings) = syntax.bindings.get(&name) else {
+                continue;
+            };
+            if syntax.changed.contains(&name) {
                 return None;
             }
-            let at = (0..index)
-                .rev()
-                .find(|at| syntax.bound[*at].as_ref() == Some(name))?;
-            needs.push((name.clone(), at));
+            let before = bindings.partition_point(|&at| at < index);
+            let &at = bindings[..before].last()?;
+            needs.push((name, at));
         }
         needs.sort_by_key(|(_, at)| *at);
         Some(needs)
@@ -1694,17 +1709,10 @@ impl Checker<'_> {
     /// unit whose statements are answered one at a time is read from.
     pub(crate) fn binding_statement(&self, id: UnitId, name: &str) -> Option<usize> {
         let syntax = self.split_syntax(id)?;
-        let mut binding = syntax
-            .bound
-            .iter()
-            .enumerate()
-            .filter(|(_, bound)| bound.as_deref() == Some(name))
-            .map(|(at, _)| at);
-        let at = binding.next()?;
-        if binding.next().is_some() || syntax.changed.iter().any(|changes| changes.contains(name)) {
+        let &[at] = syntax.bindings.get(name)?.as_slice() else {
             return None;
-        }
-        Some(at)
+        };
+        (!syntax.changed.contains(name)).then_some(at)
     }
 
     /// Whether checking unit `id`'s statements in place may meet a unit
