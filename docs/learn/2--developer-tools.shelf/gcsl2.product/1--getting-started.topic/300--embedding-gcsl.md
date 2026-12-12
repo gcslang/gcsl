@@ -202,8 +202,13 @@ own program, such as a closure that captures one, keeps the program, and
 so the binding, alive for good. Keep such a handle outside the bindings,
 or let it go once the requests that need it are done.
 
-For ordered operations, use the call's main line and sequence number to
-perform the work in order. The program's top-level work has a main line
+For ordered operations, read `OperationCall::order` and perform the work
+in increasing sequence number on each main line. Numbers start at zero
+on each line. The first demand in `Stop::Waiting` can be a later call
+whose result the program needs now. How many calls the program issues
+before it stops can vary.
+
+The program's top-level work has a main line
 of its own, which every request that runs part of it shares, so its
 calls stay in order when a second request takes up the work of one that
 stopped. Each request's own work, such as a `Want::Call`, has the

@@ -878,6 +878,49 @@ fn a_late_error_reports_the_files_overtaken_calls_once() {
 }
 
 #[test]
+fn a_deferred_host_follows_the_line_across_a_failed_step_and_recovery() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let text = "extern fn write() -> {} throws Error::Message
+                extern fn read() -> Int throws Error::Message
+                extern fn recover() -> Int
+                try { write(); read() + 1 } catch recover()";
+    let program = program(Program::load_text(load(bindings), "input.gcsls", text));
+    let mut first = program.test_request(Want::Look(program.root()));
+    let mut calls = waiting(&mut first);
+    // The addition needs read's answer now, but write comes first on
+    // the file's line even if read appears first in the batch.
+    let order = |d: &Demand| d.deferred_call().unwrap().order().unwrap();
+    let line = order(&calls[0]).line;
+    assert!(calls.iter().all(|d| order(d).line == line));
+    calls.sort_by_key(|d| order(d).number);
+    let [write, read]: [Demand; 2] = calls.try_into().unwrap();
+    assert_eq!((order(&write).number, order(&read).number), (0, 1));
+    assert_eq!(
+        write.deferred_call().unwrap().operation().name.as_ref(),
+        "test:write"
+    );
+    write.take_fulfil().unwrap().error(message_error(&program));
+
+    // A different request takes up the file's work. It can finish even
+    // though the host never answers the read that write overtook.
+    let mut second = program.test_request(Want::Look(program.root()));
+    let [recover]: [Demand; 1] = waiting(&mut second).try_into().unwrap();
+    assert_eq!(second.overtaken(), [read.call]);
+    assert_eq!(order(&recover).line, line);
+    assert_eq!(order(&recover).number, 2);
+    assert_eq!(
+        recover.deferred_call().unwrap().operation().name.as_ref(),
+        "test:recover"
+    );
+    recover.take_fulfil().unwrap().value(int(8));
+    assert_eq!(integer(&finished(&mut first).unwrap()), 8);
+    assert_eq!(integer(&finished(&mut second).unwrap()), 8);
+    assert!(first.overtaken().is_empty());
+    assert!(second.overtaken().is_empty());
+}
+
+#[test]
 fn repeated_waits_for_shared_calls_preserve_order_and_the_first_trace() {
     let pending = Arc::new(Mutex::new(Vec::new()));
     let later = pending.clone();
@@ -1604,6 +1647,10 @@ fn earlier_host_cases_agree_across_eight_request_threads() {
         (
             stringify!(a_late_error_reports_the_files_overtaken_calls_once),
             a_late_error_reports_the_files_overtaken_calls_once,
+        ),
+        (
+            stringify!(a_deferred_host_follows_the_line_across_a_failed_step_and_recovery),
+            a_deferred_host_follows_the_line_across_a_failed_step_and_recovery,
         ),
         (
             stringify!(repeated_waits_for_shared_calls_preserve_order_and_the_first_trace),

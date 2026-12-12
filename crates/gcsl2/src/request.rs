@@ -46,7 +46,11 @@ pub struct Request {
 /// What a request reports when it stops.
 #[derive(Debug)]
 pub enum Stop {
-    /// Every call the request found it needs to wait for.
+    /// Every call the request found it needs to wait for. The batch can
+    /// change as work progresses. Its positions do not give the order of
+    /// effects. Use [`OperationCall::order`](crate::OperationCall::order)
+    /// to perform calls in sequence on each main line, skipping calls
+    /// reported by [`Request::overtaken`].
     Waiting(Vec<Demand>),
     /// The value requested, or the failure that stopped it.
     Finished(Result<Handle, Failure>),
