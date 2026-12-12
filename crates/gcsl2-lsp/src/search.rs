@@ -102,6 +102,16 @@ impl Search {
         documents: &Documents,
         current: &Arc<()>,
     ) -> Result<(), Failure> {
+        // After the last workspace leaves there may never be another
+        // search to replace this index.
+        if paths.is_empty()
+            && self
+                .index
+                .as_ref()
+                .is_some_and(|old| old.revision != revision)
+        {
+            self.index = None;
+        }
         if !self.busy && !self.pending.is_empty() {
             self.jobs
                 .send(Job {

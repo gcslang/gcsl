@@ -37,7 +37,8 @@ pub(crate) struct Completed {
 }
 
 pub(crate) struct Worker {
-    jobs: Sender<Job>,
+    // None releases the worker's program without starting an analysis.
+    jobs: Sender<Option<Job>>,
     pub(crate) completed: Receiver<Completed>,
     pending: VecDeque<Queued>,
     active: Option<Active>,
@@ -60,13 +61,17 @@ impl Worker {
         encoding: Encoding,
         client_options: ClientOptions,
     ) -> Result<Self, Failure> {
-        let (jobs, work) = bounded::<Job>(1);
+        let (jobs, work) = bounded::<Option<Job>>(1);
         let (answers, completed) = bounded(1);
         std::thread::Builder::new()
             .name("gcsl2-analysis".into())
             .spawn(move || {
                 let mut cached = None;
                 for job in work {
+                    let Some(job) = job else {
+                        cached = None;
+                        continue;
+                    };
                     let revision = job.request.revision;
                     let id = job.request.query.id.clone();
                     let response = match protect(|| {
@@ -140,6 +145,15 @@ impl Worker {
         if self.active.is_some() {
             return Ok(());
         }
+        // The last document closed. No request can use its session now.
+        // Queue the drop on the owning thread, ahead of any rapid reopen.
+        // If analysis was active, start runs again just after finish.
+        if documents.is_empty() && self.latest.strong_count() != 0 {
+            self.latest = Weak::new();
+            self.jobs
+                .send(None)
+                .map_err(|_| "analysis worker stopped")?;
+        }
         while let Some(request) = self.pending.pop_front() {
             if request.revision != revision {
                 connection.sender.send(outdated(request.query.id).into())?;
@@ -148,14 +162,14 @@ impl Worker {
             let id = request.query.id.clone();
             let wanted = Arc::new(());
             self.jobs
-                .send(Job {
+                .send(Some(Job {
                     request,
                     documents: documents.clone(),
                     watching,
                     disk_revision,
                     current: Arc::downgrade(current),
                     wanted: Arc::downgrade(&wanted),
-                })
+                }))
                 .map_err(|_| "analysis worker stopped")?;
             self.active = Some(Active::Request {
                 id,
@@ -347,6 +361,73 @@ mod tests {
 
     use super::*;
     use crate::analysis::{self, Document};
+
+    #[test]
+    fn closing_the_last_document_releases_its_session_before_a_rapid_reopen() {
+        let (server, client) = Connection::memory();
+        let mut worker = Worker::new(
+            Arc::new(MemoryHost::new()),
+            Encoding::Utf16,
+            ClientOptions {
+                hover_markdown: false,
+                completion_snippets: false,
+            },
+        )
+        .unwrap();
+        let uri = "file:///m/mod.gcsl";
+        let open = |source: &str| -> Documents {
+            let document = Document::new(uri.parse().unwrap(), source.to_owned(), 1);
+            Arc::new([(Path::new("/m/mod.gcsl").to_owned(), document)].into())
+        };
+        let current = Arc::new(());
+        let hover = |worker: &mut Worker, id: i32, documents: &Documents| {
+            let revision = id as u64;
+            let query = Query::parse(lsp_server::Request::new(id.into(), "textDocument/hover".to_owned(),
+                serde_json::json!({"textDocument":{"uri":uri}, "position":{"line":0,"character":1}}),
+            )).unwrap();
+            worker.request(query, revision);
+            worker
+                .start(&server, revision, documents, true, 0, &current)
+                .unwrap();
+            let result = worker
+                .completed
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            worker.finish(result, revision, &server).unwrap();
+            let Message::Response(reply) = client.receiver.try_recv().unwrap() else {
+                panic!("expected hover")
+            };
+            reply.response_result.unwrap()
+        };
+        let first = open("count = 1");
+        assert_eq!(
+            hover(&mut worker, 1, &first)["contents"]["value"],
+            "count: 1"
+        );
+        let held = Arc::downgrade(&first);
+        let snapshot = worker.latest.clone();
+        drop(first);
+        assert!(held.upgrade().is_some());
+        let closed = Documents::default();
+        worker
+            .start(&server, 2, &closed, true, 0, &current)
+            .unwrap();
+        // A request for a closed file doesn't replace the session. Its
+        // reply tells us the earlier release has run, without sleeping.
+        assert!(hover(&mut worker, 2, &closed).is_null());
+        assert!(snapshot.upgrade().is_none());
+        assert!(held.upgrade().is_none());
+        for id in 3..7 {
+            let documents = open(&format!("count = {id}"));
+            assert_eq!(
+                hover(&mut worker, id, &documents)["contents"]["value"],
+                format!("count: {id}")
+            );
+            worker
+                .start(&server, id as u64 + 1, &closed, true, 0, &current)
+                .unwrap();
+        }
+    }
 
     #[test]
     fn diagnostics_reuse_analysis_and_an_edit_reuses_watched_files() {
