@@ -84,6 +84,10 @@ introduce the same problem. For example, `T: T?` expands to `T: T | None`.
 A declaration that takes types can only be used with them: `Pair` alone is
 an error.
 
+A nonrecursive alias can take another use of itself as an argument. With
+`type Maybe<T> = T | None`, a declaration such as
+`type Result = Maybe<Maybe<Int>>` still describes an integer or `none`.
+
 ## Types that refer to themselves
 
 A type can refer to itself, directly or through other declarations, as

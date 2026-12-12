@@ -1476,6 +1476,51 @@ fn testing_an_invalid_alias_preserves_its_declaration_error() {
 }
 
 #[test]
+fn nested_alias_arguments_do_not_make_a_declaration_recursive() {
+    values(&[
+        (
+            "type Id<T> = T\ntype Nested = Id<Id<Int>>\nlet x: Nested = 1\nx",
+            "1",
+        ),
+        (
+            "type Nested<T> = Id<Id<T>>\ntype Id<T> = T\nlet x: Nested<Int> = 2\nx",
+            "2",
+        ),
+        (
+            "type Nested = Id<Other<Int>>\ntype Other<T> = Id<T>\ntype Id<T> = T\nlet x: Nested = 3\nx",
+            "3",
+        ),
+        (
+            "type Maybe<T> = T | None\ntype Nested = Maybe<Maybe<Int>>\nlet x: Nested = none\nx",
+            "none",
+        ),
+        (
+            "type Wrapper<T> = distinct T\ntype Nested = Wrapper<Wrapper<Int>>\nlet x: Nested = Wrapper<Wrapper<Int>>{ Wrapper<Int>{ 4 } }\nx is Nested",
+            "true",
+        ),
+    ]);
+    for text in [
+        "type Id<T> = T\ntype Bad = Id<Id<Bad>>\n1",
+        "type Bad = Id<Other<Bad>>\ntype Id<T> = T\ntype Other<T> = Id<T>\n1",
+        "type Id<T> = T\ntype Bad<T> = Id<Id<Bad<T>>>\n1",
+        "type A<T> = B<T>\ntype B<T> = A<T>\n1",
+    ] {
+        let message = failure(text);
+        assert!(message.contains("defined as itself"), "{text}: {message}");
+    }
+    let message = failure("type Id<T> = T\ntype Grow<T> = Id<Id<Grow<List<T>>>>\n1");
+    assert!(message.contains("must use the same arguments"), "{message}");
+    let mut nested = String::from("Int");
+    for _ in 0..24 {
+        nested = format!("Twice<{nested}>");
+    }
+    assert_eq!(
+        value(&format!("type Twice<T> = T | T\ntype Many = {nested}\n1")),
+        "1"
+    );
+}
+
+#[test]
 fn validation_shares_repeated_aliases_but_follows_cycles_in_arguments() {
     let mut source = String::from("type A0<T> = T\ntype B0<T> = String\n");
     for i in 1..=16 {

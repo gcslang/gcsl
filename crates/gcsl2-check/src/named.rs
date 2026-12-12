@@ -632,7 +632,7 @@ impl Checker<'_> {
         }
         for (def, decl, file) in &declared {
             self.switch_file(*file);
-            if unguarded(&def.target(), &mut vec![def.id().clone()]) {
+            if unguarded(def) {
                 let span = decl
                     .names()
                     .first()
@@ -1014,9 +1014,7 @@ impl Checker<'_> {
                 continue;
             }
             if references.recursive(&def) {
-                if growing_reference(&def).is_some()
-                    || unguarded(&def.target(), &mut vec![def.id().clone()])
-                {
+                if growing_reference(&def).is_some() || unguarded(&def) {
                     return false;
                 }
                 def.set_recursive();
@@ -1984,28 +1982,51 @@ fn holds_trait(ty: &Ty) -> bool {
     }
 }
 
-/// Whether `ty` refers, outside any structure, to a declaration on `path`,
-/// the declarations it was reached through: whether unfolding it would
-/// never end.
-pub(crate) fn unguarded(ty: &Ty, path: &mut Vec<DeclId>) -> bool {
-    unguarded_in(ty, path, Some(&mut HashSet::new()))
+/// Whether unfolding this declaration can go on forever without
+/// entering a structure. Keep the declaration first on the path.
+pub(crate) fn unguarded(def: &TypeDef) -> bool {
+    let mut path = vec![def.id().clone()];
+    unguarded_in(
+        &def.target(),
+        &mut path,
+        Some(&mut HashSet::new()),
+        &mut Vec::new(),
+    )
 }
 
 fn unguarded_in(
     ty: &Ty,
     path: &mut Vec<DeclId>,
     mut seen: Option<&mut HashSet<*const TypeDef>>,
+    finished: &mut Vec<Arc<NamedTy>>,
 ) -> bool {
     match ty {
         Ty::Union(members) => members
             .iter()
-            .any(|member| unguarded_in(member, path, seen.as_deref_mut())),
+            .any(|member| unguarded_in(member, path, seen.as_deref_mut(), finished)),
         Ty::Named(named) => {
-            if path.contains(named.def.id()) {
+            if path.first() == Some(named.def.id()) {
                 return true;
             }
             if !named.def.is_resolved() {
                 return false;
+            }
+            // Id<Id<Int>> reaches Id twice, but only because the
+            // argument itself names Id. If Id's declaration cannot
+            // lead back to Id, keep following the argument. A real
+            // cycle through the enclosing type must still be caught,
+            // as in `type Bad = Id<Id<Bad>>`.
+            let repeated = path.contains(named.def.id());
+            if repeated {
+                if named.args.is_empty() || References::default().recursive(&named.def) {
+                    return true;
+                }
+                // With Twice<T> = T | T, expanding Twice<Twice<...>>
+                // along every path would double the work at each step.
+                // Reuse only a completed check of the same arguments.
+                if finished.contains(named) {
+                    return false;
+                }
             }
             // Several arms of a union can lead through the same aliases.
             // As long as no argument adds names to this path, a second
@@ -2026,8 +2047,11 @@ fn unguarded_in(
                 return false;
             }
             path.push(named.def.id().clone());
-            let found = unguarded_in(named.payload(), path, seen);
+            let found = unguarded_in(named.payload(), path, seen, finished);
             path.pop();
+            if repeated && !found {
+                finished.push(named.clone());
+            }
             found
         }
         _ => false,
@@ -2067,7 +2091,7 @@ fn circular_bound(var: &TypeVar, bound: &Ty) -> bool {
                 // lead straight back to the parameter we are binding.
                 if !named.def.recursion_checked()
                     && references.recursive(&named.def)
-                    && unguarded(&named.def.target(), &mut vec![named.def.id().clone()])
+                    && unguarded(&named.def)
                 {
                     continue;
                 }

@@ -1297,7 +1297,7 @@ impl Checker<'_> {
         self.shape_generic_traits(&ids, &by_trait);
         for id in &ids {
             let def = self.traits[id].def.clone();
-            if crate::named::unguarded(&def.target(), &mut vec![id.clone()]) {
+            if crate::named::unguarded(&def) {
                 let span = self.traits[id].span;
                 self.report(
                     Diagnostic::error(
