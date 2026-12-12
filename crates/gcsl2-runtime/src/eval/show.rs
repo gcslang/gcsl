@@ -44,7 +44,7 @@ impl Machine<'_> {
                     indices.insert(address, forms.len());
                     forms.push(Lazy::call(
                         project.clone(),
-                        vec![Some(Lazy::done(Value::Marked(marked.clone())))],
+                        Lazy::done(Value::Marked(marked.clone())),
                         span,
                         self.context.clone(),
                         true,

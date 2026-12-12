@@ -24,7 +24,7 @@ impl Machine<'_> {
         let state = self.env().slot(self.program, state).clone();
         let mut inputs = call_inputs(self.program, &f, std::iter::empty());
         if self.program.body(f.body()).is_stateful() {
-            inputs.push(Some(state.clone()));
+            inputs.push_state(state.clone());
         }
         self.enter_call(&f, inputs, node.span, Some(state))
     }

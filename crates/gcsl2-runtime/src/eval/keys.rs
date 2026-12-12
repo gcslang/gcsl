@@ -131,7 +131,7 @@ impl Machine<'_> {
             .map(|(marked, _)| {
                 Lazy::call(
                     walk.project.clone(),
-                    vec![Some(Lazy::done(Value::Marked(marked.clone())))],
+                    Lazy::done(Value::Marked(marked.clone())),
                     walk.span,
                     self.context.clone(),
                     true,

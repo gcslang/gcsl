@@ -312,7 +312,7 @@ impl Graph {
             crate::value::Function::new("debugString".into(), body, Box::new([]), None, false);
         Some(LazyValue(Lazy::call(
             function,
-            vec![Some(self.entry().0)],
+            self.entry().0,
             place,
             None,
             true,
@@ -441,7 +441,7 @@ impl Graph {
                     } => {
                         values.extend(function.outer().iter().cloned());
                         values.extend(function.this().cloned());
-                        values.extend(inputs.iter().flatten().cloned());
+                        values.extend(inputs.as_slice().iter().flatten().cloned());
                     }
                     crate::lazy::State::HostCall { callable, args, .. } => {
                         values.extend(callable.iter().cloned());

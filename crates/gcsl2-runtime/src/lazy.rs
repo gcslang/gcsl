@@ -346,7 +346,7 @@ impl State {
             State::Coerce { source, .. } | State::Fold { source, .. } => deepest(source.iter()),
             State::Call {
                 function, inputs, ..
-            } => call_depth(function, inputs),
+            } => call_depth(function, inputs.as_slice()),
             State::HostCall { callable, args, .. } => {
                 deepest(callable.iter().chain(args.iter().map(|(arg, _)| arg)))
             }
@@ -450,6 +450,51 @@ struct Cell {
     born: u64,
 }
 
+/// A call's slots, before their defaults have been filled in. Keep
+/// unary inputs inline: a list can hold one such call per item.
+#[derive(Clone)]
+pub(crate) enum CallInputs {
+    One(Option<Lazy>),
+    Many(Vec<Option<Lazy>>),
+}
+
+impl From<Lazy> for CallInputs {
+    fn from(input: Lazy) -> Self {
+        Self::One(Some(input))
+    }
+}
+
+impl From<Vec<Option<Lazy>>> for CallInputs {
+    fn from(inputs: Vec<Option<Lazy>>) -> Self {
+        Self::Many(inputs)
+    }
+}
+
+impl CallInputs {
+    pub(crate) fn as_slice(&self) -> &[Option<Lazy>] {
+        match self {
+            Self::One(input) => std::slice::from_ref(input),
+            Self::Many(inputs) => inputs,
+        }
+    }
+
+    /// Move the inputs out in slot order, preserving omitted arguments.
+    pub(crate) fn take(&mut self) -> impl ExactSizeIterator<Item = Option<Lazy>> {
+        let inputs = match self {
+            Self::One(input) => std::slice::from_mut(input),
+            Self::Many(inputs) => inputs.as_mut_slice(),
+        };
+        inputs.iter_mut().map(Option::take)
+    }
+
+    pub(crate) fn push_state(&mut self, state: Lazy) {
+        match self {
+            Self::Many(inputs) => inputs.push(Some(state)),
+            Self::One(first) => *self = Self::Many(vec![first.take(), Some(state)]),
+        }
+    }
+}
+
 pub(crate) enum State {
     /// The result of the loaded file.
     Entry,
@@ -480,7 +525,7 @@ pub(crate) enum State {
     /// Not computed: a call of `function` with `inputs`, made at `span`.
     Call {
         function: Function,
-        inputs: Vec<Option<Lazy>>,
+        inputs: CallInputs,
         span: Span,
     },
     /// A call a host requests, with arguments still lazy.
@@ -562,7 +607,7 @@ impl State {
                 taken.extend(source.take())
             }
             State::Call { inputs, .. } => {
-                taken.extend(std::mem::take(inputs).into_iter().flatten());
+                taken.extend(inputs.take().flatten());
             }
             State::HostCall { callable, args, .. } => {
                 taken.extend(callable.take());
@@ -762,7 +807,7 @@ impl Lazy {
     /// when its result is first needed. `fails` says whether it can fail.
     pub(crate) fn call(
         function: Function,
-        inputs: Vec<Option<Lazy>>,
+        inputs: impl Into<CallInputs>,
         span: Span,
         context: Context,
         fails: bool,
@@ -770,7 +815,7 @@ impl Lazy {
         Self::new(
             State::Call {
                 function,
-                inputs,
+                inputs: inputs.into(),
                 span,
             },
             context,
@@ -1308,8 +1353,28 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_kept_call_does_not_enlarge_a_lazy_cell() {
+        assert!(std::mem::size_of::<CallInputs>() <= std::mem::size_of::<Vec<Option<Lazy>>>());
         assert!(std::mem::size_of::<Kept>() <= 32);
         assert!(std::mem::size_of::<Made>() <= 40);
+    }
+
+    #[test]
+    fn call_inputs_keep_the_receiver_defaults_and_returned_state_in_order() {
+        let receiver = Lazy::done(Value::from(7));
+        let arg = Lazy::done(Value::from(10));
+        let state = Lazy::done(Value::None);
+        let mut inputs = CallInputs::Many(vec![Some(receiver.clone()), None, Some(arg.clone())]);
+        inputs.push_state(state.clone());
+        let mut read = inputs.take();
+        assert!(read.next().flatten().unwrap().same(&receiver));
+        assert!(matches!(read.next(), Some(None)));
+        assert!(read.next().flatten().unwrap().same(&arg));
+        assert!(read.next().flatten().unwrap().same(&state));
+        assert!(read.next().is_none());
+
+        let mut one = CallInputs::from(arg.clone());
+        assert!(one.take().next().flatten().unwrap().same(&arg));
+        assert!(one.as_slice()[0].is_none());
     }
 
     #[test]

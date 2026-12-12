@@ -590,7 +590,7 @@ impl ValueIdentities {
             }
             State::Call {
                 function, inputs, ..
-            } => self.call_recipe(function, inputs),
+            } => self.call_recipe(function, inputs.as_slice()),
             State::HostCall { callable, args, .. } => {
                 let mut recipe = Recipe::new(b'H');
                 recipe.input(callable.as_ref().expect("a host call has its callable"));

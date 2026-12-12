@@ -36,7 +36,7 @@ impl Machine<'_> {
                 "an argument does not fit its parameter",
             ));
         }
-        self.start_call(&call.function, call.inputs, call.place)
+        self.start_call(&call.function, call.inputs.into(), call.place)
     }
 
     pub(super) fn call_from_host(

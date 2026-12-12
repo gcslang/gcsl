@@ -297,7 +297,7 @@ impl Machine<'_> {
                     let project = |value: &Value| {
                         Lazy::call(
                             by.project.clone(),
-                            vec![Some(Lazy::done(value.clone()))],
+                            Lazy::done(value.clone()),
                             by.span,
                             self.context.clone(),
                             true,

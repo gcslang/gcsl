@@ -128,7 +128,7 @@ use crate::ir::{
 };
 use crate::key::{Key, KeyFilter};
 use crate::lazy::{
-    Activation, Captured, Code, Context, Env, Lazy, RunId, State, capture, catcher,
+    Activation, CallInputs, Captured, Code, Context, Env, Lazy, RunId, State, capture, catcher,
     entered_outside, within,
 };
 use crate::operation::{CallId, Demands, Given, Line, Need, Pending, RawDemand, Settle};
@@ -1954,7 +1954,7 @@ impl<'p> Machine<'p> {
         match state {
             // A lambda that changes its caller's bindings takes their
             // values, and gives its result with their new values.
-            Some(state) if body.is_stateful() => inputs.push(Some(state)),
+            Some(state) if body.is_stateful() => inputs.push_state(state),
             // Any other callable changes nothing: its result is computed
             // only if it is needed, and the state goes on as it was.
             Some(state) => {
@@ -1978,7 +1978,7 @@ impl<'p> Machine<'p> {
     fn start_call(
         &mut self,
         function: &Function,
-        inputs: Vec<Option<Lazy>>,
+        inputs: CallInputs,
         span: Span,
     ) -> Result<(), EvalError> {
         self.enter_call(function, inputs, span, None)
@@ -1987,7 +1987,7 @@ impl<'p> Machine<'p> {
     fn enter_call(
         &mut self,
         function: &Function,
-        inputs: Vec<Option<Lazy>>,
+        inputs: CallInputs,
         span: Span,
         explain: Option<Lazy>,
     ) -> Result<(), EvalError> {
@@ -2114,7 +2114,7 @@ impl<'p> Machine<'p> {
             let span = self.code().node(looping.id).span;
             let call = Lazy::call(
                 pull.clone(),
-                vec![Some(state.clone())],
+                state.clone(),
                 span,
                 self.context.clone(),
                 true,
@@ -2498,7 +2498,7 @@ impl<'p> Machine<'p> {
                 span,
             } => {
                 let function = function.clone();
-                let inputs = std::mem::take(inputs);
+                let inputs = std::mem::replace(inputs, CallInputs::One(None));
                 let span = *span;
                 *state = State::running(span, self.run);
                 drop(state);
@@ -4412,9 +4412,16 @@ fn rebase(tasks: &mut [Task], (values, envs, calls): (usize, usize, usize), up: 
 fn call_inputs(
     program: &Program,
     function: &Function,
-    args: impl ExactSizeIterator<Item = Option<Lazy>>,
-) -> Vec<Option<Lazy>> {
+    mut args: impl ExactSizeIterator<Item = Option<Lazy>>,
+) -> CallInputs {
     let body = program.body(function.body());
+    if body.input_count() == 1 && !body.is_stateful() {
+        match (body.is_method(), args.len()) {
+            (false, 1) => return CallInputs::One(args.next().expect("one argument")),
+            (true, 0) => return CallInputs::One(function.this().cloned()),
+            _ => {}
+        }
+    }
     let mut inputs: Vec<Option<Lazy>> = Vec::with_capacity(body.input_count());
     if body.is_method() {
         inputs.push(function.this().cloned());
@@ -4431,7 +4438,7 @@ fn call_inputs(
             inputs.splice(at..at, std::iter::repeat_n(None, missing));
         }
     }
-    inputs
+    CallInputs::Many(inputs)
 }
 
 /// Starts a run of `body`, a body of `fragment`, given `inputs` for its
@@ -4450,7 +4457,15 @@ pub(crate) fn run(
     context: &Context,
 ) -> (Box<[Lazy]>, Env) {
     let mut slots = Vec::new();
-    let env = run_with_slots(program, fragment, body, inputs, outer, context, &mut slots);
+    let env = run_with_slots(
+        program,
+        fragment,
+        body,
+        inputs.into(),
+        outer,
+        context,
+        &mut slots,
+    );
     (slots.into_boxed_slice(), env)
 }
 
@@ -4459,18 +4474,22 @@ fn run_with_slots(
     program: &Program,
     fragment: FragmentId,
     body: BodyId,
-    inputs: Vec<Option<Lazy>>,
+    mut inputs: CallInputs,
     outer: &[Lazy],
     context: &Context,
     slots: &mut Vec<Lazy>,
 ) -> Env {
     let code = program.fragment(fragment).body(body);
-    debug_assert_eq!(inputs.len(), code.input_count(), "an input for each");
+    debug_assert_eq!(
+        inputs.as_slice().len(),
+        code.input_count(),
+        "an input for each"
+    );
     debug_assert!(slots.is_empty());
     slots.reserve_exact(code.slot_count());
     // An input left out holds a placeholder until its default is made.
     let mut missing: Vec<(usize, Slot)> = Vec::new();
-    for (index, input) in inputs.into_iter().enumerate() {
+    for (index, input) in inputs.take().enumerate() {
         match input {
             Some(input) => slots.push(input),
             None => {
@@ -4482,6 +4501,7 @@ fn run_with_slots(
             }
         }
     }
+    drop(inputs);
     initialize(program, fragment, body, slots, outer, context, &missing)
 }
 
