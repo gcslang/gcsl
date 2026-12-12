@@ -19,7 +19,10 @@ use gcsl2_runtime::ir::Coercion;
 use crate::ty::AliasPair;
 use crate::{Checker, Ty, TypeDef};
 
+mod branches;
 mod objects;
+
+pub(crate) use branches::BranchSources;
 
 /// Repeated uses of an alias in one conversion can share the whole
 /// conversion below it. Keep plans local to this walk: recursive plans

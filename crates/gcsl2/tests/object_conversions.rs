@@ -216,6 +216,70 @@ x",
 }
 
 #[test]
+fn direct_branches_choose_by_field_types_even_with_identical_source_keys() {
+    check(
+        r#"fn f(flag: Bool) {
+    let value: { a: Int } | { b: Float } = if flag {
+        { a = 1; b = "wrong" }
+    } else { { a = "wrong"; b = 2 } }
+    value
+}
+[f(true), f(false)]"#,
+        "[{ a = 1 }, { b = 2.0 }]",
+    );
+    check(
+        r#"type Result = { a: { x: Int } } | { b: Int }
+fn f(flag: Bool): Result {
+    if flag { { a = { x = 1 }; b = "unused" } }
+    else { { a = { y = 1 // 0 }; b = 2 } }
+}
+[f(true), f(false)]"#,
+        "[{ a = { x = 1 } }, { b = 2 }]",
+    );
+    check(
+        r#"fn f(flag: Bool): { a: Int } | { b: Int } {
+    return match flag {
+        true => { a = 1; b = "wrong" }
+        false => { a = "wrong"; b = 2 }
+    }
+}
+[f(true), f(false)]"#,
+        "[{ a = 1 }, { b = 2 }]",
+    );
+    check(
+        r#"fn f(n: Int) {
+    let value: { a: Int } | { b: Float } = if n == 0 {
+        { a = 1; b = "wrong" }
+    } else if n == 1 {
+        { a = "wrong"; b = 2 }
+    } else {
+        { a = 3; b = "wrong" }
+    }
+    value
+}
+[f(0), f(1), f(2)]"#,
+        "[{ a = 1 }, { b = 2.0 }, { a = 3 }]",
+    );
+}
+
+#[test]
+fn branch_conversion_preserves_a_discriminant_and_does_not_read_discarded_fields() {
+    check(
+        r#"type A = { tag: "a"; value: { x: Int } }
+type B = { tag: "b"; value: { y: Float } }
+fn f(flag: Bool): A | B {
+    if flag {
+        { tag = "a"; value = { x = 1; y = 1 // 0 } }
+    } else {
+        { tag = "b"; value = { x = 1 // 0; y = 2 } }
+    }
+}
+[f(true).value, f(false).value]"#,
+        "[{ x = 1 }, { y = 2.0 }]",
+    );
+}
+
+#[test]
 fn the_same_outer_keys_can_need_different_nested_projections() {
     check(
         "fn f(x: { a: { x: Int } } | { a: { y: Int } }) { x }

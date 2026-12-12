@@ -290,6 +290,17 @@ impl Checker<'_> {
             },
             span,
         );
+        self.branch_sources.record(
+            node,
+            &ty,
+            branches.into_iter().map(|branch| {
+                if branch.diverges {
+                    Ty::Never
+                } else {
+                    branch.value.ty
+                }
+            }),
+        );
         Typed::new(node, ty)
     }
 }
@@ -472,6 +483,7 @@ pub(crate) struct Checkpoint {
     units: usize,
     /// Field links read from answers before this trial.
     pending_fields: usize,
+    branch_sources: usize,
     /// How many steps the code being checked had gathered.
     steps: usize,
 }
@@ -1408,6 +1420,7 @@ impl Checker<'_> {
             too_deep: self.too_deep,
             units: self.trials.units.len(),
             pending_fields: self.pending_fields.len(),
+            branch_sources: self.branch_sources.len(),
             steps: self.steps_gathered(),
         }
     }
@@ -1431,6 +1444,7 @@ impl Checker<'_> {
         // Units checked on trial are checked again when next needed.
         self.restore_units(checkpoint.units);
         self.pending_fields.truncate(checkpoint.pending_fields);
+        self.branch_sources.truncate(checkpoint.branch_sources);
         self.builder.restore(checkpoint.builder);
         if let Some(parts) = &mut self.explaining {
             parts.found.truncate(checkpoint.explained);

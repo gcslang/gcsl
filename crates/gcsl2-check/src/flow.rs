@@ -512,15 +512,19 @@ impl Checker<'_> {
             [false, false] => {}
         }
 
-        let ty = Ty::union(
-            [
-                (then.value.ty, then.diverges),
-                (otherwise.value.ty, otherwise.diverges),
-            ]
-            .into_iter()
-            .filter(|(_, diverges)| !diverges)
-            .map(|(ty, _)| ty),
-        );
+        let sources = [
+            if then.diverges {
+                Ty::Never
+            } else {
+                then.value.ty
+            },
+            if otherwise.diverges {
+                Ty::Never
+            } else {
+                otherwise.value.ty
+            },
+        ];
+        let ty = Ty::union(sources.iter().cloned());
         self.never_guards = guards;
         self.report_implicit_conflicts(&ty, span);
         let (Some(slot), Some(then), Some(otherwise)) =
@@ -536,6 +540,7 @@ impl Checker<'_> {
             },
             span,
         );
+        self.branch_sources.record(node, &ty, sources);
         Typed::new(node, ty)
     }
 

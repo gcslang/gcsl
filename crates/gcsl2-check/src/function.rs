@@ -2642,8 +2642,15 @@ impl Checker<'_> {
             if let Some((written, _)) = &written
                 && let Some(coercion) = this.coercion(&exit.ty, written, true)
             {
-                let load = this.load(value, span);
-                let node = this.add(NodeKind::Coerce(load, Arc::new(coercion)), span);
+                let node = if value.body == this.builder.current_body()
+                    && let Some(root) = this.builder.local_initializer(value.slot)
+                    && let Some(projected) = this.project_branches(root, written, span)
+                {
+                    projected
+                } else {
+                    let load = this.load(value, span);
+                    this.add(NodeKind::Coerce(load, Arc::new(coercion)), span)
+                };
                 value = this.slot(node);
             }
             if !wrapped {

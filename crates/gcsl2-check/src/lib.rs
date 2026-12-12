@@ -2297,6 +2297,7 @@ impl Checker<'_> {
             rt_defs: layered::Layered::default(),
             rt_decls: Vec::new(),
             coercing: Vec::new(),
+            branch_sources: Default::default(),
             depth: 0,
             // Input the parser found nested too deeply was reported once, by
             // it.
@@ -2565,6 +2566,7 @@ impl Checker<'_> {
             },
             rt_decls: Vec::new(),
             coercing: Vec::new(),
+            branch_sources: Default::default(),
             depth: 0,
             too_deep: declared.too_deep,
             traits: layered::Layered::over(declared.traits.clone()),
@@ -2986,6 +2988,8 @@ pub(crate) struct Checker<'a> {
     /// The pairs of types whose conversion is being worked out, for types
     /// that refer to themselves.
     coercing: Vec<(Ty, Ty)>,
+    /// Types of individual branches for projections of a joined result.
+    branch_sources: convert::BranchSources,
     /// How much of the stack checking is taking, as [`Checker::nest`]
     /// counts it.
     depth: usize,
@@ -3505,6 +3509,9 @@ impl Checker<'_> {
             promoted(&typed.ty, expected)
         };
         let node = typed.node.map(|node| {
+            if strip && let Some(projected) = self.project_branches(node, expected, span) {
+                return projected;
+            }
             let kind = match coercion {
                 // The common case, which needs nothing shared.
                 gcsl2_runtime::ir::Coercion::Float

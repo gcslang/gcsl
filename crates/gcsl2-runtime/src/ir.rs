@@ -2625,6 +2625,12 @@ impl ProgramBuilder {
             .is_some_and(|index| self.steps.contains(&body.initializers[index]))
     }
 
+    /// The initializer of a slot in the body being built, unless it is
+    /// an input. Its operands can be used in this body too.
+    pub fn local_initializer(&self, slot: Slot) -> Option<NodeId> {
+        self.bodies[self.current_body().index()].initializer(slot)
+    }
+
     /// Whether `slot` of `body` can fail, once computed in full, as recorded
     /// for its initializer or for the input it is.
     pub fn slot_fails(&self, body: BodyId, slot: Slot) -> bool {
