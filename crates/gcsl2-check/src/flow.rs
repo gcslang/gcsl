@@ -908,12 +908,7 @@ impl Checker<'_> {
                 let span = self.span(generic.syntax());
                 match generic.name() {
                     Some(name) => self.applied_type(&name, &generic.args(), span, report),
-                    None => {
-                        if report && let Some(path) = generic.path() {
-                            self.not_built(path.syntax(), "enum members");
-                        }
-                        None
-                    }
+                    None => self.applied_path_type(&generic.path()?, &generic.args(), span, report),
                 }
             }
             TypeExpr::Object(object) => {

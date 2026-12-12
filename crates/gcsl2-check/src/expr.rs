@@ -159,6 +159,12 @@ impl Checker<'_> {
         let target = expr.target();
         let name = match &target {
             Some(Expr::Name(name)) => name.clone(),
+            Some(Expr::Path(path)) => {
+                return match self.applied_path_type(path, &expr.args(), span, true) {
+                    Some(ty) => self.type_value(&ty, span),
+                    None => Typed::ERROR,
+                };
+            }
             Some(other) => return self.not_built(other.syntax(), "types given to this"),
             None => return Typed::ERROR,
         };

@@ -1323,8 +1323,9 @@ impl Parser<'_> {
 
     /// Whether the name that is next starts a type read through fields:
     /// names joined by dots, with nothing between them, then `::`, as in
-    /// `util.Toolchain::C`, or a block on the same line, as in
-    /// `util.Version{ … }`. Without them, `a.b` reads a field.
+    /// `util.Toolchain::C`, a touching `<`, as in `util.Pair<Int>`, or a
+    /// block on the same line, as in `util.Version{ … }`. Without them,
+    /// `a.b` reads a field, including in the comparison `a.b < c`.
     fn qualified_path_follows(&self) -> bool {
         use SyntaxKind as K;
         let mut ahead = self.ahead().skip(1);
@@ -1336,7 +1337,7 @@ impl Parser<'_> {
                 _ => {
                     return dots > 0
                         && next.is_some_and(|next| match next.kind {
-                            K::ColonColon => next.glued,
+                            K::ColonColon | K::Lt => next.glued,
                             K::LBrace => !self.no_block && next.same_line,
                             _ => false,
                         });

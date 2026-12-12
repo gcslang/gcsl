@@ -202,6 +202,29 @@ fn a_mentioned_files_effects_run_before_the_mentioning_files() {
     assert_eq!(errors, ["error: first, from a"], "{shown}");
 }
 
+#[test]
+fn applying_a_generic_type_mentions_the_file_that_declares_it() {
+    for main in [
+        "w: Box<Int> = { n = 1 }",
+        "w = Box<Int>",
+        "w = Box<Int>{ n = 1 }",
+    ] {
+        let shown = run_tree(
+            &[
+                ("m/mod.gcsl", ""),
+                DEFS,
+                (
+                    "m/a.gcsl",
+                    "let _e = fail(\"a top\")\ntype Box<T> = { n: T }\n",
+                ),
+                ("m/main.gcsl", main),
+            ],
+            "m/main.gcsl",
+        );
+        assert!(shown.contains("error: a top"), "{main}\n{shown}");
+    }
+}
+
 /// A file nothing that runs mentions does not run, though it is in the
 /// directory of the file run.
 #[test]

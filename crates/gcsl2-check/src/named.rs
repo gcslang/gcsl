@@ -961,11 +961,15 @@ impl Checker<'_> {
         }
     }
 
-    /// `util.Version` or `util.Toolchain::C`: a type of the directory an
-    /// import bound to the names of `prefix`, each read from the one
-    /// before. `None` if `path` names no type, which is reported if
-    /// `report` is set.
-    fn qualified_type(&mut self, path: &Path, prefix: &[NameRef], report: bool) -> Option<Ty> {
+    /// Resolves `util.Pair` and `util.Toolchain::C` to the binding, its
+    /// written name and its span. Type arguments, if present, are applied
+    /// after lookup so both forms follow the same imports and visibility.
+    fn qualified_type_binding(
+        &mut self,
+        path: &Path,
+        prefix: &[NameRef],
+        report: bool,
+    ) -> Option<(BindingId, String, Span)> {
         // A type a dotted declaration declares, as `dev.peios.Version`.
         let dotted: Option<Vec<String>> = prefix
             .iter()
@@ -984,7 +988,7 @@ impl Checker<'_> {
                     let last = self.span(last.syntax());
                     self.note_dotted_type(prefix, last, id);
                 }
-                return self.binding_type(id, &full, span, report);
+                return Some((id, full, span));
             }
         }
         let mut unit = None;
@@ -1029,7 +1033,7 @@ impl Checker<'_> {
         match self.unit_binding(unit, &full, false) {
             Some(id) if !self.imported.contains_key(&id) => {
                 self.note_occurrence(span, id, crate::facts::Access::Read);
-                self.binding_type(id, &full, span, report)
+                Some((id, full, span))
             }
             _ => {
                 if report {
@@ -1047,6 +1051,25 @@ impl Checker<'_> {
         }
     }
 
+    /// A qualified type given types, as in `util.Pair<Int>`.
+    pub(crate) fn applied_path_type(
+        &mut self,
+        path: &Path,
+        args: &[TypeExpr],
+        span: Span,
+        report: bool,
+    ) -> Option<Ty> {
+        let prefix = path.prefix();
+        if prefix.is_empty() || path.segments().len() != 1 {
+            if report {
+                self.not_built(path.syntax(), "enum members");
+            }
+            return None;
+        }
+        let binding = self.qualified_type_binding(path, &prefix, report)?;
+        self.apply_type_binding(binding, args, span, report)
+    }
+
     /// `name<args>`, a type given types, where the types are `args` and
     /// the whole is at `span`.
     pub(crate) fn applied_type(
@@ -1060,7 +1083,18 @@ impl Checker<'_> {
         let name_span = self.span(name.syntax());
         let (named, id) = self.resolve_type_name(&text, name_span, report)?;
         self.record_type_read(named, id, name_span);
+        self.apply_type_binding((id, text, name_span), args, span, report)
+    }
+
+    fn apply_type_binding(
+        &mut self,
+        (id, text, name_span): (BindingId, String, Span),
+        args: &[TypeExpr],
+        span: Span,
+        report: bool,
+    ) -> Option<Ty> {
         self.scopes.bindings[id.0].read = true;
+        self.note_mention(id, name_span);
         let binding = self.scopes.bindings[id.0].ty_binding.clone();
         let wanted = match &binding {
             Some(TypeBinding::List | TypeBinding::Type | TypeBinding::Thunk) => 1,
@@ -1273,7 +1307,8 @@ impl Checker<'_> {
     pub(crate) fn path_type(&mut self, path: &Path, report: bool) -> Option<Ty> {
         let prefix = path.prefix();
         if !prefix.is_empty() {
-            return self.qualified_type(path, &prefix, report);
+            let (id, text, span) = self.qualified_type_binding(path, &prefix, report)?;
+            return self.binding_type(id, &text, span, report);
         }
         let segments = path.segments();
         let [family, member] = &segments[..] else {
@@ -1389,6 +1424,10 @@ impl Checker<'_> {
                 Some(Expr::Name(name)) => {
                     let at = self.span(generic.syntax());
                     self.applied_type(&name, &generic.args(), at, true)
+                }
+                Some(Expr::Path(path)) => {
+                    let at = self.span(generic.syntax());
+                    self.applied_path_type(&path, &generic.args(), at, true)
                 }
                 Some(other) => {
                     self.not_built(other.syntax(), "types given to this");

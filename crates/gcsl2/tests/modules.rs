@@ -1129,6 +1129,102 @@ fn types_through_imports() {
 }
 
 #[test]
+fn qualified_generic_types_share_lookup_for_annotations_values_and_construction() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/util/a.gcsl",
+            "type Pair<T> = distinct { left: T; right: T }\nsize = 2",
+        ),
+        (
+            "/proj/api/a.gcsl",
+            "export util\nexport Pair as Duo from util",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import api as lib
+import util
+fn left(pair: lib.Duo<Int>): Int { pair.left }
+let pair: util.Pair<Int> = lib.util.Pair<Int>{ left = 1; right = 2 }
+let nested = lib.Duo<List<Int>>{ left = [1]; right = [2] }
+[left(pair), nested.right, util.Pair<Int> == lib.Duo<Int>, pair is lib.util.Pair<Int>, util.size < 3]",
+        ),
+    ];
+    assert_eq!(
+        value(&files, "/proj/main.gcsl"),
+        "[1, [2], true, true, true]"
+    );
+}
+
+#[test]
+fn an_imported_trait_keeps_its_arguments_on_a_bounded_enum() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/util/a.gcsl",
+            "type Source<T> = trait { fn first(): T }",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import util
+type E = enum util.Source<Int>
+type E::A = Int
+impl util.Source<Int> for E::A { fn first(): Int { 3 } }
+let x: E = E::A{ 1 }
+[typeof x.first(), x.first()]",
+        ),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "[Int, 3]");
+}
+
+#[test]
+fn qualified_generic_types_enforce_visibility_and_constraints() {
+    for (expression, expected) in [
+        ("util.Hidden<Int>", "declares no type `Hidden`"),
+        ("util.Secret<Int>{ value = 3 }", "is sealed"),
+        ("util.Box<Int, String>", "takes one type"),
+        ("util.Box<String>", "must fit inside `Int`"),
+        ("let b: util.Box<String> = 1", "must fit inside `Int`"),
+        ("util.Box<String>{ value = 3 }", "must fit inside `Int`"),
+    ] {
+        let main = format!("import util\n{expression}");
+        let files = [
+            ("/proj/mod.gcsl", ""),
+            (
+                "/proj/util/a.gcsl",
+                "let type Hidden<T> = distinct T
+type Secret<T> = sealed distinct { value: T }
+type Box<T: Int> = distinct { value: T }",
+            ),
+            ("/proj/main.gcsl", &main),
+        ];
+        let message = failure(&files, "/proj/main.gcsl");
+        assert!(message.contains(expected), "{expression}\n{message}");
+    }
+}
+
+#[test]
+fn an_incomplete_qualified_type_reports_an_error() {
+    for partial in [
+        "util.Pair<",
+        "util.Pair<>",
+        "util.Pair<List<Int>",
+        "util.Pair<Int>{",
+    ] {
+        let main = format!("import util\n{partial}");
+        let files = [
+            ("/proj/mod.gcsl", ""),
+            (
+                "/proj/util/a.gcsl",
+                "type Pair<T> = distinct { left: T; right: T }",
+            ),
+            ("/proj/main.gcsl", &main),
+        ];
+        assert!(!failure(&files, "/proj/main.gcsl").is_empty(), "{partial}");
+    }
+}
+
+#[test]
 fn directories_can_refer_to_each_other_through_definitions() {
     let files = [
         ("/proj/mod.gcsl", ""),
