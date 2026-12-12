@@ -414,7 +414,7 @@ impl Machine<'_> {
             return self.values.push(Value::List(List::new(Vec::new())));
         }
         let (part, at) = cursor.part();
-        let known = part.known().len();
+        let known = part.known_len();
         let count = take.map_or(known - at, |take| take.min(known - at));
         let left = take.map(|take| take - count);
         let rest = match left {
@@ -716,14 +716,9 @@ impl Machine<'_> {
             }
             Builtin::ListSkip => {
                 let (list, skip) = (list(), count());
-                match list.finished() {
-                    Some(items) => {
-                        let from = skip.min(items.len());
-                        list.slice(from, items.len())
-                    }
-                    None if skip <= list.known().len() => {
-                        list.known_from(skip, list.rest().cloned())
-                    }
+                match list.len() {
+                    Some(len) => list.slice(skip.min(len), len),
+                    None if skip <= list.known_len() => list.known_from(skip, list.rest().cloned()),
                     None => {
                         let fails = rest_fails(&list);
                         let step = Step::Window {
@@ -738,9 +733,9 @@ impl Machine<'_> {
             }
             Builtin::ListTake => {
                 let (list, take) = (list(), count());
-                let known = list.known().len();
-                match list.finished() {
-                    Some(items) => list.slice(0, take.min(items.len())),
+                let known = list.known_len();
+                match list.len() {
+                    Some(len) => list.slice(0, take.min(len)),
                     None if take <= known => list.known_range(0, take, None),
                     None => {
                         let fails = rest_fails(&list);
@@ -758,11 +753,10 @@ impl Machine<'_> {
             Builtin::ListChunk | Builtin::ListWindows => {
                 let (list, size) = (list(), count().max(1));
                 let windows = builtin == Builtin::ListWindows;
-                match list.finished() {
+                match list.len() {
                     // Views of the list, made at once: no item is computed
                     // and no slot copied.
-                    Some(items) => {
-                        let len = items.len();
+                    Some(len) => {
                         let starts: Vec<usize> = if windows {
                             (0..(len + 1).saturating_sub(size)).collect()
                         } else {
@@ -892,7 +886,7 @@ pub(super) fn items_between(list: &List, from: usize, to: usize) -> List {
     let found = cursor.reach(from);
     debug_assert!(matches!(found, Ok(true)), "the list was reached");
     let (part, at) = cursor.part();
-    if at + (to - from) <= part.known().len() {
+    if at + (to - from) <= part.known_len() {
         return part.known_range(at, at + (to - from), None);
     }
     let mut items = Vec::with_capacity(to - from);

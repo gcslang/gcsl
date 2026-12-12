@@ -153,6 +153,7 @@ impl List {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::{Cursor, Next};
     use std::sync::Arc;
 
     fn numbers(from: i64, count: i64) -> List {
@@ -188,6 +189,29 @@ mod tests {
         }
         assert_eq!(list.len(), Some(2047));
         assert_eq!(all.len(), Some(2048));
+    }
+
+    #[test]
+    fn a_view_across_blocks_reads_only_its_range_without_flattening_the_join() {
+        let list = numbers(0, 1024).appended(&numbers(1024, 17)).unwrap();
+        let view = list.slice(995, 1041).slice(25, 35);
+        assert_eq!(view.len(), Some(10));
+        assert_eq!(view.get(0).unwrap().to_string(), "1020");
+        assert_eq!(view.get(9).unwrap().to_string(), "1029");
+        assert!(view.get(10).is_none());
+        assert!(view.get(usize::MAX).is_none());
+        let mut cursor = Cursor::new(&view);
+        for i in 1020..1030 {
+            let Next::Item(item) = cursor.next() else {
+                panic!("a known item")
+            };
+            assert_eq!(item.value().unwrap().to_string(), i.to_string());
+        }
+        assert!(matches!(cursor.next(), Next::End));
+        let Known::Joined(joined) = &list.0.known else {
+            panic!("a join")
+        };
+        assert!(joined.flat.get().is_none());
     }
 
     #[test]

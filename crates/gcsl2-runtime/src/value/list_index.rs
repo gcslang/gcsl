@@ -99,7 +99,7 @@ impl List {
         }
         let mut cursor = self.cursor_near(target);
         match cursor.reach(target) {
-            Ok(true) => Ok(Some(cursor.part.known()[cursor.at].clone())),
+            Ok(true) => Ok(cursor.part.known_item(cursor.at).cloned()),
             Ok(false) => Ok(None),
             Err(_) => Err(cursor),
         }
@@ -110,16 +110,64 @@ impl List {
 mod tests {
     use super::*;
     use crate::Value;
+    use crate::lazy::{RunId, State};
+    use crate::operation::tests::place;
+    use crate::value::Next;
 
-    #[test]
-    fn shared_seek_positions_cover_only_the_requested_prefix_and_retain_no_slots() {
-        let mut list = List::with_rest(Vec::new(), Some(Lazy::entry()));
+    fn partial(pending: Lazy) -> List {
+        let mut list = List::with_rest(Vec::new(), Some(pending));
         for i in (0..1024).rev() {
             list = List::with_rest(
                 vec![Lazy::done(Value::from(i))],
                 Some(Lazy::done(Value::List(list))),
             );
         }
+        list
+    }
+
+    #[test]
+    fn a_seek_can_resume_after_another_reader_finishes_the_list() {
+        let pending = Lazy::entry();
+        *pending.lock() = State::running(place(0), RunId::new());
+        let list = partial(pending.clone());
+        let mut stopped = list.cursor_near(1050);
+        assert!(matches!(stopped.reach(1050), Err(rest) if rest.same(&pending)));
+        assert_eq!(stopped.position(), 1024);
+        assert_eq!(list.len(), None);
+        // Keep a checkpoint in the chain while the root and a suffix
+        // acquire their flat caches. Readers may see either partition.
+        let mut earlier = list.cursor_near(650);
+        let suffix = earlier.part().0;
+        let start = earlier.position();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let items = (1024..1100)
+                    .map(|i| Lazy::done(Value::from(i)))
+                    .collect::<Vec<_>>();
+                pending.fill(Value::List(List::new(items)));
+                assert_eq!(suffix.len(), Some(1100 - start));
+                assert_eq!(list.len(), Some(1100));
+            });
+            for at in (0..1024).rev() {
+                assert_eq!(list.get(at).unwrap().to_string(), at.to_string());
+            }
+        });
+        for cursor in [&mut earlier, &mut stopped] {
+            assert!(matches!(cursor.reach(1050), Ok(true)));
+            let Next::Item(item) = cursor.next() else {
+                panic!("an item in the added tail")
+            };
+            assert_eq!(item.value().unwrap().to_string(), "1050");
+            assert!(matches!(cursor.reach(1100), Ok(false)));
+        }
+        assert_eq!(list.len(), Some(1100));
+        assert_eq!(list.get(1099).unwrap().to_string(), "1099");
+        assert!(list.get(1100).is_none());
+    }
+
+    #[test]
+    fn shared_seek_positions_cover_only_the_requested_prefix_and_retain_no_slots() {
+        let list = partial(Lazy::entry());
         std::thread::scope(|scope| {
             for i in 0..4 {
                 let list = &list;

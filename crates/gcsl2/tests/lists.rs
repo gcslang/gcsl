@@ -369,6 +369,20 @@ for i in 0..200 {
 }
 
 #[test]
+fn views_between_appends_keep_their_bounds_and_leave_an_unused_failure_lazy() {
+    let text = "let mut xs: List<Int> = [1 // 0]
+let views = for i in 1..134 {
+    xs := xs + [i]
+    if i > 32 { xs[-2..] } else { xs.take(1) }
+}
+[views[0].len(), views[62], views[63], views[-1], xs.skip(130).get(3), xs[127..129]]";
+    assert_eq!(
+        value(text),
+        "[1, [62, 63], [63, 64], [132, 133], 133, [127, 128]]"
+    );
+}
+
+#[test]
 fn length_and_last_item_can_be_read_between_appends() {
     let text = "let mut xs: List<Int> = []
 let mut sum = 0

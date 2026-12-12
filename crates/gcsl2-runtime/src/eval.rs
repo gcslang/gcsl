@@ -1616,7 +1616,7 @@ impl<'p> Machine<'p> {
                 // A list converted to a tuple, or to a union that has one,
                 // has its length found first, which chooses the tuple.
                 if let Some(Value::List(list)) = self.values.last().map(Value::plain_ref)
-                    && list.finished().is_none()
+                    && list.len().is_none()
                     && lists::converts_to_tuple(self.program, &coercion)
                 {
                     let cursor = Box::new(Cursor::new(list));
@@ -1929,7 +1929,7 @@ impl<'p> Machine<'p> {
             Task::Finish => {
                 let value = self.values.last().expect("a value was computed");
                 if let Value::List(list) = value.plain_ref()
-                    && list.finished().is_none()
+                    && list.len().is_none()
                 {
                     let cursor = Box::new(Cursor::new(list));
                     self.tasks.push(Task::Reach(cursor, usize::MAX));
@@ -3513,7 +3513,7 @@ impl<'p> Machine<'p> {
                 // A list whose length is not known has been reached as far
                 // as the slice takes: see `apply_waits`.
                 if let Value::List(list) = &base
-                    && list.finished().is_none()
+                    && list.len().is_none()
                 {
                     let start = range.start.as_ref().map_or(Some(0), |start| {
                         start.to_i64().and_then(|start| usize::try_from(start).ok())

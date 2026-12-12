@@ -25,6 +25,9 @@ def records(n):
 def collections(n):
     append = f"let mut xs: List<Int> = []\nfor i in 0..{n} {{ xs := xs + [i] }}"
     yield "append", append + "\nxs.len()", str(n)
+    views = "let mut xs: List<Int> = []\nlet mut sum = 0\n"
+    views += f"for i in 0..{n} {{ xs := xs + [i]; sum += xs[-1..][0] }}\nsum"
+    yield "append-slice", views, str(n * (n - 1) // 2)
     yield "collect", f"let xs: List<Int> = for i in 0..{n} {{ i }}\nxs.len()", str(n)
     even = f"let xs = (0..{2*n}).toList().filter(x => x % 2 == 0)\nlet mut sum = 0\n"
     total = str(n * (n - 1))

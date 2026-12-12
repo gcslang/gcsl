@@ -893,7 +893,8 @@ impl Cursor {
     /// and `false` at the end.
     fn settle(&mut self) -> Result<bool, Lazy> {
         loop {
-            if self.at < self.part.known().len() {
+            let len = self.part.known_len();
+            if self.at < len {
                 return Ok(true);
             }
             let Some(rest) = &self.part.0.rest else {
@@ -901,9 +902,8 @@ impl Cursor {
             };
             if let Some(whole) = rest.whole.get() {
                 // The rest's items follow the known ones in the whole.
-                let at = self.part.known().len();
                 self.part = whole.clone();
-                self.at = at;
+                self.at = len;
                 continue;
             }
             match rest.cell.computed() {
@@ -921,7 +921,11 @@ impl Cursor {
     pub(crate) fn next(&mut self) -> Next {
         match self.settle() {
             Ok(true) => {
-                let item = self.part.known()[self.at].clone();
+                let item = self
+                    .part
+                    .known_item(self.at)
+                    .expect("the cursor found an item")
+                    .clone();
                 self.at += 1;
                 self.position += 1;
                 Next::Item(item)
@@ -942,7 +946,7 @@ impl Cursor {
             if self.position >= target {
                 return Ok(true);
             }
-            let step = (self.part.known().len() - self.at).min(target - self.position);
+            let step = (self.part.known_len() - self.at).min(target - self.position);
             self.at += step;
             self.position += step;
         }
@@ -983,7 +987,7 @@ impl List {
     /// The known items of `self` from `from`, sharing its slots, followed
     /// by the items of the list `rest` gives, if any.
     pub(crate) fn known_from(&self, from: usize, rest: Option<Lazy>) -> Self {
-        self.known_range(from, self.known().len(), rest)
+        self.known_range(from, self.known_len(), rest)
     }
 
     /// The known items `from..to` of `self`, sharing its slots, followed
@@ -1050,17 +1054,24 @@ impl List {
     }
 
     /// Count or read the known items without flattening a join.
-    fn known_len(&self) -> usize {
+    pub(crate) fn known_len(&self) -> usize {
         match &self.0.known {
+            Known::Own(items) => items.len(),
             Known::Joined(joined) => joined.len,
-            _ => self.known().len(),
+            Known::View { from, to, .. } => (*to - *from) as usize,
         }
     }
 
     fn known_item(&self, at: usize) -> Option<&Lazy> {
         match &self.0.known {
+            Known::Own(items) => items.get(at),
             Known::Joined(joined) => joined.get(at),
-            _ => self.known().get(at),
+            Known::View { base, from, to } => {
+                if at >= (*to - *from) as usize {
+                    return None;
+                }
+                base.known_item(*from as usize + at)
+            }
         }
     }
 
@@ -1134,7 +1145,7 @@ impl List {
                 rest.whole.get().expect("a finished list keeps its items")
             }
         };
-        if from == 0 && to == source.known().len() && source.0.rest.is_none() {
+        if from == 0 && to == source.known_len() && source.0.rest.is_none() {
             return source.clone();
         }
         let (base, from, to) = source.view_of(from, to);
