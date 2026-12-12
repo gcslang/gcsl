@@ -397,10 +397,7 @@ mod tests {
         let mut worker = Worker::new(
             Arc::new(MemoryHost::new()),
             Encoding::Utf16,
-            ClientOptions {
-                hover_markdown: false,
-                completion_snippets: false,
-            },
+            ClientOptions::default(),
         )
         .unwrap();
         let uri = "file:///m/mod.gcsl";
@@ -536,10 +533,7 @@ mod tests {
                     wanted: Arc::downgrade(&token),
                 },
                 Encoding::Utf16,
-                ClientOptions {
-                    hover_markdown: false,
-                    completion_snippets: false,
-                },
+                ClientOptions::default(),
             );
             assert!(
                 response.response_result.unwrap()["contents"]["value"]

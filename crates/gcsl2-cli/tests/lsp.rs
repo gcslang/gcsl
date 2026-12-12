@@ -1269,6 +1269,115 @@ fn semantic_requests_use_the_current_unsaved_script() {
 }
 
 #[test]
+fn evaluation_explanations_are_static_opt_in_and_follow_the_overlay() {
+    const EXPLAIN: &str = "gcsl2/explainEvaluation";
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let path = directory.path().join("mod.gcsl");
+    // The server has no implementation of check. None is needed.
+    let head = "type Error::Three = {}\nextern fn check(n: Int): Bool throws Error::Three\n";
+    let before = "label = \"😀\"; value = ";
+    let filter = "try [1, 2, 3].filter(check)";
+    let original = format!("{head}{before}{filter} catch []\n");
+    std::fs::write(&path, &original).unwrap();
+    for (hover, hints, encoding) in [
+        (false, false, "utf-16"),
+        (true, false, "utf-8"),
+        (false, true, "utf-16"),
+        (true, true, "utf-8"),
+    ] {
+        let mut server = Server::start(directory.path());
+        let mut init = json!({"capabilities": {"general": {"positionEncodings": [encoding]}}});
+        if hover || hints {
+            init["initializationOptions"] =
+                json!({"evaluationHover": hover, "evaluationHints": hints});
+        }
+        let caps = server.request(1, "initialize", init);
+        assert_eq!(
+            caps["capabilities"]["experimental"]["gcsl2"]["explainEvaluation"],
+            true
+        );
+        server.notify("initialized", json!({}));
+        server.open(&path, &original);
+        let start = if encoding == "utf-8" {
+            before.len()
+        } else {
+            before.encode_utf16().count()
+        };
+        let position = |offset: usize| json!({"line":2, "character":start + offset});
+        let at = |offset| json!({"textDocument":{"uri":uri(&path)}, "position":position(offset)});
+        let result = server.request(2, EXPLAIN, at(1));
+        assert_eq!(
+            result["range"],
+            json!({"start":position(0), "end":position(3)})
+        );
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["kind"], "tryList");
+        assert_eq!(steps[1]["kind"], "fallibleFilter");
+        assert_eq!(
+            steps[1]["range"]["start"],
+            position(filter.find("filter").unwrap())
+        );
+        assert!(
+            steps[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("entire filter")
+        );
+        let info = server.request(3, "textDocument/hover", at(1));
+        if hover {
+            assert_eq!(info["range"], result["range"]);
+        }
+        assert_eq!(
+            info["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("entire filter"),
+            hover
+        );
+        let visible = server.request(
+            4,
+            "textDocument/inlayHint",
+            json!({
+                "textDocument":{"uri":uri(&path)},
+                "range":{"start":position(0), "end":position(4)}
+            }),
+        );
+        let visible = visible.as_array().unwrap();
+        assert_eq!(visible.len(), usize::from(hints));
+        if hints {
+            assert_eq!(visible[0]["position"], position(3));
+            assert_eq!(visible[0]["tooltip"], steps[0]["detail"]);
+        }
+        assert!(
+            server
+                .request(5, EXPLAIN, at(filter.find('1').unwrap()))
+                .is_null()
+        );
+        server.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument":{"uri":uri(&path),"version":2},
+                "contentChanges":[{"text":format!("{head}{before}{filter}.first() catch none\n")}]
+            }),
+        );
+        let result = server.request(6, EXPLAIN, at(1));
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["kind"], "try");
+        assert_eq!(steps[1]["kind"], "first");
+        assert_eq!(steps[2]["kind"], "fallibleFilter");
+        assert!(
+            steps[2]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("enough matches")
+        );
+        server.stop(7);
+    }
+}
+
+#[test]
 fn hover_on_a_write_shows_the_type_given_by_that_assignment() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

@@ -150,6 +150,65 @@ the signature when you close the call.
 Editors that support LSP semantic tokens can also color names by their
 roles, such as type, parameter, function, and method.
 
+## Find out why work is needed
+
+If your editor lets you set language server initialization options, add
+either or both of these settings to the `initialize` request. Both are
+off by default.
+
+```json
+{
+  "initializationOptions": {
+    "evaluationHover": true,
+    "evaluationHints": true
+  }
+}
+```
+
+With `evaluationHover`, hover over each `try` in this example.
+
+```gcsl
+fn check(n: Int): Bool {
+    if n == 3 { throw "three" }
+    n > 1
+}
+
+let xs = [1, 2, 3, 4]
+whole = try xs.filter(check) catch []
+first = try xs.filter(check).first() catch none
+```
+
+When you ask for `whole`, even for its first item, a later test could
+fail. The first `try` has to check the filter to the end or until a test
+fails. It reaches `3` and gives `[]`. The second `try` needs only the first
+match. It gives `2` without testing `3`. See
+[Failure and Laziness](~gcsl2/language/failure-and-laziness#a-try-finds-the-length-of-a-list-it-made).
+
+With `evaluationHints`, turn on inlay hints in your editor to see short
+labels next to the code. Look for `[guard]` on a
+[standalone check](~gcsl2/language/assertions-and-guards#guards),
+`[ordered]` on a call that runs in source order, and `[prefix]` on
+`take`. A prefix limits the number of results you ask for. Finding that
+many matches can still take a scan of the whole input.
+
+The server checks your unsaved code without running it. It can follow
+list operations through direct calls and immutable local bindings in
+the file. It can't predict which branches you'll take, what a host
+will return, or the number of items you'll read.
+
+### Request an explanation from an editor
+
+The experimental `gcsl2/explainEvaluation` request works even when both
+display options are off. Look for `experimental.gcsl2.explainEvaluation`
+in the server capabilities. Send the same `textDocument` and `position`
+as for hover, on a keyword or callee such as `try` or `first`.
+
+The result gives the `range` of that token and a list of `steps`. Each
+step gives a `range` in the same document, a `kind`, and a plain text
+`detail`. Steps start at the cursor and follow the inputs. For the
+second `try`, the kinds are `try`, `first`, then `fallibleFilter`.
+The server returns `null` where it has no explanation.
+
 ## Complete code
 
 Type part of a name to see matching names and keywords. When the cursor

@@ -66,6 +66,14 @@ pub fn serve(disk: Arc<dyn Files>) -> Result<(), Failure> {
 fn serve_connection(connection: &Connection, disk: Arc<dyn Files>) -> Result<(), Failure> {
     let (id, params) = connection.initialize_start()?;
     let params: InitializeParams = serde_json::from_value(params)?;
+    let enabled = |key: &str| {
+        params
+            .initialization_options
+            .as_ref()
+            .and_then(|options| options.get(key))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    };
     let encoding = if params
         .capabilities
         .general
@@ -110,6 +118,7 @@ fn serve_connection(connection: &Connection, disk: Arc<dyn Files>) -> Result<(),
         .unwrap_or(false);
     let capabilities = ServerCapabilities {
         position_encoding: Some(encoding.kind()),
+        experimental: Some(json!({"gcsl2": {"explainEvaluation": true}})),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(vec![
@@ -208,6 +217,8 @@ fn serve_connection(connection: &Connection, disk: Arc<dyn Files>) -> Result<(),
         semantic::ClientOptions {
             hover_markdown,
             completion_snippets,
+            evaluation_hover: enabled("evaluationHover"),
+            evaluation_hints: enabled("evaluationHints"),
         },
     )
 }

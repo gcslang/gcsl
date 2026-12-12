@@ -24,18 +24,22 @@ use crate::analysis::Document;
 use crate::source::{Encoding, Lines, file_path};
 
 mod completion;
+mod evaluation;
 pub(crate) mod worker;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ClientOptions {
     pub(crate) hover_markdown: bool,
     pub(crate) completion_snippets: bool,
+    pub(crate) evaluation_hover: bool,
+    pub(crate) evaluation_hints: bool,
 }
 
 pub(crate) fn supports(method: &str) -> bool {
     matches!(
         method,
         HoverRequest::METHOD
+            | evaluation::METHOD
             | CompletionRequest::METHOD
             | SignatureHelpRequest::METHOD
             | GotoDeclaration::METHOD
@@ -56,6 +60,7 @@ pub(crate) struct Query {
 
 enum Kind {
     Hover(Position),
+    ExplainEvaluation(Position),
     Completion(Position),
     Signature(Position),
     Jump(Position, Navigation),
@@ -85,6 +90,7 @@ impl Query {
             _ => serde_json::from_value::<TextDocumentPositionParams>(params).map(|p| {
                 let kind = match method.as_str() {
                     HoverRequest::METHOD => Kind::Hover(p.position),
+                    evaluation::METHOD => Kind::ExplainEvaluation(p.position),
                     CompletionRequest::METHOD => Kind::Completion(p.position),
                     SignatureHelpRequest::METHOD => Kind::Signature(p.position),
                     GotoDeclaration::METHOD => Kind::Jump(p.position, Navigation::Declaration),
@@ -137,9 +143,12 @@ impl Query {
                 .map(TextSize::from)
         };
         match self.kind {
-            Kind::Hover(pos) => Response::new_ok(
+            Kind::Hover(pos) => {
+                Response::new_ok(self.id, offset(pos).and_then(|at| view.hover(at, options)))
+            }
+            Kind::ExplainEvaluation(pos) => Response::new_ok(
                 self.id,
-                offset(pos).and_then(|at| view.hover(at, options.hover_markdown)),
+                offset(pos).and_then(|at| view.explain_evaluation(at)),
             ),
             Kind::Completion(pos) => Response::new_ok(
                 self.id,
@@ -156,7 +165,13 @@ impl Query {
             Kind::Highlight(pos) => {
                 Response::new_ok(self.id, offset(pos).map(|at| view.highlights(at)))
             }
-            Kind::Hints(range) => Response::new_ok(self.id, view.hints(range)),
+            Kind::Hints(range) => {
+                let mut hints = view.hints(range);
+                if options.evaluation_hints {
+                    view.add_evaluation_hints(range, &mut hints);
+                }
+                Response::new_ok(self.id, hints)
+            }
             Kind::Tokens => Response::new_ok(self.id, view.tokens()),
         }
     }
@@ -171,7 +186,8 @@ struct View<'a> {
 }
 
 impl View<'_> {
-    fn hover(&self, at: TextSize, markdown: bool) -> Option<Hover> {
+    fn hover(&self, at: TextSize, options: ClientOptions) -> Option<Hover> {
+        let markdown = options.hover_markdown;
         let occurrence = self.analysis.occurrence_at(self.file, at);
         let (label, documentation, span) = if let Some(occurrence) = occurrence {
             let symbol = self.analysis.symbol(occurrence.symbol);
@@ -222,6 +238,11 @@ impl View<'_> {
             value.push_str("\n\n");
             value.push_str(doc);
         }
+        let range = if options.evaluation_hover {
+            self.add_evaluation_hover(at, markdown, &mut value)
+        } else {
+            None
+        };
         Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: if markdown {
@@ -231,7 +252,7 @@ impl View<'_> {
                 },
                 value,
             }),
-            range: Some(self.lines.range(span.range, self.encoding)),
+            range: Some(range.unwrap_or_else(|| self.lines.range(span.range, self.encoding))),
         })
     }
 
