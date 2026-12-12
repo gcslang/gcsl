@@ -1,7 +1,7 @@
 //! Loading a program and binding its operations.
 
 use std::any::TypeId;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -53,7 +53,8 @@ pub struct Loaded {
 #[derive(Default)]
 pub struct Bindings {
     entries: BTreeMap<String, Binding>,
-    standard: BTreeSet<String>,
+    standard: BTreeMap<String, Binding>,
+    defaults: Option<crate::standard::Defaults>,
     defer: bool,
     record: bool,
 }
@@ -99,29 +100,42 @@ impl Bindings {
         stdout: impl std::io::Write + Send + 'static,
         stderr: impl std::io::Write + Send + 'static,
     ) -> Self {
-        crate::standard::bindings(stdin, stdout, stderr)
+        Self {
+            defaults: Some(crate::standard::Defaults::streams(stdin, stdout, stderr)),
+            ..Self::new()
+        }
     }
 
     /// Grants the same system access as the command. Use only with trusted code.
     /// Pass the script's arguments without the script name.
     pub fn system(arguments: Vec<String>) -> Self {
-        crate::standard::system(arguments)
+        Self {
+            defaults: Some(crate::standard::Defaults::System(arguments)),
+            ..Self::new()
+        }
     }
 
-    pub(crate) fn mark_standard(&mut self) {
-        self.standard.extend(self.entries.keys().cloned());
+    // Activate only the standard modules this program loaded. Keep user
+    // overrides separate so an unused override still gets checked.
+    fn activate(&mut self, declarations: &[HostDeclaration]) {
+        if let Some(defaults) = self.defaults.take() {
+            self.standard = defaults.bind(declarations).entries;
+            if !self.entries.is_empty() {
+                self.standard
+                    .retain(|name, _| !self.entries.contains_key(name));
+            }
+        }
     }
 
     fn binding(&self, declaration: &HostDeclaration) -> Option<&Binding> {
         let name = declaration.name.as_ref();
-        let binding = self.entries.get(name)?;
-        if self.standard.contains(name)
-            && (!(declaration.standard_module || declaration.standard_prelude)
-                || declaration.kind != Some(binding.kind()))
-        {
-            return None;
+        if let Some(binding) = self.entries.get(name) {
+            return Some(binding);
         }
-        Some(binding)
+        self.standard.get(name).filter(|binding| {
+            (declaration.standard_module || declaration.standard_prelude)
+                && declaration.kind == Some(binding.kind())
+        })
     }
 
     /// Leaves unbound operations waiting, with the prelude's `debug` passing
@@ -135,7 +149,6 @@ impl Bindings {
 
     /// Binds an operation by its `module:name`, replacing any earlier binding.
     pub fn operation(&mut self, name: &str, operation: impl Operation) -> &mut Self {
-        self.standard.remove(name);
         self.entries
             .insert(name.to_owned(), Binding::Operation(Arc::new(operation)));
         self
@@ -148,7 +161,6 @@ impl Bindings {
 
     /// Associates an extern declaration with the Rust type of its data.
     pub fn extern_type<T: HostData>(&mut self, name: &str) -> &mut Self {
-        self.standard.remove(name);
         self.entries
             .insert(name.to_owned(), Binding::Type(TypeId::of::<T>()));
         self
@@ -381,7 +393,7 @@ impl Program {
         mut checked: FileChecked,
         sources: &SourceMap,
         session: &Session,
-        bindings: Bindings,
+        mut bindings: Bindings,
         library_trace: bool,
     ) -> Loaded {
         let sources = Arc::new(sources.clone());
@@ -391,6 +403,7 @@ impl Program {
         if let Some(mut ir) = checked.program.take()
             && !checked.diagnostics.iter().any(Diagnostic::is_error)
         {
+            bindings.activate(&checked.host_declarations);
             let types = host_types(&checked, &bindings);
             let operations =
                 bind_operations(&mut checked, &bindings, &mut ir, &types, &library_files);
@@ -654,7 +667,7 @@ fn bind_operations(
     }
     let entry = ir.fragment(ir.entry()).node(ir.root()).span;
     let mut rust_types = std::collections::HashSet::new();
-    for (name, binding) in &bindings.entries {
+    for (name, binding) in bindings.entries.iter().chain(&bindings.standard) {
         let valid = name
             .split_once(':')
             .is_some_and(|(_, declaration)| !declaration.is_empty());
@@ -670,7 +683,7 @@ fn bind_operations(
                 format!("the host's binding `{name}` needs a name of the form `module:name`"),
                 entry,
             )),
-            [] if bindings.standard.contains(name) => {}
+            [] if bindings.standard.contains_key(name) => {}
             [] => checked.diagnostics.push(Diagnostic::warning(
                 format!("the host's binding `{name}` names no declaration"),
                 entry,

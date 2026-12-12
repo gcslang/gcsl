@@ -17,7 +17,7 @@ use crate::{Bindings, HostData, Identity, Value};
 
 type Result<T> = std::result::Result<T, Error>;
 
-pub(super) fn bind(bindings: &mut Bindings) {
+pub(super) fn bind_find(bindings: &mut Bindings) {
     let paths = env::var_os("PATH").unwrap_or_default();
     bindings.function("process:findProgram", move |name: String| {
         let found = if name.contains(std::path::is_separator) {
@@ -30,6 +30,9 @@ pub(super) fn bind(bindings: &mut Bindings) {
         };
         found.and_then(|path| path.into_os_string().into_string().ok())
     });
+}
+
+pub(super) fn bind_exec(bindings: &mut Bindings) {
     bindings.extern_type::<Job>("fs:Child");
     bindings.function("fs:start", start);
     bindings.function("fs:poll", |job: Arc<Job>| {

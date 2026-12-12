@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use crate::{Bindings, Int, OperationCall, Value};
+use crate::{Bindings, OperationCall, Value};
 
 use super::{Error, Streams};
 
@@ -205,24 +205,25 @@ pub(super) fn bind(bindings: &mut Bindings, streams: &Streams) {
         remove(&p, ok, true, recursive)
     });
     bindings.function("fs:transfer", transfer);
+}
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        streams.bind_posix(bindings);
-        bindings.function("posix:File.mode", |p: String| {
-            fs::metadata(&p)
-                .map(|m| i64::from(m.permissions().mode() & 0o7777))
-                .map_err(|e| read_error(&p, e))
-        });
-        bindings.function("posix:File.setMode", |p: String, mode: Int| {
-            let Some(n @ 0..=0o7777) = mode.to_i64() else {
-                return Err(Error::io(&p, "expected a mode in 0..=0o7777"));
-            };
-            fs::set_permissions(&p, fs::Permissions::from_mode(n as u32))
-                .map_err(|e| access_error(&p, e))
-        });
-    }
+#[cfg(unix)]
+pub(super) fn bind_posix(bindings: &mut Bindings, streams: &Streams) {
+    use crate::Int;
+    use std::os::unix::fs::PermissionsExt;
+    streams.bind_posix(bindings);
+    bindings.function("posix:File.mode", |p: String| {
+        fs::metadata(&p)
+            .map(|m| i64::from(m.permissions().mode() & 0o7777))
+            .map_err(|e| read_error(&p, e))
+    });
+    bindings.function("posix:File.setMode", |p: String, mode: Int| {
+        let Some(n @ 0..=0o7777) = mode.to_i64() else {
+            return Err(Error::io(&p, "expected a mode in 0..=0o7777"));
+        };
+        fs::set_permissions(&p, fs::Permissions::from_mode(n as u32))
+            .map_err(|e| access_error(&p, e))
+    });
 }
 
 // Stage copies beside the destination. A failed copy must neither truncate

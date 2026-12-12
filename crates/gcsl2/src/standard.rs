@@ -45,46 +45,98 @@ pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-pub(crate) fn bindings(
-    stdin: impl BufRead + Send + 'static,
-    stdout: impl Write + Send + 'static,
-    stderr: impl Write + Send + 'static,
-) -> Bindings {
-    let streams = Streams::new(stdin, stdout, stderr, [false; 3]);
-    standard(&streams)
+/// Before loading, keep the host's inputs. Opening streams and reading
+/// the environment can wait until we know which operations are declared.
+pub(crate) enum Defaults {
+    Streams(Streams),
+    System(Vec<String>),
 }
 
-pub(crate) fn system(arguments: Vec<String>) -> Bindings {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let stderr = io::stderr();
-    let terminals = [
-        stdin.is_terminal(),
-        stdout.is_terminal(),
-        stderr.is_terminal(),
-    ];
-    let streams = Streams::new(io::BufReader::new(stdin), stdout, stderr, terminals);
-    let mut bindings = standard(&streams);
-    environment::bind(&mut bindings, arguments);
-    files::bind(&mut bindings, &streams);
-    process::bind(&mut bindings);
-    bindings.operation("process:exit", Exit);
-    random::bind(&mut bindings);
-    bindings.mark_standard();
-    bindings
-}
+impl Defaults {
+    pub(crate) fn streams(
+        stdin: impl BufRead + Send + 'static,
+        stdout: impl Write + Send + 'static,
+        stderr: impl Write + Send + 'static,
+    ) -> Self {
+        Self::Streams(Streams::new(stdin, stdout, stderr, [false; 3]))
+    }
 
-fn standard(streams: &Streams) -> Bindings {
-    let mut bindings = Bindings::new();
-    streams.bind(&mut bindings);
-    bindings.operation(
-        DEBUG,
-        DebugValue {
-            stderr: streams.stderr.clone(),
-        },
-    );
-    bindings.mark_standard();
-    bindings
+    pub(crate) fn bind(self, declarations: &[gcsl2_check::HostDeclaration]) -> Bindings {
+        let mut modules = std::collections::BTreeSet::new();
+        let mut debug = false;
+        for declaration in declarations {
+            if declaration.builtin || declaration.kind.is_none() {
+                continue;
+            }
+            if declaration.standard_prelude && declaration.name.as_ref() == DEBUG {
+                debug = true;
+            }
+            if declaration.standard_module
+                && let Some((module, _)) = declaration.name.split_once(':')
+            {
+                modules.insert(module);
+            }
+        }
+
+        let mut bindings = Bindings::new();
+        let system = matches!(self, Self::System(_));
+        if system {
+            if modules.contains("time") {
+                environment::bind_time(&mut bindings);
+            }
+            if modules.contains("process") {
+                process::bind_find(&mut bindings);
+                bindings.operation("process:exit", Exit);
+            }
+            if modules.contains("random") {
+                random::bind(&mut bindings);
+            }
+        }
+        let streams = match self {
+            Self::Streams(streams) => streams,
+            Self::System(arguments) => {
+                if modules.contains("env") {
+                    environment::bind(&mut bindings, arguments);
+                }
+                if !debug
+                    && !modules.contains("io")
+                    && !modules.contains("fs")
+                    && !modules.contains("posix")
+                {
+                    return bindings;
+                }
+                let stdin = io::stdin();
+                let stdout = io::stdout();
+                let stderr = io::stderr();
+                let terminals = [
+                    stdin.is_terminal(),
+                    stdout.is_terminal(),
+                    stderr.is_terminal(),
+                ];
+                Streams::new(io::BufReader::new(stdin), stdout, stderr, terminals)
+            }
+        };
+        if modules.contains("io") {
+            streams.bind(&mut bindings);
+        }
+        if system && modules.contains("fs") {
+            files::bind(&mut bindings, &streams);
+            process::bind_exec(&mut bindings);
+        }
+        #[cfg(unix)]
+        if system && modules.contains("posix") {
+            files::bind_posix(&mut bindings, &streams);
+        }
+        if debug {
+            bindings.operation(
+                DEBUG,
+                DebugValue {
+                    stderr: streams.stderr,
+                },
+            );
+        }
+        bindings
+    }
 }
 
 /// A checked error payload, labelled with the member that declares it.

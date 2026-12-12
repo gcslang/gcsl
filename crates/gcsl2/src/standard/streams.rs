@@ -123,7 +123,7 @@ impl FromGcsl for Descriptor {
 }
 
 #[derive(Clone)]
-pub(super) struct Streams {
+pub(crate) struct Streams {
     stdin: Arc<Stream>,
     stdout: Arc<Stream>,
     pub(super) stderr: Arc<Stream>,

@@ -17,13 +17,16 @@ pub(super) fn nanos(time: SystemTime) -> Int {
     if before_epoch { n.neg() } else { n }
 }
 
-pub(super) fn bind(bindings: &mut Bindings, arguments: Vec<String>) {
+pub(super) fn bind_time(bindings: &mut Bindings) {
     bindings.function("time:nowNanos", || nanos(SystemTime::now()));
     bindings.function("time:sleepNanos", |amount: i64| {
         if let Ok(nanos) = u64::try_from(amount) {
             std::thread::sleep(Duration::from_nanos(nanos));
         }
     });
+}
+
+pub(super) fn bind(bindings: &mut Bindings, arguments: Vec<String>) {
     let variables = env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect::<BTreeMap<_, _>>();
