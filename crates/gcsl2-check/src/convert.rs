@@ -10,7 +10,8 @@
 //! knows the value's type too, it can rule out incompatible alternatives
 //! without forcing fields and omit unnecessary conversions.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use gcsl2_runtime::ir::Coercion;
@@ -27,6 +28,101 @@ type AliasPlans = HashMap<*const TypeDef, Option<Arc<Coercion>>>;
 /// For a conversion from a known type, the source, target and whether
 /// fields are stripped all matter.
 type FieldPlans = HashMap<(AliasPair, bool), Option<Arc<Coercion>>>;
+
+/// Expose alternatives hidden behind aliases before grouping lists.
+/// Recursive aliases must keep their own conversion-table entries, and
+/// an alias for a single object can keep sharing its cached field plan.
+fn projection_members(members: &[Ty]) -> Cow<'_, [Ty]> {
+    fn expand(mut member: &Ty) -> Option<&Ty> {
+        while let Ty::Named(named) = member
+            && named.def.is_alias()
+            && !named.def.is_recursive()
+        {
+            member = named.payload();
+            if matches!(member, Ty::List(_) | Ty::Tuple(_) | Ty::Union(_)) {
+                return Some(member);
+            }
+        }
+        None
+    }
+    let mut flat = None;
+    for (index, member) in members.iter().enumerate() {
+        if let Some(inner) = expand(member) {
+            let flat = flat.get_or_insert_with(|| members[..index].to_vec());
+            match inner {
+                Ty::Union(choices) => flat.extend_from_slice(&projection_members(choices)),
+                _ => flat.push(inner.clone()),
+            }
+        } else if let Some(flat) = &mut flat {
+            flat.push(member.clone());
+        }
+    }
+    flat.map_or(Cow::Borrowed(members), Cow::Owned)
+}
+
+/// The runtime can distinguish a tuple by length, but must not read a
+/// list's items to choose a projection. Keep only alternatives a known
+/// input could fit, then let each item's lazy conversion choose its shape.
+/// This changes the conversion plan only. The result type is still the
+/// original union of lists, and a call still has to fit that union.
+fn list_choices<'a>(members: &'a [Ty], inputs: Option<&[Ty]>) -> Cow<'a, [Ty]> {
+    fn projects(ty: &Ty) -> bool {
+        if matches!(ty, Ty::Named(named) if named.def.is_recursive()) {
+            return true;
+        }
+        match ty.unfold() {
+            Ty::Object(_) => true,
+            Ty::List(item) => projects(item),
+            Ty::Tuple(items) | Ty::Union(items) => items.iter().any(projects),
+            _ => false,
+        }
+    }
+    let mut sequences = members
+        .iter()
+        .filter(|member| matches!(member, Ty::List(_) | Ty::Tuple(_)));
+    if sequences.clone().nth(1).is_none() || !sequences.any(projects) {
+        return Cow::Borrowed(members);
+    }
+
+    let mut choices = Vec::new();
+    let mut elements = Vec::new();
+    let mut tuples = BTreeMap::new();
+    for member in members {
+        if !matches!(member, Ty::List(_) | Ty::Tuple(_)) {
+            choices.push(member.clone());
+            continue;
+        }
+        if inputs.is_some_and(|types| !types.iter().any(|ty| ty.fits_converting(member))) {
+            continue;
+        }
+        match member {
+            Ty::List(item) => elements.push((**item).clone()),
+            Ty::Tuple(items) => {
+                let columns = tuples
+                    .entry(items.len())
+                    .or_insert_with(|| vec![Vec::new(); items.len()]);
+                for (column, item) in columns.iter_mut().zip(items.iter()) {
+                    column.push(item.clone());
+                }
+            }
+            _ => unreachable!("only list and tuple members"),
+        }
+    }
+    // A tuple of matching length takes precedence over a list. Its item
+    // choices must include the list's, since that too can have this length.
+    for columns in tuples.into_values() {
+        choices.push(Ty::Tuple(
+            columns
+                .into_iter()
+                .map(|items| Ty::written_union(items.into_iter().chain(elements.iter().cloned())))
+                .collect(),
+        ));
+    }
+    if !elements.is_empty() {
+        choices.push(Ty::List(Arc::new(Ty::written_union(elements))));
+    }
+    Cow::Owned(choices)
+}
 
 /// A distinct type, a type parameter or `Any` may carry an object too.
 /// An aliased union can hold more than one alternative on its own.
@@ -468,6 +564,7 @@ impl Checker<'_> {
             Ty::Union(_) => {
                 let members = target.members();
                 let inputs = source.members();
+                let members = list_choices(&members, Some(&inputs));
                 let objects = inputs.iter().filter(|ty| matches!(ty, Ty::Object(_)));
                 let choose = object_choice(&members);
                 let mut exact = false;
@@ -506,6 +603,18 @@ impl Checker<'_> {
                             });
                         }
                         coercions.extend(plan);
+                    } else if matches!(member, Ty::List(_) | Ty::Tuple(_))
+                        && matches!(source, Ty::Union(_))
+                    {
+                        // Other alternatives, such as `none`, say nothing
+                        // about a list's items and are not lists themselves.
+                        let lists = Ty::written_union(
+                            inputs
+                                .iter()
+                                .filter(|ty| matches!(ty, Ty::List(_) | Ty::Tuple(_)))
+                                .cloned(),
+                        );
+                        coercions.extend(self.marked_coercion(&lists, member, strip, plans));
                     } else {
                         coercions.extend(self.marked_coercion(source, member, strip, plans));
                     }
@@ -614,21 +723,16 @@ impl Checker<'_> {
             }
             Ty::Union(members) => {
                 let takes_ints = Ty::Int.fits(ty);
+                let members = projection_members(members);
+                let members = list_choices(&members, None);
                 let mut coercions: Vec<Coercion> = Vec::new();
                 for member in members.iter() {
                     if takes_ints && member.unfold() == &Ty::Float {
                         continue;
                     }
-                    if let Some(plan) = self.full_plan(member, aliases) {
-                        // An alias for a union participates in the same
-                        // choice. A nested union has no shape of its own.
-                        match Arc::unwrap_or_clone(plan) {
-                            Coercion::Union(inner) => coercions.extend(inner),
-                            plan => coercions.push(plan),
-                        }
-                    }
+                    coercions.extend(self.full_plan(member, aliases).map(Arc::unwrap_or_clone));
                 }
-                union_plan(members, coercions)
+                union_plan(&members, coercions)
             }
             // A distinct type's values, a member's and a type parameter's
             // stay as they are: only values of the type itself are given

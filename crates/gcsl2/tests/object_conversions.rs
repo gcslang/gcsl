@@ -165,3 +165,63 @@ x"#,
         r#"{ name = "b"; y = 2.0 }"#,
     );
 }
+
+#[test]
+fn list_and_tuple_alternatives_convert_the_items_that_fit() {
+    check(
+        "let x: List<{ a: Int }> | List<{ b: Int }> = [{ a = 1 }]\nx",
+        "[{ a = 1 }]",
+    );
+    check(
+        "let x: [{ a: Float }] | [{ b: Int }] = [{ b = 2 }]\nx",
+        "[{ b = 2 }]",
+    );
+    // The first list type cannot take the whole input, even though the
+    // second item on its own would fit it.
+    check(
+        r#"let xs: List<{ b: Int }> | List<{ a: Int }> = [{ a = 1; b = "x" }, { a = 2; b = 3 }]
+xs"#,
+        "[{ a = 1 }, { a = 2 }]",
+    );
+    check(
+        "fn f(xs: List<{ a: Int }> | List<{ b: Float }>) { xs }
+[f([{ a = 1 }]), f([{ b = 2 }])]",
+        "[[{ a = 1 }], [{ b = 2.0 }]]",
+    );
+    check(
+        "fn f(xs: List<{ a: Int }> | [{ b: Float }]) { xs }
+[f([{ a = 1 }]), f([{ b = 2 }])]",
+        "[[{ a = 1 }], [{ b = 2.0 }]]",
+    );
+    check(
+        "type A = List<{ a: Int }>
+type B = List<{ b: Float }>
+fn f(xs: A | B) { xs }
+[f([{ a = 1 }]), f([{ b = 2 }])]",
+        "[[{ a = 1 }], [{ b = 2.0 }]]",
+    );
+    check(
+        "type A = List<{ a: Int }> | List<{ b: Float }>
+fn f(xs: A | List<{ c: Float }>) { xs }
+f([{ c = 2 }])",
+        "[{ c = 2.0 }]",
+    );
+    check(
+        "let x: List<{ a: Float }> | List<{ b: Int }> = if false {
+    [{ a = 1 }]
+} else { [{ b = 2 }] }
+x",
+        "[{ b = 2 }]",
+    );
+}
+
+#[test]
+fn an_optional_list_converts_only_the_present_items_that_are_used() {
+    check(
+        "let xs: List<{ a: Float }>? = if true {
+    [{ a = 1; extra = 2 }, { a = 1 // 0 }]
+} else { none }
+if xs != none { xs[0] } else { {} }",
+        "{ a = 1.0 }",
+    );
+}
