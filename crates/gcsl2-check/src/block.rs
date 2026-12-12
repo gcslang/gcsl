@@ -3317,7 +3317,10 @@ impl Checker<'_> {
 
         // `i+1` meant as `i + 1`: only a plain name can be split.
         let found = if name_ref.token().kind() == SyntaxKind::Ident {
-            splits(name, |part| self.scopes.lookup(part).is_some())
+            splits(name, |part| {
+                self.scopes.lookup(part).is_some()
+                    || self.modules.prelude_suggestions.contains(&part)
+            })
         } else {
             Default::default()
         };
@@ -3332,7 +3335,11 @@ impl Checker<'_> {
         let mut typo = None;
         match &found.suggestions[..] {
             [] => {
-                if let Some(similar) = similar(name, self.scopes.names()) {
+                let names = self
+                    .scopes
+                    .names()
+                    .chain(self.modules.prelude_suggestions.iter().copied());
+                if let Some(similar) = similar(name, names) {
                     diagnostic = diagnostic.with_possible_suggestion(
                         format!("a binding with a similar name exists: {}", quoted(similar)),
                         span,

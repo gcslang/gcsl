@@ -1380,6 +1380,21 @@ fn a_missing_impl_is_inserted_after_the_member_in_its_own_file() {
 }
 
 #[test]
+fn suggestions_see_prelude_files_that_are_only_loaded_for_tools() {
+    for (source, replacement) in [
+        ("print1", "print"),
+        ("eprnt", "eprint"),
+        ("debg", "debug"),
+        ("print-1", "print - 1"),
+        ("let point = 1\npoint-1", "point - 1"),
+    ] {
+        let a = module_with(&[(MOD, source)], &Sequential);
+        let problem = &a.analysis.diagnostics[0];
+        assert_eq!(problem.suggestions[0].edits[0].replacement, replacement);
+    }
+}
+
+#[test]
 fn diagnostics_are_those_checking_gives() {
     let files = [
         (

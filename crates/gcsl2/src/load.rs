@@ -558,6 +558,13 @@ impl<'a> Loader<'a> {
         });
         self.modules.set_module_name(unit, Arc::from("prelude"));
         self.modules.set_prelude(unit);
+        self.modules.set_prelude_suggestions(
+            library
+                .iter()
+                .zip(&wanted)
+                .filter(|(_, wanted)| !**wanted)
+                .flat_map(|(file, _)| file.names.public.iter().copied()),
+        );
         self.info.push(UnitInfo {
             key: UnitKey::Language,
             top: None,

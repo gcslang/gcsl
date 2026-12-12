@@ -181,6 +181,9 @@ pub struct Modules {
     /// The language's prelude, a module of its own, which every file sees
     /// around its own scope: see [`Modules::set_prelude`].
     prelude: Option<UnitId>,
+    /// Public names the loader left out because the program never reads
+    /// them exactly. They can still be useful for spelling suggestions.
+    pub(crate) prelude_suggestions: Arc<[&'static str]>,
     standard_modules: Vec<UnitId>,
     pub(crate) standard_replacements: Vec<(UnitId, UnitId)>,
     /// The module's name, separately from the directory's display name.
@@ -211,6 +214,12 @@ impl Modules {
     /// its own chain is empty.
     pub fn set_prelude(&mut self, prelude: UnitId) {
         self.prelude = Some(prelude);
+    }
+
+    /// Offer names of unloaded prelude files in spelling suggestions.
+    /// This does not make any binding visible or load its dependencies.
+    pub fn set_prelude_suggestions(&mut self, names: impl Iterator<Item = &'static str>) {
+        self.prelude_suggestions = names.collect();
     }
 
     /// The language's prelude: see [`Modules::set_prelude`].
@@ -430,6 +439,7 @@ impl Modules {
             && self.missing == other.missing
             && self.names == other.names
             && self.prelude == other.prelude
+            && self.prelude_suggestions == other.prelude_suggestions
             && self.standard_modules == other.standard_modules
             && self.standard_replacements == other.standard_replacements
             && (Arc::ptr_eq(&self.order, &other.order) || self.order.0 == other.order.0)
