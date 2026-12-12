@@ -55,10 +55,43 @@ struct FieldPlans {
 }
 
 fn through_bound(ty: &Ty) -> bool {
-    match ty.unfold() {
-        Ty::Var(_) => true,
-        Ty::Union(members) => members.iter().any(through_bound),
-        Ty::Named(named) if !named.def.is_recursive() => through_bound(named.payload()),
+    fn visit(ty: &Ty, seen: &mut HashSet<SharedType>) -> bool {
+        match ty.unfold() {
+            Ty::Var(_) => true,
+            Ty::Union(members) => {
+                if let Some(key) = SharedType::for_conversion(ty)
+                    && !seen.insert(key)
+                {
+                    return false;
+                }
+                members.iter().any(|member| visit(member, seen))
+            }
+            Ty::Named(named) if !named.def.is_recursive() => visit(named.payload(), seen),
+            _ => false,
+        }
+    }
+    visit(ty, &mut HashSet::new())
+}
+
+/// A full projection has no source type. Before flattening a union of
+/// aliases, rule out the leaves that can require any work at all, even
+/// deep inside tuples or lists. This proof cannot be used for a known
+/// source, which might need to lose a mark along the way.
+fn needs_projection(ty: &Ty, seen: &mut HashSet<SharedType>) -> bool {
+    if let Some(key) = SharedType::for_conversion(ty)
+        && !seen.insert(key)
+    {
+        return false;
+    }
+    match ty {
+        Ty::Named(named) if named.def.is_alias() => {
+            named.def.is_recursive() || needs_projection(named.payload(), seen)
+        }
+        Ty::Union(members) | Ty::Tuple(members) => {
+            members.iter().any(|member| needs_projection(member, seen))
+        }
+        Ty::List(item) => needs_projection(item, seen),
+        Ty::Float | Ty::Object(_) | Ty::Function(_) | Ty::Callable => true,
         _ => false,
     }
 }
@@ -486,7 +519,7 @@ impl Checker<'_> {
         if strip
             && matches!(source.unfold(), Ty::Var(_))
             && target
-                .members()
+                .test_members()
                 .iter()
                 .any(|member| member == source.unfold())
         {
@@ -939,11 +972,13 @@ impl Checker<'_> {
                 }
                 // An alias can lead back to the same union through every
                 // branch. Avoid materializing every path to a simple row.
-                let members = if members
+                let nested = members
                     .iter()
-                    .any(|member| matches!(member.unfold(), Ty::Union(_)))
-                    && let Some(rows) = objects::scalar_rows(members)
-                {
+                    .any(|member| matches!(member.unfold(), Ty::Union(_)));
+                if nested && !needs_projection(ty, &mut HashSet::new()) {
+                    return None;
+                }
+                let members = if nested && let Some(rows) = objects::scalar_rows(members) {
                     Cow::Owned(rows)
                 } else {
                     projection_members(members)
@@ -1086,6 +1121,31 @@ mod tests {
         assert!(!PlainPayload::scalar_identity(
             &repeated(Ty::empty_object())
         ));
+    }
+
+    #[test]
+    fn nested_aliases_skip_only_projection_free_items() {
+        let repeated = |mut ty: Ty, depth| {
+            for _ in 0..depth {
+                let def = declaration(ty);
+                ty = Ty::written_union([alias(&def), alias(&def)]);
+            }
+            ty
+        };
+        let list = |item| Ty::List(Arc::new(Ty::Tuple(vec![Ty::String, item].into())));
+        let ty = repeated(list(Ty::Type(Arc::new(Ty::Float))), 30);
+        assert!(!needs_projection(&ty, &mut HashSet::new()));
+        assert!(!through_bound(&ty));
+        let mut checker = checker();
+        assert!(checker.full_coercion(&ty).is_none());
+
+        let open = Ty::written_union([ty, Ty::Var(parameter())]);
+        assert!(through_bound(&open));
+        for target in [Ty::Float, Ty::empty_object(), Ty::Callable] {
+            let ty = repeated(list(target), 2);
+            assert!(needs_projection(&ty, &mut HashSet::new()));
+            assert!(checker.full_coercion(&ty).is_some());
+        }
     }
 
     #[test]
