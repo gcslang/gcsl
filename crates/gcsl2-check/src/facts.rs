@@ -985,6 +985,9 @@ pub(crate) struct Recorder {
     /// Each place a field is named, by the place, with where the field
     /// could have been written: see [`Checker::note_field`].
     fields: Fast<Span, (Arc<[SymbolKey]>, Access, Within)>,
+    /// The first written span of each field by type declaration. Only
+    /// syntax is shared here. Each use can supply different type arguments.
+    declared_fields: Fast<Span, HashMap<Arc<str>, Span>>,
     /// Each pair of fields found to be one field.
     links: Vec<(SymbolKey, SymbolKey, Within)>,
     /// Each place a field is reached in a way a rename could not follow.
@@ -1983,7 +1986,7 @@ impl Checker<'_> {
     /// Int }` does, that field.
     #[inline]
     pub(crate) fn note_field(&mut self, span: Span, ty: &Ty, name: &str, access: Access) {
-        if self.recorder.is_some() {
+        if self.recorder.is_some() && self.instances_checking == 0 {
             self.record_field(span, ty, name, access);
         }
     }
@@ -2232,12 +2235,13 @@ impl Checker<'_> {
         };
         let mut texts = Texts::default();
         let field_ty = ty.field(name);
+        let name: Arc<str> = name.into();
         let fact = SymbolFact {
             key: SymbolKey::At {
                 span: SpanKey::of(field),
-                name: name.into(),
+                name: name.clone(),
             },
-            name: name.into(),
+            name,
             role: Role::Field,
             declared: vec![field],
             type_definition: field_ty.as_ref().and_then(type_definition),
@@ -2256,7 +2260,7 @@ impl Checker<'_> {
     /// Where the declaration of `ty`, a declared type, or a distinct type
     /// or alias of one, writes its field `name`, if it does: only a type
     /// whose declaration is an object type written out.
-    fn declared_field(&self, ty: &Ty, name: &str) -> Option<Span> {
+    fn declared_field(&mut self, ty: &Ty, name: &str) -> Option<Span> {
         // A type parameter's value, as `this` in an `impl`, has its bound's
         // fields.
         let mut ty = ty.clone();
@@ -2266,10 +2270,25 @@ impl Checker<'_> {
         let Ty::Named(named) = &ty else {
             return None;
         };
-        self.written_fields(&named.def)?
-            .into_iter()
-            .find(|(field, _)| **field == *name)
-            .map(|(_, span)| span)
+        let DeclId::At(at, _) = named.def.id() else {
+            return None;
+        };
+        if let Some(fields) = self.recorder.as_ref()?.declared_fields.get(at) {
+            return fields.get(name).copied();
+        }
+        // Looking up each read separately would walk the entire object
+        // declaration once per field. Preserve the first match even for
+        // invalid declarations that repeat a name.
+        let mut fields = HashMap::new();
+        if let Some(written) = self.written_fields(&named.def) {
+            fields.reserve(written.len());
+            for (field, span) in written {
+                fields.entry(field).or_insert(span);
+            }
+        }
+        let span = fields.get(name).copied();
+        self.recorder.as_mut()?.declared_fields.insert(*at, fields);
+        span
     }
 
     /// The fields the declaration of `def` writes, with where each name is,

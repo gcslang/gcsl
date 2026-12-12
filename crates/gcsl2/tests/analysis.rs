@@ -2218,6 +2218,23 @@ s = show(pkg)
 }
 
 #[test]
+fn field_locations_are_shared_only_within_one_declaration() {
+    let a = one("type Pair<T> = { first: T; last: T }
+type Other = { first: Bool }
+fn both(x: Pair<Int>, y: Pair<String>, z: Other) {
+    [x.first, y.first, x.last, z.first]
+}
+");
+    for (read, ty) in [("x.first", "Int"), ("y.first", "String")] {
+        assert_eq!(a.goes_to(MOD, read, "first"), [format!("{MOD}:1:18")]);
+        assert_eq!(a.ty(MOD, read, read), ty);
+    }
+    assert_eq!(a.goes_to(MOD, "x.last", "last"), [format!("{MOD}:1:28")]);
+    assert_eq!(a.goes_to(MOD, "z.first", "first"), [format!("{MOD}:2:16")]);
+    assert_eq!(a.ty(MOD, "z.first", "z.first"), "Bool");
+}
+
+#[test]
 fn fields_are_followed_through_types_generics_and_narrowing() {
     let a = one("type Package = { name: String; jobs: Int }
 type Git = { kind: \"git\"; url: String }
