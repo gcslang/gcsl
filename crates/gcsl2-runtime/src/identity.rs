@@ -122,6 +122,58 @@ fn mark(mut hash: Hash, local: bool) -> Hash {
     hash
 }
 
+/// The encoding can be much larger than its source. In particular, the
+/// same conversion can occur in many fields of a shared type. Keep the
+/// byte stream identical, but feed BLAKE3 in batches instead of retaining
+/// the entire expanded encoding. Most frames need only a short vector.
+#[derive(Default)]
+struct Encoding {
+    bytes: Vec<u8>,
+    prefix: Option<Box<blake3::Hasher>>,
+}
+
+impl Encoding {
+    const BATCH: usize = 16 * 1024;
+
+    fn code() -> Self {
+        let mut out = Self::default();
+        out.push(VERSION);
+        out
+    }
+
+    fn push(&mut self, byte: u8) {
+        if self.bytes.len() == Self::BATCH {
+            self.flush();
+        }
+        self.bytes.push(byte);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        if bytes.len() > Self::BATCH - self.bytes.len() {
+            let prefix = self.flush();
+            if bytes.len() >= Self::BATCH {
+                prefix.update(bytes);
+                return;
+            }
+        }
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn flush(&mut self) -> &mut blake3::Hasher {
+        let prefix = self.prefix.get_or_insert_with(Box::default);
+        prefix.update(&self.bytes);
+        self.bytes.clear();
+        prefix
+    }
+
+    fn finish(self, local: bool) -> Hash {
+        match self.prefix {
+            Some(mut prefix) => mark(*prefix.update(&self.bytes).finalize().as_bytes(), local),
+            None => hash_bytes(&self.bytes, local),
+        }
+    }
+}
+
 /// How many bytes a [`Fingerprint`] gathers before it needs a buffer on
 /// the heap: enough for a recipe with a few inputs.
 const INLINE: usize = 192;
@@ -132,8 +184,8 @@ const INLINE: usize = 192;
 pub(crate) struct Fingerprint {
     inline: [u8; INLINE],
     len: usize,
-    /// All the bytes, once there are more than fit inline.
-    spilled: Vec<u8>,
+    /// Used once there are more bytes than fit inline.
+    spilled: Option<Encoding>,
     local: bool,
 }
 
@@ -142,21 +194,21 @@ impl Fingerprint {
         Self {
             inline: [0; INLINE],
             len: 0,
-            spilled: Vec::new(),
+            spilled: None,
             local: false,
         }
     }
 
     pub(crate) fn write(&mut self, bytes: &[u8]) {
-        if !self.spilled.is_empty() {
-            self.spilled.extend_from_slice(bytes);
+        if let Some(out) = &mut self.spilled {
+            out.extend_from_slice(bytes);
         } else if let Some(room) = self.inline.get_mut(self.len..self.len + bytes.len()) {
             room.copy_from_slice(bytes);
             self.len += bytes.len();
         } else {
-            self.spilled.reserve(self.len + bytes.len());
-            self.spilled.extend_from_slice(&self.inline[..self.len]);
-            self.spilled.extend_from_slice(bytes);
+            let out = self.spilled.insert(Encoding::default());
+            out.extend_from_slice(&self.inline[..self.len]);
+            out.extend_from_slice(bytes);
         }
     }
 
@@ -172,12 +224,10 @@ impl Fingerprint {
     }
 
     pub(crate) fn finish(self) -> Hash {
-        let bytes = if self.spilled.is_empty() {
-            &self.inline[..self.len]
-        } else {
-            &self.spilled
-        };
-        hash_bytes(bytes, self.local)
+        match self.spilled {
+            Some(out) => out.finish(self.local),
+            None => hash_bytes(&self.inline[..self.len], self.local),
+        }
     }
 }
 
@@ -277,7 +327,7 @@ enum Work {
 /// A thing whose identity is being found.
 struct Frame {
     item: Item,
-    out: Vec<u8>,
+    out: Encoding,
     work: Vec<Work>,
     /// The lowest place, among the things being found, that its encoding
     /// referred to as how far back it is, if any.
@@ -350,7 +400,7 @@ impl CodeIdentities {
     fn encode(&mut self, encode: impl FnOnce(&mut Self, &mut Frame)) -> Hash {
         let mut frame = Frame {
             item: Item::Entry(self.program.entry(), self.program.root()),
-            out: vec![VERSION],
+            out: Encoding::code(),
             work: Vec::new(),
             lowest: usize::MAX,
             types: Vec::new(),
@@ -358,7 +408,7 @@ impl CodeIdentities {
             local: false,
         };
         encode(self, &mut frame);
-        hash_bytes(&frame.out, frame.local)
+        frame.out.finish(frame.local)
     }
 
     /// Each function of the program, with its name and its identity: the
@@ -461,7 +511,7 @@ impl CodeIdentities {
                 if let Some(active) = &mut active {
                     active.remove(&frame.item);
                 }
-                let hash = hash_bytes(&frame.out, frame.local);
+                let hash = frame.out.finish(frame.local);
                 // It refers to nothing found before it, so it is the same
                 // wherever a search for it begins.
                 if frame.lowest >= top {
@@ -521,7 +571,7 @@ impl CodeIdentities {
     /// is left to encode.
     fn frame(&mut self, item: Item) -> Frame {
         let program = self.program.clone();
-        let mut out = vec![VERSION];
+        let mut out = Encoding::code();
         let mut work = Vec::new();
         match item {
             Item::Body(fragment, body) | Item::Loop(fragment, body, _) => {
@@ -1912,16 +1962,16 @@ pub(crate) fn parents(program: &Program, fragment: FragmentId) -> Vec<Option<Bod
 }
 
 /// Writes `value` in a fixed width.
-fn number(out: &mut Vec<u8>, value: usize) {
+fn number(out: &mut Encoding, value: usize) {
     out.extend_from_slice(&(value as u64).to_le_bytes());
 }
 
-fn flag(out: &mut Vec<u8>, value: bool) {
+fn flag(out: &mut Encoding, value: bool) {
     out.push(u8::from(value));
 }
 
 /// Writes `value`, after its length.
-fn text(out: &mut Vec<u8>, value: &str) {
+fn text(out: &mut Encoding, value: &str) {
     number(out, value.len());
     out.extend_from_slice(value.as_bytes());
 }
@@ -1929,13 +1979,13 @@ fn text(out: &mut Vec<u8>, value: &str) {
 /// Writes the parts of a function made from a body, before the body's
 /// identity: its name, which its debug form shows, and whether it is bound
 /// to an object.
-fn closure(out: &mut Vec<u8>, name: &str, bound: bool) {
+fn closure(out: &mut Encoding, name: &str, bound: bool) {
     out.push(35);
     text(out, name);
     flag(out, bound);
 }
 
-fn call_shape(out: &mut Vec<u8>, shape: &CallShape) {
+fn call_shape(out: &mut Encoding, shape: &CallShape) {
     flag(out, shape.ordered);
     number(out, shape.params.len());
     for param in &shape.params {
@@ -1948,7 +1998,7 @@ fn call_shape(out: &mut Vec<u8>, shape: &CallShape) {
 
 /// Writes which of `args` are given, and arranges for those given to be
 /// encoded, in order.
-fn arguments(out: &mut Vec<u8>, next: &mut Vec<Work>, args: &[Option<SlotRef>]) {
+fn arguments(out: &mut Encoding, next: &mut Vec<Work>, args: &[Option<SlotRef>]) {
     number(out, args.len());
     for arg in args {
         flag(out, arg.is_some());
@@ -1956,7 +2006,7 @@ fn arguments(out: &mut Vec<u8>, next: &mut Vec<Work>, args: &[Option<SlotRef>]) 
     }
 }
 
-fn num_kind(out: &mut Vec<u8>, kind: NumKind) {
+fn num_kind(out: &mut Encoding, kind: NumKind) {
     out.push(match kind {
         NumKind::Int => 0,
         NumKind::Float => 1,
@@ -2009,6 +2059,30 @@ fn sequence_tag(sequence: Sequence) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_encodings_preserve_the_exact_hash_across_batch_boundaries() {
+        let size = Encoding::BATCH;
+        let input: Vec<_> = (0..size * 8 + 99).map(|i| (i % 251) as u8).collect();
+        for n in [1, INLINE, INLINE + 1, size - 1, size, size + 1, input.len()] {
+            let mut code = Encoding::code();
+            let mut value = Fingerprint::new();
+            value.write(&[VERSION]);
+            for chunk in input.chunks(n) {
+                if n == 1 {
+                    code.push(chunk[0]);
+                } else {
+                    code.extend_from_slice(chunk);
+                }
+                value.write(chunk);
+                assert!(code.bytes.len() <= size);
+            }
+            value.make_local();
+            let bytes = [&[VERSION][..], &input].concat();
+            assert_eq!(code.finish(false), hash_bytes(&bytes, false));
+            assert_eq!(value.finish(), hash_bytes(&bytes, true));
+        }
+    }
 
     /// The tags each function of this file writes first in the arms of its
     /// `match`es, as `Kind => out.push(3)` or `Kind => { …; out.push(3); … }`,
