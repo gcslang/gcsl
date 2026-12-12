@@ -278,7 +278,7 @@ were when it was made.
 Passing a function around leaves its result unchanged. If `count`
 returns an `Int`, it can't be given directly to a parameter of type
 `(): Float`. A lambda written there can convert the integer when it
-returns, just as a function with a written result type can.
+returns, as a function with a written result type can.
 
 ```gcsl
 fn count(): Int { 3 }
