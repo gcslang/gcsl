@@ -733,7 +733,14 @@ impl Checker<'_> {
             }
             // A function in an object that loses fields keeps reading the
             // object it is taken from.
-            Ty::Function(_) | Ty::Callable if strip => Some(Coercion::Method),
+            Ty::Function(target) if strip => {
+                let plan = match source.unfold() {
+                    Ty::Function(source) => self.instance_inputs(source, target),
+                    _ => None,
+                };
+                Some(plan.unwrap_or(Coercion::Method))
+            }
+            Ty::Callable if strip => Some(Coercion::Method),
             Ty::List(target_element) => {
                 if !plans.through_bound
                     && let Some(plan) = record_items(source, target_element, strip)
@@ -894,6 +901,41 @@ impl Checker<'_> {
     pub(crate) fn full_coercion(&mut self, ty: &Ty) -> Option<Coercion> {
         let plan = self.full_plan(ty, &mut AliasPlans::default());
         plan.map(Arc::unwrap_or_clone)
+    }
+
+    /// An ordinary body converts its parameters from their declarations.
+    /// A generic body can see only T. When the caller will see a different
+    /// parameter type, preserve the original instance's conversions here,
+    /// before that information disappears. A later change of signature
+    /// can affect a different position, so retain all the parameters.
+    pub(crate) fn instance_inputs(
+        &mut self,
+        source: &crate::ty::FnTy,
+        target: &crate::ty::FnTy,
+    ) -> Option<Coercion> {
+        if !source
+            .params
+            .iter()
+            .zip(&target.params)
+            .any(|(a, b)| a.ty != b.ty)
+            || source.params.iter().any(|param| param.ty.holds_var())
+        {
+            return None;
+        }
+        let mut aliases = AliasPlans::default();
+        let inputs = source
+            .params
+            .iter()
+            .map(|param| {
+                let plan = self.full_plan(&param.ty, &mut aliases)?;
+                Some(if param.rest {
+                    Arc::new(Coercion::List(plan))
+                } else {
+                    plan
+                })
+            })
+            .collect();
+        Some(Coercion::Arguments(inputs))
     }
 
     fn full_plan(&mut self, ty: &Ty, aliases: &mut AliasPlans) -> Option<Arc<Coercion>> {

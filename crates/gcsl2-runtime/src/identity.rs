@@ -1720,6 +1720,13 @@ impl CodeIdentities {
                 }
             }
             Coercion::Method => frame.out.push(4),
+            Coercion::Arguments(items) => {
+                frame.out.push(11);
+                number(&mut frame.out, items.len());
+                for item in items.iter() {
+                    self.maybe_coercion(frame, item.as_deref());
+                }
+            }
             Coercion::Union(members) => {
                 frame.out.push(5);
                 number(&mut frame.out, members.len());

@@ -275,6 +275,16 @@ twice(increment, 5)    # 7
 A function value holds the values of the bindings its body reads, as they
 were when it was made.
 
+Arguments still convert to the types the function takes. This includes
+types supplied to a generic function. Here the caller can give `read`
+an integer. When `identity<Float>` reads it, it gets a float.
+
+```gcsl
+fn identity<T>(x: T): T { x }
+let read: (Int): Float = identity<Float>
+read(3)    # 3.0
+```
+
 Passing a function around leaves its result unchanged. If `count`
 returns an `Int`, it can't be given directly to a parameter of type
 `(): Float`. A lambda written there can convert the integer when it

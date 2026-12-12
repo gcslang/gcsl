@@ -12,6 +12,11 @@ impl Checker<'_> {
     /// as another callable's argument. A generic stand-in can't prove a
     /// signature after the type of the specific instance has been lost.
     pub(crate) fn record_host_signature(&mut self, body: BodyId, ty: &FnTy) {
+        // Calls through a narrower signature need this in standalone
+        // programs too. The rest of the signature is only for the host.
+        if ty.params.iter().any(|param| param.ty.holds_var()) {
+            self.builder.set_generic_inputs(body);
+        }
         if self.standard_host_only() {
             return;
         }

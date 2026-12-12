@@ -467,7 +467,10 @@ impl Walk<'_> {
                 self.todo.push(Need::Invoke((body, *function), args));
             }
             NodeKind::Coerce(function, coercion)
-                if matches!(&**coercion, Coercion::Method | Coercion::Plain(None)) =>
+                if matches!(
+                    &**coercion,
+                    Coercion::Method | Coercion::Arguments(_) | Coercion::Plain(None)
+                ) =>
             {
                 self.todo.push(Need::Invoke((body, *function), args));
             }

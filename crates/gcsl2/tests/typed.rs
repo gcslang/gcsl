@@ -557,6 +557,17 @@ fn echo_handle(source: &str, deferred: bool) -> Result<gcsl2::Handle, gcsl2::Fai
 }
 
 #[test]
+fn a_forwarded_callback_still_converts_to_its_specialized_parameter() {
+    let source = "fn id<T>(x: T): T { x }
+                  extern fn echo(escaping f: (Int): Float): (Int): Float
+                  echo(id<Float>)(4) + 0.5";
+    for deferred in [false, true] {
+        let result = echo_handle(source, deferred).unwrap();
+        assert_eq!(f64::from_gcsl(&result).unwrap(), 4.5);
+    }
+}
+
+#[test]
 fn forwarded_handles_keep_checked_generic_callbacks() {
     for deferred in [false, true] {
         for source in [

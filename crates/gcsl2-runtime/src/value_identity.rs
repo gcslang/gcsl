@@ -851,6 +851,10 @@ impl ValueIdentities {
         recipe
             .hash
             .write_hash(&self.code().body_hash(fragment, body));
+        if let Some(inputs) = function.inputs() {
+            let plan = crate::ir::Coercion::Arguments(inputs.clone());
+            recipe.hash.write_hash(&self.code().coercion_hash(&plan));
+        }
         recipe.count(function.outer().len());
         for capture in function.outer() {
             recipe.input(capture);

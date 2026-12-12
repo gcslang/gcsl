@@ -326,6 +326,9 @@ pub struct Body {
     /// At least one parameter depends on an unknown type. A host call
     /// needs a concrete instantiation before supplying those arguments.
     needs_instance: bool,
+    /// At least one parameter depends on a type variable, so its body
+    /// cannot finish converting every argument on its own.
+    pub(crate) generic_inputs: bool,
     /// How each argument a host supplies is converted to its parameter's
     /// type, as a call written in GCSL converts it, in the order of
     /// `host_params`.
@@ -963,6 +966,10 @@ impl CallShape {
     }
 }
 
+/// Conversions for the visible arguments of a specialized callable, in
+/// parameter order. The receiver and any call-only state are separate.
+pub type InputConversions = Arc<[Option<Arc<Coercion>>]>;
+
 /// How a value is converted to a type it fits, so that it has exactly that
 /// type: an integer becomes a float where a float is expected, and an
 /// object loses the fields the type does not list. A conversion is driven
@@ -996,6 +1003,9 @@ pub enum Coercion {
     /// bound to the object it is converted from, so that it reads that
     /// object's fields, which the new object may lack.
     Method,
+    /// A callable given a different parameter type. Keep the conversions
+    /// of the original instance if the body alone does not know them.
+    Arguments(InputConversions),
     /// One of several, chosen by the value: `Float` for an integer; for a
     /// list, a `Tuple` of its length, otherwise a `List`; for an object, the
     /// `Object` with the most fields that the object has every one of.
@@ -1941,7 +1951,8 @@ impl Coercion {
             };
             match plan {
                 Coercion::Float => true,
-                Coercion::Method => false,
+                // Giving a function a signature does not call it.
+                Coercion::Method | Coercion::Arguments(_) => false,
                 Coercion::Object { fields, rests, .. } => {
                     fields.iter().flatten().any(&mut child)
                         || rests
@@ -2025,6 +2036,12 @@ impl Coercion {
                     .collect(),
             },
             Coercion::List(item) => Coercion::List(each(item)),
+            Coercion::Arguments(items) => Coercion::Arguments(
+                items
+                    .iter()
+                    .map(|item| item.as_ref().map(&mut each))
+                    .collect(),
+            ),
             Coercion::Tuple(items) => Coercion::Tuple(
                 items
                     .iter()
@@ -3283,6 +3300,11 @@ impl ProgramBuilder {
     /// of its type.
     pub fn set_shape(&mut self, body: BodyId, shape: Arc<CallShape>) {
         self.bodies[body.index()].shape = Some(shape);
+    }
+
+    /// The body cannot know all its parameter types until instantiated.
+    pub fn set_generic_inputs(&mut self, body: BodyId) {
+        self.bodies[body.index()].generic_inputs = true;
     }
 
     /// Records the types of positional arguments for a host call.

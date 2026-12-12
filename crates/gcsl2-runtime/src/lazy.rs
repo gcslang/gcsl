@@ -489,13 +489,16 @@ impl CallInputs {
         }
     }
 
-    /// Move the inputs out in slot order, preserving omitted arguments.
-    pub(crate) fn take(&mut self) -> impl ExactSizeIterator<Item = Option<Lazy>> {
-        let inputs = match self {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [Option<Lazy>] {
+        match self {
             Self::One(input) => std::slice::from_mut(input),
             Self::Many(inputs) => inputs.as_mut_slice(),
-        };
-        inputs.iter_mut().map(Option::take)
+        }
+    }
+
+    /// Move the inputs out in slot order, preserving omitted arguments.
+    pub(crate) fn take(&mut self) -> impl ExactSizeIterator<Item = Option<Lazy>> {
+        self.as_mut_slice().iter_mut().map(Option::take)
     }
 
     pub(crate) fn push_state(&mut self, state: Lazy) {

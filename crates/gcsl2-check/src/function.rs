@@ -4447,10 +4447,29 @@ impl Checker<'_> {
     /// to `param`, the type the call sees its parameter as. The callee
     /// converts it to its own parameter's type too, but a generic
     /// definition's body cannot: it does not know the type its call gives.
-    /// A callable is given as it is.
+    /// A callable can need to remember the parameter types of its
+    /// original instance if the caller will see a different signature.
     fn at_call(&mut self, typed: Typed, param: &Ty, span: Span) -> Typed {
-        if matches!(param.unfold(), Ty::Function(_)) || typed.ty == Ty::Error {
+        if typed.ty == Ty::Error {
             return typed;
+        }
+        if let Ty::Function(target) = param.unfold() {
+            match typed.ty.unfold() {
+                Ty::Function(source) => {
+                    let Some(plan) = self.instance_inputs(source, target) else {
+                        return typed;
+                    };
+                    let node = typed
+                        .node
+                        .map(|node| self.add(NodeKind::Coerce(node, Arc::new(plan)), span));
+                    return Typed {
+                        node,
+                        ty: param.clone(),
+                    };
+                }
+                Ty::Union(_) => return self.convert_to(typed, param, span),
+                _ => return typed,
+            }
         }
         match self.convert(typed.clone(), param, span) {
             Some(converted) => converted,

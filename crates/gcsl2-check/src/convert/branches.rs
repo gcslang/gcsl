@@ -23,7 +23,12 @@ impl BranchSources {
         let mut structured = members.iter().filter(|member| {
             matches!(
                 member,
-                Ty::Object(_) | Ty::List(_) | Ty::Tuple(_) | Ty::Named(_) | Ty::Var(_)
+                Ty::Object(_)
+                    | Ty::List(_)
+                    | Ty::Tuple(_)
+                    | Ty::Named(_)
+                    | Ty::Var(_)
+                    | Ty::Function(_)
             )
         });
         if structured.nth(1).is_some() {

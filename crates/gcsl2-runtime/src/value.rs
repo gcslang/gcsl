@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use crate::float::Float;
 use crate::host::ExternValue;
 use crate::int::Int;
-use crate::ir::{BodyId, FragmentId};
+use crate::ir::{BodyId, FragmentId, InputConversions};
 use crate::key::Key;
 use crate::lazy::{Lazy, dismantle};
 
@@ -391,8 +391,9 @@ impl Value {
 #[derive(Clone, Debug)]
 pub struct Function(Arc<FunctionData>);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct FunctionData {
+    inputs: Option<InputConversions>,
     /// Its name, as diagnostics and its debug form show it.
     name: Arc<str>,
     /// The fragment of the program its body is in.
@@ -427,6 +428,7 @@ impl Function {
         method: bool,
     ) -> Self {
         Self(Arc::new(FunctionData {
+            inputs: None,
             name,
             fragment,
             body,
@@ -443,13 +445,9 @@ impl Function {
         if !self.0.method || self.0.this.is_some() {
             return None;
         }
-        Some(Self::new(
-            self.0.name.clone(),
-            self.body(),
-            self.0.outer.clone(),
-            Some(object.clone()),
-            true,
-        ))
+        let mut bound = self.0.as_ref().clone();
+        bound.this = Some(object.clone());
+        Some(Self(Arc::new(bound)))
     }
 
     /// The same function, which no read through an object binds: called
@@ -460,26 +458,32 @@ impl Function {
         if !self.0.method {
             return self.clone();
         }
-        Self::new(
-            self.0.name.clone(),
-            self.body(),
-            self.0.outer.clone(),
-            self.0.this.clone(),
-            false,
-        )
+        let mut own = self.0.as_ref().clone();
+        own.method = false;
+        Self(Arc::new(own))
     }
 
     /// The same function, running `body`, a body of its fragment, instead:
     /// one of the instances of a lambda checked at each call, which read
     /// the same values.
     pub(crate) fn with_body(&self, body: BodyId) -> Self {
-        Self::new(
-            self.0.name.clone(),
-            (self.0.fragment, body),
-            self.0.outer.clone(),
-            self.0.this.clone(),
-            self.0.method,
-        )
+        let mut instance = self.0.as_ref().clone();
+        instance.body = body;
+        Self(Arc::new(instance))
+    }
+
+    /// Only the first change of signature knows what the original
+    /// instance takes. Even an instance taking Any must remember that a
+    /// later view of it taking Float does not make it convert integers.
+    pub(crate) fn with_inputs(mut self, inputs: &InputConversions) -> Self {
+        if self.0.inputs.is_none() {
+            Arc::make_mut(&mut self.0).inputs = Some(inputs.clone());
+        }
+        self
+    }
+
+    pub(crate) fn inputs(&self) -> Option<&InputConversions> {
+        self.0.inputs.as_ref()
     }
 
     /// Its name.

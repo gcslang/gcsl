@@ -2064,7 +2064,7 @@ impl<'p> Machine<'p> {
     fn enter_call(
         &mut self,
         function: &Function,
-        inputs: CallInputs,
+        mut inputs: CallInputs,
         span: Span,
         explain: Option<Lazy>,
     ) -> Result<(), EvalError> {
@@ -2074,6 +2074,18 @@ impl<'p> Machine<'p> {
         let program = self.program;
         let body = program.body(function.body());
         let (fragment, body_id) = function.body();
+        if let Some(plans) = function.inputs() {
+            // As at a direct call, the conversion waits for a read of
+            // the parameter. Omitted arguments still take their defaults.
+            let visible = &mut inputs.as_mut_slice()[usize::from(body.is_method())..];
+            for (slot, plan) in visible.iter_mut().zip(plans.iter()) {
+                if let Some(plan) = plan
+                    && let Some(value) = slot.take()
+                {
+                    *slot = Some(coerce(program, value, plan, span, &self.context));
+                }
+            }
+        }
         // A call of the library from the author's code runs in a context
         // of its own, which the values it makes hold: see
         // `Activation::entering`.
@@ -4694,6 +4706,11 @@ fn convert(
                 .map_err(|kind| EvalError::new(kind.into(), span))?;
             Value::Float(Float::new(value).expect("conversion gives a finite float"))
         }
+        (Coercion::Arguments(plans), Value::Function(f))
+            if program.body(f.body()).generic_inputs =>
+        {
+            Value::Function(f.with_inputs(plans))
+        }
         (
             Coercion::Object {
                 shape,
@@ -4718,12 +4735,19 @@ fn convert(
                 lazies.push(match field {
                     // A function in the object keeps reading the object
                     // it is taken from.
-                    Some(field) if matches!(**field, Coercion::Method) => Lazy::bind(
-                        lazy,
-                        Lazy::done(Value::Object(object.clone())),
-                        span,
-                        context.clone(),
-                    ),
+                    Some(field) if matches!(**field, Coercion::Method | Coercion::Arguments(_)) => {
+                        let bound = Lazy::bind(
+                            lazy,
+                            Lazy::done(Value::Object(object.clone())),
+                            span,
+                            context.clone(),
+                        );
+                        if matches!(**field, Coercion::Arguments(_)) {
+                            coerce(program, bound, field, span, context)
+                        } else {
+                            bound
+                        }
+                    }
                     Some(field) => coerce(program, lazy, field, span, context),
                     None => lazy,
                 });

@@ -161,6 +161,21 @@ fn made_identity_survives_evaluation_and_contents_match_by_value() {
 }
 
 #[test]
+fn a_callback_conversion_is_part_of_its_contents_identity() {
+    let contents = |ty: &str| {
+        let program = load_values(
+            &format!("fn show<T>(x: T): Any {{ x }}\nlet f: (Int): Any = show<{ty}>\nf"),
+            Bindings::new(),
+        );
+        request(&program, Want::Look(program.root()))
+            .contents_identity()
+            .unwrap()
+    };
+    assert_eq!(contents("Float"), contents("Float"));
+    assert_ne!(contents("Float"), contents("Int"));
+}
+
+#[test]
 fn an_objects_contents_identity_follows_its_definitions_of_other_kinds() {
     // Objects that are equal, whose definitions differ, are different
     // values to a cache.

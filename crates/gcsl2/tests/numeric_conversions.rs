@@ -249,3 +249,89 @@ fn a_replacement_preserves_the_inherited_and_written_types() {
         "[3.0, 4]",
     );
 }
+
+#[test]
+fn a_specialized_callback_converts_arguments_before_its_body_runs() {
+    value(
+        "fn id<T>(x: T): T { x }\nlet f: (Int): Float = id<Float>\nf(3) + 1.0",
+        "4.0",
+    );
+    value(
+        "fn id<T>(x: T): T { x }\nfn read(f: (Int): Float) { f(3) + 1.0 }\nread(id<Float>)",
+        "4.0",
+    );
+    value(
+        "fn id<T: Float>(x: T): T { x }\nlet f: (Int): Float = id<Float>\nf(3) + 1.0",
+        "4.0",
+    );
+    value(
+        "fn first<T>(a: T, _b: Int = 1): T { a }\nlet f: (Int): Float = first<Float>\nf(3) + 1.0",
+        "4.0",
+    );
+    value(
+        "fn id<T>(x: T): T { x }\n[1,2].map(id<Float>)",
+        "[1.0, 2.0]",
+    );
+}
+
+#[test]
+fn a_specialized_callback_converts_only_the_parts_it_reads() {
+    value(
+        "fn id<T>(x: T): T { x }\nlet f: (List<Int>): List<Float> = id<List<Float>>\nf([3])[0] + 1.0",
+        "4.0",
+    );
+    value(
+        "fn id<T>(x: T): T { x }\nlet f: ({ n: Int }): { n: Float } = id<{ n: Float }>\nf({ n = 3 }).n + 1.0",
+        "4.0",
+    );
+    value(
+        "fn ignore<T>(_x: T): Float { 0.0 }\nlet f: (Int): Float = ignore<Float>\nf(10 ** 400)",
+        "0.0",
+    );
+}
+
+#[test]
+fn a_callback_keeps_the_input_type_of_its_actual_instance() {
+    value(
+        "fn shown<T>(x: T): Any { x }\nlet a: (Int): Any = shown<Float>\nlet b: (Int): Any = shown<Int>\n[a == b, a(3), b(3)]",
+        "[true, 3.0, 3]",
+    );
+    value(
+        "fn shown<T>(x: T): Any { x }\nfn make<T>(): (T): Any { shown<T> }\nlet a: (Float): Any = make<Any>()\nlet b: (Int): Any = a\nlet c: (Int): Any = make<Float>()\n[b(3), c(3)]",
+        "[3, 3.0]",
+    );
+    value(
+        "fn shown<T>(x: T): Any { x }\nfn make<T>(): (T): Any { shown<Any> }\nlet b: (Int): Any = make<Float>()\nb(3)",
+        "3",
+    );
+    value(
+        "fn shown<T>(x: T): Any { x }\nlet f: (Int): Any = shown<Float | Int>\nf(3)",
+        "3",
+    );
+}
+
+#[test]
+fn returning_a_callback_from_a_generic_function_preserves_its_instance() {
+    value(
+        "fn id<T>(x: T): T { x }\nfn make<T>(): { f: (T): T } { { f = id<T> } }\nlet g: { f: (Int): Float } = make<Float>()\ng.f(3) + 1.0",
+        "4.0",
+    );
+    value(
+        "fn id<T>(x: T): T { x }\nfn make<T>(_unused: T): (T): T { id<T> }\nlet f: (Int): Float = make(0.5)\nf(3) + 1.0",
+        "4.0",
+    );
+}
+
+#[test]
+fn callback_branches_keep_the_conversion_of_the_selected_function() {
+    let source = "fn id<T>(x: T): T { x }
+                  fn addOne(x: Int): Float { x + 1 }
+                  let f: (Int): Float = if true { id<Float> } else { addOne }
+                  f(3) + 1.0";
+    value(source, "4.0");
+    value(&source.replace("if true", "if false"), "5.0");
+    rejects(
+        "fn id<T>(x: T): T { x }\nlet f: (Int): Float = id<Float>\nf(10 ** 400)",
+        "too large to convert to a float",
+    );
+}
