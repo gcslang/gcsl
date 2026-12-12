@@ -195,24 +195,27 @@ impl Checker<'_> {
         let mut groups = Vec::new();
         if let Some((file, known, saved)) = previous
             && *file == self.file
+            && let Some(origins) = fields.origins()
         {
-            let facts = saved.iter().flat_map(|group| group.iter());
+            // Stop at the first missing or out-of-order origin. Matching
+            // the common prefix in order avoids a lookup for every name.
+            let facts = saved
+                .iter()
+                .flat_map(|group| group.iter())
+                .zip(origins.iter());
             let unchanged = known
                 .fields()
                 .iter()
                 .zip(fields.fields())
                 .zip(facts)
-                .take_while(|(((prior, before), (name, ty)), fact)| {
+                .take_while(|(((prior, before), (name, ty)), (fact, (origin, keys)))| {
                     name == prior
                         && *name == fact.name
+                        && name == origin
                         && fact.role == Role::Field
                         && !self.methods.contains_key(name)
                         && memo_key(before).is_some_and(|key| Some(key) == memo_key(ty))
-                        && fields
-                            .field_origins(name)
-                            .map(AsRef::as_ref)
-                            .unwrap_or_default()
-                            == fact.symbols
+                        && **keys == fact.symbols
                 })
                 .count();
             groups.extend_from_slice(&saved[..unchanged / GROUP]);

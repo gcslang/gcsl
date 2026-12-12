@@ -880,14 +880,26 @@ impl Checker<'_> {
         scope: usize,
         listed: &[(Arc<str>, Ty)],
     ) -> Option<crate::ty::Origins> {
-        self.recorder.as_ref()?;
+        let previous = self
+            .recorder
+            .as_ref()?
+            .last_this
+            .as_ref()
+            .and_then(|(_, object, _)| object.origins());
         let scope = self.scopes.scopes.get(scope)?;
         let spread_origins =
             |spread: &SpreadEntry, name: &str| spread.origins.as_ref()?.get(name).cloned();
         let mut origins: Vec<(Arc<str>, Arc<[crate::facts::SymbolKey]>)> = listed
             .iter()
-            .filter_map(|(name, _)| {
-                let field = scope.field(name).map(|at| &scope.fields[at]);
+            .enumerate()
+            .filter_map(|(i, (name, _))| {
+                // A receiver normally lists the visible fields in source
+                // order. Computed, hidden or invalid fields can shift them.
+                let field = scope
+                    .fields
+                    .get(i)
+                    .filter(|f| !f.hidden && f.key.is_none() && f.name == *name)
+                    .or_else(|| scope.field(name).map(|at| &scope.fields[at]));
                 let places = match field {
                     Some(FieldEntry {
                         spread: Some(spread),
@@ -895,7 +907,17 @@ impl Checker<'_> {
                     }) => spread_origins(&scope.spreads[*spread], name)?,
                     Some(FieldEntry {
                         binding: Some(id), ..
-                    }) => Arc::from([self.binding_key(*id)]),
+                    }) => {
+                        let key = self.binding_key(*id);
+                        // Adjacent receivers often share thousands of
+                        // declarations. The position is only a hint.
+                        match previous.and_then(|entries| entries.get(i)) {
+                            Some((_, saved)) if matches!(&**saved, [prior] if prior == &key) => {
+                                saved.clone()
+                            }
+                            _ => Arc::from([key]),
+                        }
+                    }
                     Some(_) => return None,
                     // A field a spread whose fields the checker cannot list
                     // is known to have.
