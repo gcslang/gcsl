@@ -371,8 +371,8 @@ fn each_file_of_the_prelude_has_the_names_its_text_declares_and_reads() {
     assert!(file("bytes.gcsl").declares_impl);
     // A file loaded by need names nothing public, and has no member the
     // language calls without its name being written: a member of a public
-    // trait of the prelude, other than the methods every iterable has,
-    // which are called by name.
+    // trait of the prelude, other than the convenience methods of
+    // Iterable and Stream, which are called by name.
     let file = FileId::from_index(0);
     let parse = PRELUDE_FILE.parse(file);
     let unnamed: BTreeSet<String> = parse
@@ -386,7 +386,7 @@ fn each_file_of_the_prelude_has_the_names_its_text_declares_and_reads() {
             decl.names()
                 .first()
                 .and_then(gcsl2_syntax::ast::Name::text)
-                .is_some_and(|name| name != "Iterable")
+                .is_some_and(|name| !matches!(name.as_str(), "Iterable" | "Stream"))
         })
         .flat_map(|decl| {
             decl.syntax()
@@ -396,7 +396,7 @@ fn each_file_of_the_prelude_has_the_names_its_text_declares_and_reads() {
                 .filter_map(|name| name.text())
                 .collect::<Vec<_>>()
         })
-        .chain(["iterate".to_owned()])
+        .chain(["iterate".to_owned(), "next".to_owned()])
         .collect();
     assert!(unnamed.contains("compare") && unnamed.contains("equalBy"));
     for prelude in PRELUDE_LIBRARY
@@ -438,6 +438,7 @@ fn what_the_prelude_reads_after_a_dot_needs_no_file_loaded_by_need() {
         ("iterable.gcsl", "without", "filter"),
         ("prelude.gcsl", "isBlank", "isEmpty"),
         ("prelude.gcsl", "padString", "len"),
+        ("prelude.gcsl", "take", "len"),
     ];
     known.extend([("prelude.gcsl", "compare", "len"); 6]);
     known.sort_unstable();
