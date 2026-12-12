@@ -55,6 +55,7 @@ use gcsl2_runtime::{FieldName, Int, KeyFilter, Mark, MarkId, Shape, Value};
 use gcsl2_syntax::name;
 
 mod display;
+mod impl_bounds;
 mod narrowing;
 mod parameter;
 mod union;
@@ -318,6 +319,16 @@ impl Head {
     /// type can be given there. Its bound is not followed, since it can
     /// name this trait, as `T: Add<T, T>` does, whose meaning this is.
     pub(crate) fn kept(&self, owner: &DeclId, args: &[Ty], variance: &[Variance]) -> Option<Ty> {
+        self.kept_in(owner, args, variance, &mut impl_bounds::Proof::default())
+    }
+
+    fn kept_in(
+        &self,
+        owner: &DeclId,
+        args: &[Ty],
+        variance: &[Variance],
+        proof: &mut impl_bounds::Proof,
+    ) -> Option<Ty> {
         let mut map = HashMap::new();
         for (pattern, arg) in self.args.iter().zip(args) {
             bind(pattern, arg, &self.vars, &mut map);
@@ -338,11 +349,20 @@ impl Head {
                 continue;
             }
             let bound = bound.substitute(&map);
-            // Avoid unfolding the very trait whose meaning this computes.
-            if bound.holds_var()
-                || crate::named::refers_to(&bound, owner, &mut Vec::new())
-                || ty.fits(&bound)
-            {
+            if bound.holds_var() {
+                continue;
+            }
+            let bound = if crate::named::refers_to(&bound, owner, &mut Vec::new()) {
+                // Check the other impls directly. Reading the payload of
+                // this application here would re-enter its OnceLock.
+                let Some(limit) = proof.receivers(var.id(), args, &bound) else {
+                    continue;
+                };
+                limit
+            } else {
+                bound
+            };
+            if ty.fits(&bound) {
                 continue;
             }
             // Keep a narrower bound, or the common alternatives of two

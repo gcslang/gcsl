@@ -456,6 +456,12 @@ An `impl` can use one parameter to bound another. For example, in
 `Duo<Int, Int>` and excludes `Duo<Int, String>`. The second type must fit
 inside `Int` whichever parameter the `impl` declares first.
 
+An `impl` can also depend on another implementation of the same trait.
+For example, `impl<T: Source<T>> Source<T> for Box<T>` gives
+`Box<Int>` a `Source<Int>` implementation only if `Int` itself implements
+`Source<Int>`. Implementing `Source<String>` for `Int` would not satisfy
+that bound.
+
 In a direct method call, GCSL 2 can infer an `impl`'s type parameters from
 the arguments you pass. In `[1, 2].add(["x", true])`, the first list
 gives `1 | 2` and the second gives `"x" | true`. The result has type

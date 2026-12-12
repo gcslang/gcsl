@@ -172,11 +172,22 @@ impl ImplInfo {
     /// parameter inside another one's bound. For `Duo<T, U>` with
     /// `U: T`, a concrete `Duo<Int, Int>` fits only after binding T.
     fn covers(&self, member: &Ty) -> bool {
-        if member.fits(&self.bounded) {
-            return true;
+        let covered = member.fits(&self.bounded);
+        if self.vars.is_empty() || (!covered && self.vars.len() == 1) || !self.bounded.holds_var() {
+            return covered;
         }
-        if self.vars.len() < 2 || !self.bounded.holds_var() {
-            return false;
+        // An open Source<T> can admit an Int implementing Source<String>.
+        // Verify the bound again once a concrete receiver fixes T.
+        // A trait input can instead be supplied at the call. Its
+        // argument isn't available in the receiver alone.
+        if covered
+            && (member.holds_var()
+                || self
+                    .vars
+                    .iter()
+                    .any(|var| !crate::infer::mentions(&self.ty, std::slice::from_ref(var))))
+        {
+            return true;
         }
         let args = type_args(self, member, self.span);
         self.vars

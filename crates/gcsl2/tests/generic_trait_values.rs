@@ -208,6 +208,45 @@ fn accepts(x: Any, t: Type) { x is t }
 }
 
 #[test]
+fn a_recursive_impl_bound_requires_the_right_concrete_argument() {
+    for (bound, result) in [
+        ("Source<T>", "this.value.first()"),
+        ("Alias<T>", "this.value"),
+    ] {
+        let source = format!(
+            r#"type Source<T> = trait {{ fn first(): T }}
+type Alias<T> = Source<T>
+type Box<T> = distinct {{ value: T }}
+impl<T: {bound}> Source<T> for Box<T> {{ fn first(): T {{ {result} }} }}
+"#
+        );
+        check(
+            &format!(
+                r#"{source}impl Source<Int> for Int {{ fn first(): Int {{ this }} }}
+let x: Source<Int> = Box<Int>{{ value = 1 }}
+[x.first() + 1, Box<Int>{{ value = 2 }}.first() + 1]"#
+            ),
+            "[2, 3]",
+        );
+        for base in [
+            "",
+            "impl Source<String> for Int { fn first(): String { \"bad\" } }",
+        ] {
+            for body in [
+                "let x: Source<Int> = Box<Int>{ value = 1 }\nx.first() + 1",
+                "Box<Int>{ value = 1 }.first() + 1",
+            ] {
+                let text = format!("{source}{base}\n{body}");
+                let mut sources = SourceMap::new();
+                let result = run(&mut sources, "test.gcsl", &text);
+                assert!(result.value.is_none(), "{text}");
+                assert!(result.diagnostics.iter().any(|d| d.is_error()), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
 fn an_equal_depth_bound_can_still_reach_a_different_impl() {
     check(
         r#"import "inspect"
@@ -234,9 +273,10 @@ type Source<T> = trait { fn first(): T }
 impl Source<List<Int>> for Int { fn first(): List<Int> { [this] } }
 type Duo<T, U> = distinct { left: T; right: U }
 impl<T: Source<List<T>>, U> Source<T> for Duo<T, U> { fn first(): T { this.left } }
-[inspect.implements(Duo<Int, Int>, Source<Int>),
+let yes: Source<Int> = Duo<Int, Int>{ left = 3; right = 1 }
+[yes.first(), inspect.implements(Duo<Int, Int>, Source<Int>),
  inspect.implements(Duo<String, Int>, Source<String>)]"#,
-        "[true, false]",
+        "[3, true, false]",
     );
 }
 
