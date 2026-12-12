@@ -187,9 +187,9 @@ impl Run {
                 continue;
             }
             // An already suspended value may still wait on the same
-            // unordered call, with nothing else to discover. No new
+            // pending call, with nothing else to discover. No new
             // strand is needed just to repeat that demand.
-            if let Some(demand) = wanted.waiting() {
+            if let Some(demand) = wanted.waiting(&self.line, self.graph.entry_line()) {
                 demands.add(demand.call, || demand);
                 continue;
             }

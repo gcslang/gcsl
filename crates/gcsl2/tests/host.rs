@@ -921,6 +921,56 @@ fn a_deferred_host_follows_the_line_across_a_failed_step_and_recovery() {
 }
 
 #[test]
+fn repeated_ordered_waits_keep_the_trace_and_wake_on_an_earlier_failure() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let writes = "write(); ".repeat(64);
+    let text =
+        format!("extern fn write() -> {{}} throws Error::Message\ntry {{ {writes}1 }} catch 2");
+    let p = program(Program::load_text(load(bindings), "input.gcsls", &text));
+    let mut first = p.test_request(Want::Look(p.root()));
+    let mut calls = waiting(&mut first);
+    assert_eq!(calls.len(), 64);
+    calls.sort_by_key(|d| d.deferred_call().unwrap().order().unwrap().number);
+    let mut second = p.test_request(Want::Look(p.root()));
+    for mut again in [waiting(&mut first), waiting(&mut second)] {
+        again.sort_by_key(|d| d.deferred_call().unwrap().order().unwrap().number);
+        assert_eq!(again.len(), calls.len());
+        for (old, new) in calls.iter().zip(again) {
+            assert_eq!(
+                (old.call, old.place, &old.chain),
+                (new.call, new.place, &new.chain)
+            );
+        }
+    }
+
+    // The host reports a failure before giving the earlier answers.
+    // Demand the file again while its first 32 steps are still pending.
+    let (wake, woken) = mpsc::channel();
+    let failed = calls[32].take_fulfil().unwrap();
+    let error = message_error(&p);
+    let answer = std::thread::spawn(move || failed.error(error));
+    calls[32].on_settled(move || wake.send(()).unwrap());
+    answer.join().unwrap();
+    woken.try_recv().unwrap();
+    let waiting = waiting(&mut second);
+    let skipped: Vec<_> = calls[33..].iter().map(|d| d.call).collect();
+    assert_eq!(second.overtaken(), skipped);
+    for earlier in &calls[..32] {
+        assert!(waiting.iter().any(|d| d.call == earlier.call));
+        earlier
+            .take_fulfil()
+            .unwrap()
+            .value(Value::object([] as [(&str, Value); 0]));
+    }
+    // No answer for any skipped call is needed, even by the other request.
+    assert_eq!(integer(&finished(&mut first).unwrap()), 2);
+    assert_eq!(integer(&finished(&mut second).unwrap()), 2);
+    assert!(first.overtaken().is_empty());
+    assert!(second.overtaken().is_empty());
+}
+
+#[test]
 fn repeated_waits_for_shared_calls_preserve_order_and_the_first_trace() {
     let pending = Arc::new(Mutex::new(Vec::new()));
     let later = pending.clone();
@@ -1651,6 +1701,10 @@ fn earlier_host_cases_agree_across_eight_request_threads() {
         (
             stringify!(a_deferred_host_follows_the_line_across_a_failed_step_and_recovery),
             a_deferred_host_follows_the_line_across_a_failed_step_and_recovery,
+        ),
+        (
+            stringify!(repeated_ordered_waits_keep_the_trace_and_wake_on_an_earlier_failure),
+            repeated_ordered_waits_keep_the_trace_and_wake_on_an_earlier_failure,
         ),
         (
             stringify!(repeated_waits_for_shared_calls_preserve_order_and_the_first_trace),

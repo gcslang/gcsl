@@ -4940,10 +4940,10 @@ fn follow_wait(
 }
 
 impl Needed {
-    /// If a helper strand would only report one unordered call, report
-    /// it directly. Ordered calls can be overtaken and an awaiter or a
-    /// further need may reveal other calls, so leave those to the machine.
-    pub(crate) fn waiting(&self) -> Option<RawDemand> {
+    /// If a helper strand would only report one pending call, report it
+    /// directly. An awaiter or a further need may reveal other calls, so
+    /// leave those to the machine.
+    pub(crate) fn waiting(&self, line: &Line, entry: &Line) -> Option<RawDemand> {
         let mut steps = Vec::new();
         let (call, settle, place, ordered) =
             follow_wait(Wait::Value(self.lazy.clone()), |_, work| {
@@ -4957,7 +4957,9 @@ impl Needed {
                 }
                 true
             })?;
-        if ordered {
+        // As in Machine::force_at, work overtaken by an earlier failure
+        // must be taken up again. The host may never answer that call.
+        if ordered && (line.overtook(call) || entry.overtook(call)) {
             return None;
         }
         let steps = steps
