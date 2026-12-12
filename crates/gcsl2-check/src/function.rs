@@ -58,7 +58,7 @@ mod inspect;
 pub(crate) use arguments::{ArgumentTarget, Matched};
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gcsl2_diagnostics::{Diagnostic, Span, TextRange};
 use gcsl2_runtime::ir::{BodyId, ExitKind, ListNode, ListSource, NodeKind};
@@ -84,6 +84,12 @@ pub(crate) const MAX_NESTED_DEFINITIONS: usize = 64;
 /// Identifies a definition.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct DefId(pub(crate) usize);
+
+/// Each computation records completion facts independently, but a
+/// bundled method's written type belongs to the declared program. Only
+/// its specialization depends on the receiver at a particular use.
+pub(crate) type CompletionMethods = OnceLock<HashMap<DefId, MethodType>>;
+pub(crate) type MethodType = OnceLock<Arc<FnTy>>;
 
 /// A top-level definition used while computing another answer.
 #[derive(Clone, Copy)]
@@ -1654,6 +1660,26 @@ impl Checker<'_> {
         self.ensure_checked(id, Some(span)).map(|(_, ty)| ty)
     }
 
+    fn completion_method(&self, id: DefId) -> Option<&MethodType> {
+        let program = self._declared.as_ref()?;
+        let methods = program.completion_methods.get_or_init(|| {
+            if !self.bundled_prelude(program.file) {
+                return HashMap::new();
+            }
+            program
+                .defs
+                .iter()
+                .enumerate()
+                .filter(|(_, def)| {
+                    def.owner.is_some()
+                        && (def.file == program.file || program.modules.is_prelude_file(def.file))
+                })
+                .map(|(index, _)| (DefId(index), MethodType::new()))
+                .collect()
+        });
+        methods.get(&id)
+    }
+
     /// Reads a bundled method's written signature for completion without
     /// checking its body or evaluating any defaults: a method of one of the
     /// prelude's `impl`s, or a default method of one of its traits.
@@ -1670,6 +1696,10 @@ impl Checker<'_> {
         if !bundled {
             return None;
         }
+        if let Some(signature) = self.completion_method(id).and_then(MethodType::get) {
+            return Some(signature.clone());
+        }
+        let before = self.diagnostics.len();
         let scope = def.scope;
         let file = def.file;
         let syntax = self.def_syntax(id);
@@ -1686,7 +1716,15 @@ impl Checker<'_> {
         self.unit_stack = units;
         self.scopes.scopes.extend(scopes);
         self.switch_file(file);
-        signature.map(Arc::new)
+        let signature = Arc::new(signature?);
+        // Compute outside the cell. A worker never waits on another
+        // checker and an unsuccessful read leaves no shared result.
+        if self.diagnostics.len() == before
+            && let Some(cache) = self.completion_method(id)
+        {
+            return Some(cache.get_or_init(|| signature).clone());
+        }
+        Some(signature)
     }
 
     /// A reference, at `span`, to method `id`: a new function value, bound

@@ -611,27 +611,29 @@ impl Checker<'_> {
         let Some(function) = function else {
             return (None, None);
         };
-        let syntax = self.def_syntax(def);
-        let defaults: Vec<_> = receiver
-            .map(|_| None)
-            .into_iter()
-            .chain(
-                syntax
-                    .params()
-                    .iter()
-                    .flat_map(|list| list.params())
-                    .map(|param| {
-                        param
-                            .default()
-                            .map(|default| default.syntax().text().to_string().into())
-                    }),
-            )
-            .collect();
+        let defaults = function.params.iter().any(|param| param.default).then(|| {
+            let syntax = self.def_syntax(def);
+            receiver
+                .map(|_| None)
+                .into_iter()
+                .chain(
+                    syntax
+                        .params()
+                        .iter()
+                        .flat_map(|list| list.params())
+                        .map(|param| {
+                            param
+                                .default()
+                                .map(|default| default.syntax().text().to_string().into())
+                        }),
+                )
+                .collect()
+        });
         let function = match receiver {
             Some(receiver) => crate::traits::with_receiver(&function, receiver),
             None => function,
         };
-        let signature = texts.signature(&function, Some(&defaults));
+        let signature = texts.signature(&function, defaults.as_ref());
         (
             Some(texts.text(&Ty::Function(function))),
             Some(Box::new(signature)),

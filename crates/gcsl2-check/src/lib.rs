@@ -650,6 +650,8 @@ pub struct Declared {
     units: Arc<Vec<module::UnitState>>,
     /// Dependencies of individual statements, only for cyclic units.
     split: module::SplitIndex,
+    /// Unsubstituted signatures used to complete bundled methods.
+    completion_methods: function::CompletionMethods,
     imported: Arc<std::collections::BTreeMap<BindingId, module::Imported>>,
     unit_imports: layered::Fixed<HashMap<Span, Vec<BindingId>>>,
     type_units: layered::Fixed<HashMap<ty::DeclId, UnitId>>,
@@ -2517,6 +2519,7 @@ impl Checker<'_> {
             modules: self.modules,
             units: self.units.into_shared(),
             split: module::SplitIndex::default(),
+            completion_methods: function::CompletionMethods::default(),
             imported: self.imported.into_shared(),
             unit_imports: self.unit_imports,
             type_units: self.type_units,
@@ -3316,11 +3319,15 @@ impl Checker<'_> {
     /// range means `rangeNext`. A custom prelude can supply a different
     /// helper or declare another iterator implementation in a second file.
     fn bundled_iterator_pull(&self, def: function::DefId, file: FileId) -> bool {
-        self.prelude.pull_next == Some(def)
-            && self
-                .files
-                .get(&file)
-                .is_some_and(|parse| PRELUDE_FILE.owns(parse))
+        self.prelude.pull_next == Some(def) && self.bundled_prelude(file)
+    }
+
+    /// The language file and all loaded prelude additions come from
+    /// the bundled sources. A host can replace any of them.
+    fn bundled_prelude(&self, file: FileId) -> bool {
+        self.files
+            .get(&file)
+            .is_some_and(|parse| PRELUDE_FILE.owns(parse))
             && self.modules.prelude().is_none_or(|unit| {
                 self.modules.unit(unit).files.iter().all(|part| {
                     if part.file == file {

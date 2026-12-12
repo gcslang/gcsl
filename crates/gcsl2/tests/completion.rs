@@ -1316,6 +1316,29 @@ fn iterable_methods_offer_signatures_and_documentation() {
 }
 
 #[test]
+fn bundled_methods_specialize_separately_for_each_completion_receiver() {
+    let text = "fn ints(xs: List<Int>) { xs.‸first() }
+fn strings(ys: List<String>) { ys.first() }
+fn flags(zs: List<Bool>) { zs.first() }";
+    let clean = text.replace(HERE, "");
+    let threads = Threads(AtomicUsize::new(0));
+    for jobs in [&Sequential as &dyn Jobs, &threads] {
+        let mut asked = ask_with(&[(MOD, text)], jobs);
+        for (receiver, element) in [("xs.", "Int"), ("ys.", "String"), ("zs.", "Bool")] {
+            asked.offset =
+                TextSize::try_from(clean.find(receiver).unwrap() + receiver.len()).unwrap();
+            let methods = asked.completions();
+            let first = named(&methods, "first").signature.as_ref().unwrap();
+            assert_eq!(first.params[0].default.as_deref(), Some("none"));
+            let take = named(&methods, "takeWhile").signature.as_ref().unwrap();
+            assert_eq!(&*take.result.full, format!("List<{element}>"));
+            assert!(take.params[0].ty.full.contains(element));
+        }
+    }
+    assert!(threads.0.load(Ordering::Relaxed) > 0);
+}
+
+#[test]
 fn range_methods_offer_signatures_and_documentation() {
     let methods = one("value = (1..3).‸").completions();
     for (name, result) in [("start", "Int"), ("end", "Int"), ("includesEnd", "Bool")] {
