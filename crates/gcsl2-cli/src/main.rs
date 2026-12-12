@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use gcsl2::diagnostics::{Color, render};
+use gcsl2::diagnostics::{Color, display};
 use gcsl2::{
     Bindings, Diagnostic, DirEntry, Files, FromGcsl, Load, MemoryHost, Options, Program,
     Sequential, SourceMap, Stop, Target, Value, Want, check_file, check_module, classify,
@@ -122,7 +122,7 @@ fn main() -> ExitCode {
                     }
                 }
             };
-            eprint!("{}", render(&loaded.diagnostics, &loaded.sources, color));
+            eprint!("{}", display(&loaded.diagnostics, &loaded.sources, color));
             let Some(program) = loaded.program else {
                 return ExitCode::FAILURE;
             };
@@ -138,8 +138,8 @@ fn main() -> ExitCode {
                 Stop::Finished(Err(failure)) => {
                     eprint!(
                         "{}",
-                        render(
-                            &[Arc::unwrap_or_clone(failure.diagnostic)],
+                        display(
+                            std::slice::from_ref(&failure.diagnostic),
                             &loaded.sources,
                             color
                         )
@@ -185,7 +185,7 @@ fn check(path: &Path, color: Color) -> ExitCode {
     });
     match checked {
         Ok(diagnostics) => {
-            eprint!("{}", render(&diagnostics, &sources, color));
+            eprint!("{}", display(&diagnostics, &sources, color));
             if diagnostics.iter().any(Diagnostic::is_error) {
                 ExitCode::FAILURE
             } else {

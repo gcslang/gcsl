@@ -1,6 +1,7 @@
 //! Showing diagnostics in a terminal.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::ops::Range;
 
 use annotate_snippets::renderer::DecorStyle;
@@ -18,13 +19,24 @@ pub enum Color {
 }
 
 /// Renders `diagnostics` as text for a terminal, each followed by a blank
-/// line.
+/// line. Use [`display()`] to write them without collecting the full text.
 pub fn render(diagnostics: &[Diagnostic], sources: &SourceMap, color: Color) -> String {
-    let mut snippets = Snippets {
-        sources,
-        lines: HashMap::new(),
-    };
-    snippets.render(diagnostics, color)
+    display(diagnostics, sources, color).to_string()
+}
+
+/// Formats the same terminal text as [`render()`], one diagnostic at a time.
+pub fn display<'a>(
+    diagnostics: &'a [Diagnostic],
+    sources: &'a SourceMap,
+    color: Color,
+) -> impl fmt::Display + 'a {
+    fmt::from_fn(move |out| {
+        let mut snippets = Snippets {
+            sources,
+            lines: HashMap::new(),
+        };
+        snippets.render(diagnostics, color, out)
+    })
 }
 
 /// The snippet renderer builds a source map for each snippet it receives.
@@ -81,14 +93,18 @@ impl<'a> Snippets<'a> {
         }
     }
 
-    fn render(&mut self, diagnostics: &'a [Diagnostic], color: Color) -> String {
+    fn render(
+        &mut self,
+        diagnostics: &'a [Diagnostic],
+        color: Color,
+        out: &mut impl fmt::Write,
+    ) -> fmt::Result {
         let renderer = match color {
             Color::Never => Renderer::plain(),
             Color::Always => Renderer::styled(),
         }
         .decor_style(DecorStyle::Unicode);
 
-        let mut out = String::new();
         for diagnostic in diagnostics {
             let mut report = vec![self.group(diagnostic)];
             report.extend(
@@ -104,10 +120,10 @@ impl<'a> Snippets<'a> {
                     .iter()
                     .map(|suggestion| self.suggested(suggestion)),
             );
-            out.push_str(&renderer.render(&report));
-            out.push_str("\n\n");
+            out.write_str(&renderer.render(&report))?;
+            out.write_str("\n\n")?;
         }
-        out
+        Ok(())
     }
 
     /// A suggestion, shown as the source with its edits made.
@@ -248,8 +264,50 @@ mod tests {
                     sources: &sources,
                     lines: HashMap::from([(file, vec![0]), (other, vec![0])]),
                 };
-                assert_eq!(render(&cases, &sources, color), full.render(&cases, color));
+                let mut expected = String::new();
+                full.render(&cases, color, &mut expected).unwrap();
+                assert_eq!(render(&cases, &sources, color), expected);
             }
+        }
+    }
+
+    #[test]
+    fn display_writes_individual_diagnostics_and_propagates_write_errors() {
+        use std::fmt::Write;
+
+        struct Limited {
+            text: String,
+            limit: usize,
+        }
+        impl Write for Limited {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                if self.text.len() + text.len() > self.limit {
+                    return Err(fmt::Error);
+                }
+                self.text.push_str(text);
+                Ok(())
+            }
+        }
+
+        let mut sources = SourceMap::new();
+        let file = sources.add("example", "café\r\nx");
+        let cases = [
+            Diagnostic::warning("first", span(file, 3, 5)),
+            Diagnostic::error("second", span(file, 7, 8)),
+        ];
+        for color in [Color::Never, Color::Always] {
+            let first = render(&cases[..1], &sources, color);
+            let mut out = Limited {
+                text: String::new(),
+                limit: first.len(),
+            };
+            let report = display(&cases, &sources, color);
+            assert!(write!(out, "{report}").is_err());
+            assert_eq!(out.text, first);
+            assert_eq!(
+                report.to_string(),
+                first + &render(&cases[1..], &sources, color)
+            );
         }
     }
 

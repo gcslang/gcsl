@@ -11,7 +11,7 @@ mod render;
 
 use std::sync::Arc;
 
-pub use render::{Color, render};
+pub use render::{Color, display, render};
 pub use text_size::{TextRange, TextSize};
 
 /// Identifies a file in a [`SourceMap`]. Files are ordered as they were
