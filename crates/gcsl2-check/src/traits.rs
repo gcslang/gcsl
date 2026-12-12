@@ -5873,10 +5873,15 @@ fn members_overlap(a: &Ty, b: &Ty, assumed: &mut Overlap) -> bool {
         // A marked value shares values only with a type it fits, or that
         // fits it.
         (Ty::Named(named), _) | (_, Ty::Named(named)) if !named.def.is_alias() => false,
-        (Ty::Object(a), Ty::Object(b)) => a.fields().iter().all(|(name, a_ty)| {
-            b.lookup(name)
-                .is_none_or(|b_ty| assumed.fields(a_ty, &b_ty))
-        }),
+        (Ty::Object(a), Ty::Object(b)) => {
+            a.fields().iter().all(|(name, a_ty)| {
+                b.lookup(name)
+                    .is_none_or(|b_ty| assumed.fields(a_ty, &b_ty))
+            }) && a.keyed_fields().iter().all(|(key, a_ty)| {
+                b.keyed_field(key)
+                    .is_none_or(|b_ty| assumed.fields(a_ty, b_ty))
+            })
+        }
         (Ty::List(_) | Ty::Tuple(_), Ty::List(_) | Ty::Tuple(_)) => match (a, b) {
             (Ty::Tuple(a), Ty::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| assumed.fields(a, b))

@@ -213,6 +213,11 @@ impl { width: Float; height: Float } {
 { width = 2.0; height = 3.0; name = "panel" }.area()    # 6.0
 ```
 
+The field can also have a literal key. Two implementations of the same
+trait can apply to `{ [1]: Int }` and `{ [1]: String }` because the value at
+key `1` cannot be both. Changing the second key to `2` would let an object
+such as `{ [1] = 3; [2] = "ok" }` match both implementations.
+
 How the type is spelled doesn't matter. An alias names the same values as
 its type, so an `impl` for an alias of `String` gives every string its
 methods. To give methods to some strings only, make the type

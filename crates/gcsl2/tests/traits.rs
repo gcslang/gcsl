@@ -1343,6 +1343,59 @@ fn an_ordinary_impl_wins_over_a_default_one() {
 }
 
 #[test]
+fn impls_can_differ_on_a_required_literal_key() {
+    let source = r#"type Describe = trait { fn describe(): String }
+impl Describe for { [1]: Int } { fn describe(): String { "int" } }
+impl Describe for { [1]: String } { fn describe(): String { "string" } }
+fn describe(x: Describe) { x.describe() }
+let a = { [1] = 1; more = abort "unused" }
+let b = { [1] = "hi"; more = abort "unused" }
+[a.describe(), b.describe(), describe(a), describe(b)]"#;
+    for key in ["tag", "[1]", "[true]", "[none]"] {
+        let text = source.replace("[1]", key);
+        for program in [
+            &text,
+            &text.replace("impl Describe", "default impl Describe"),
+        ] {
+            assert_eq!(value(program), r#"["int", "string", "int", "string"]"#);
+        }
+    }
+    // Both keys must match for these two receivers. The first agrees.
+    let paired = r#"type Describe = trait { fn describe(): String }
+impl Describe for { [1]: Int; [2]: Int } { fn describe(): String { "int" } }
+impl Describe for { [1]: Int; [2]: String } { fn describe(): String { "string" } }
+fn describe(x: Describe) { x.describe() }
+[describe({ [1] = 3; [2] = 4 }), describe({ [1] = 3; [2] = "x" })]"#;
+    assert_eq!(value(paired), r#"["int", "string"]"#);
+    let fallback = r#"type Describe = trait { fn describe(): String }
+default impl Describe for Any { fn describe(): String { "other" } }
+impl Describe for { [1]: Int } { fn describe(): String { "int" } }
+impl Describe for { [1]: Float } { fn describe(): String { "float" } }
+fn describe(x: Describe) { x.describe() }
+[describe({ [1] = 1 }), describe({ [1] = 1.0; spare = abort "unused" }), describe({ [1] = "x" }), describe({ [2] = 1 })]"#;
+    assert_eq!(value(fallback), r#"["int", "float", "other", "other"]"#);
+    let used = r#"type Describe = trait { fn describe(): String }
+impl Describe for { [1]: Int } { fn describe(): String { "int" } }
+impl Describe for { [1]: String } { fn describe(): String { "string" } }
+fn describe(x: Describe) { x.describe() }
+describe({ [1] = abort "used" })"#;
+    assert!(failure(used).contains("error: used"));
+
+    for other in ["[2]: String", "[1]: Int | String", "[1]: 1"] {
+        let message = failure(&format!(
+            "type D = trait {{ fn d(): Int }}
+impl D for {{ [1]: Int }} {{ fn d(): Int {{ 1 }} }}
+impl D for {{ {other} }} {{ fn d(): Int {{ 2 }} }}
+1"
+        ));
+        assert!(
+            message.contains("apply to some of the same values"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn recursive_impl_receivers_and_inputs_still_compare_their_other_fields() {
     let declarations = "type A = { next: A?; tag: Int }
 type B = { next: B?; tag: String }";
