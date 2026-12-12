@@ -212,6 +212,13 @@ to its parameter's type, as a call written in GCSL converts it: an `Int`
 given for a `Float` becomes a `Float`, and an object loses the fields its
 parameter doesn't have.
 
+Use a raw `Value` for fully computed data. The receiving program checks
+object keys as well as fields, including the types of any marked values.
+An object that declares a test or another definition of a kind carries
+executable code even if all its visible fields are data. Keep its
+original handle and pass it within the same program. An operation can
+return that handle with `Answer::Handle` or `Fulfil::handle`.
+
 After inspecting the callable, use `Callable::is_pure` to ask whether
 the checker can guarantee that calling it needs no host. A callable
 that invokes an unspecified callable argument needs that argument's

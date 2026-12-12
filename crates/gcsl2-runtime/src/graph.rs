@@ -331,49 +331,54 @@ impl Graph {
         eval::computed_fits(self.program(), value, ty)
     }
 
+    /// Check the raw host boundary in one traversal. Only inspect a
+    /// marked payload's type after validating the data it holds.
+    pub fn accepts_host_value(
+        &self,
+        value: &Value,
+        extern_type: impl Fn(&crate::host::ExternValue) -> bool,
+    ) -> bool {
+        let mut marks = Vec::new();
+        value.check_host_parts(extern_type, |mark| marks.push(mark))
+            && marks.into_iter().all(|mark| self.mark_fits(mark))
+    }
+
     /// Whether each marked value in `value`, fully computed, which a host
     /// gives, carries a mark this program declares, with a payload of the
     /// type declared for it. Code relies on a mark's payload having its
     /// type, and a mark from another program, or one made by hand, can
     /// carry another.
     pub fn marks_fit(&self, value: &Value) -> bool {
+        value.all_computed_parts(
+            |_| true,
+            |value| match value {
+                Value::Marked(marked) => self.mark_fits(marked),
+                _ => true,
+            },
+        )
+    }
+
+    fn mark_fits(&self, marked: &crate::value::Marked) -> bool {
         use crate::types::TypeDefKind;
         use crate::value::MarkId;
 
-        let mut values = vec![value];
-        while let Some(value) = values.pop() {
-            match value {
-                Value::Marked(marked) => {
-                    let id = &marked.mark.id;
-                    let declared = self.program.type_defs().iter().find(|def| {
-                        matches!(&def.kind,
-                            TypeDefKind::Distinct(mark) | TypeDefKind::Member { mark, .. }
-                            if mark == id)
-                    });
-                    let fits = match (declared, id) {
-                        (Some(def), _) => self.check_value(marked.value.clone(), def.target.clone()),
-                        // A member made by constructing it, with no
-                        // declaration: of an enum this program declares.
-                        (None, MarkId::Member { family, .. }) => {
-                            self.program.type_defs().iter().any(|def| {
-                                matches!(def.kind, TypeDefKind::Enum(declared) if declared == *family)
-                            })
-                        }
-                        (None, MarkId::Distinct(_)) => false,
-                    };
-                    if !fits {
-                        return false;
-                    }
-                    values.push(&marked.value);
-                }
-                Value::Object(object) => {
-                    values.extend(object.fields().iter().filter_map(Lazy::computed));
-                }
-                Value::List(list) => values.extend(list.parts().filter_map(Lazy::computed)),
-                _ => {}
+        let id = &marked.mark.id;
+        let declared = self.program.type_defs().iter().find(|def| {
+            matches!(&def.kind,
+                TypeDefKind::Distinct(mark) | TypeDefKind::Member { mark, .. }
+                if mark == id)
+        });
+        match (declared, id) {
+            (Some(def), _) => self.check_value(marked.value.clone(), def.target.clone()),
+            // A member made by constructing it, with no declaration:
+            // of an enum this program declares.
+            (None, MarkId::Member { family, .. }) => {
+                self.program.type_defs().iter().any(
+                    |def| matches!(def.kind, TypeDefKind::Enum(declared) if declared == *family),
+                )
             }
+            (None, MarkId::Distinct(_)) => false,
         }
-        true
     }
 
     pub(crate) fn retain_value(&self, value: Lazy) -> Arc<RetainedAnswer> {

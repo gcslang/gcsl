@@ -236,29 +236,87 @@ impl Value {
     /// Whether a raw value can cross from a host into a graph. Executable
     /// values and lazy parts travel as graph-owned handles instead.
     pub fn is_host_value(&self, extern_type: impl Fn(&ExternValue) -> bool) -> bool {
-        let mut values = vec![self];
-        while let Some(value) = values.pop() {
-            let parts: Box<dyn Iterator<Item = &Lazy>> = match value {
-                Self::Function(_) | Self::Type(_) => return false,
-                Self::Extern(value) if !extern_type(value) => return false,
-                Self::Marked(marked) => {
-                    if marked.thrown.is_some() {
-                        return false;
-                    }
-                    values.push(&marked.value);
+        self.check_host_parts(extern_type, |_| {})
+    }
+
+    /// Record the marks for checking against a program once the whole
+    /// value is known to contain only computed, portable data.
+    pub(crate) fn check_host_parts<'a>(
+        &'a self,
+        extern_type: impl Fn(&ExternValue) -> bool,
+        mut mark: impl FnMut(&'a Marked),
+    ) -> bool {
+        self.all_computed_parts(extern_type, |value| match value {
+            Self::Function(_) | Self::Type(_) => false,
+            // Definitions are hidden from field iteration, but still
+            // hold callables of the graph that made the object.
+            Self::Object(object) => object.definitions().is_empty(),
+            Self::Marked(marked) if marked.thrown.is_some() => false,
+            Self::Marked(marked) => {
+                mark(marked);
+                true
+            }
+            _ => true,
+        })
+    }
+
+    /// A complete value includes an object's keys and a list's rest.
+    /// Keep shared containers alive through `self` so their addresses
+    /// identify them for this walk. Small values need no visited set.
+    pub(crate) fn all_computed_parts<'a>(
+        &'a self,
+        extern_type: impl Fn(&ExternValue) -> bool,
+        mut accepts: impl FnMut(&'a Value) -> bool,
+    ) -> bool {
+        let mut first = Some(self);
+        let mut pending = Vec::new();
+        let mut remaining = 16;
+        let mut seen = None;
+        while let Some(value) = first.take().or_else(|| pending.pop()) {
+            let container = match value {
+                Self::List(list) => Some(Arc::as_ptr(&list.0).cast::<()>()),
+                Self::Object(object) => Some(Arc::as_ptr(&object.0).cast()),
+                Self::Marked(marked) => Some(Arc::as_ptr(marked).cast()),
+                _ => None,
+            };
+            if let Some(key) = container {
+                if remaining > 0 {
+                    remaining -= 1;
+                } else if !seen
+                    .get_or_insert_with(std::collections::HashSet::new)
+                    .insert(key)
+                {
                     continue;
                 }
-                Self::Object(object) => Box::new(object.fields().iter()),
-                // A rest is a part: computed, it is a list of the rest of
-                // the items.
-                Self::List(list) => Box::new(list.parts()),
+            }
+            if !accepts(value) {
+                return false;
+            }
+            let (parts, rest) = match value {
+                Self::Extern(host) if !extern_type(host) => return false,
+                Self::Marked(marked) => {
+                    pending.extend(marked.projection.get());
+                    pending.push(&marked.value);
+                    continue;
+                }
+                Self::Object(object) => {
+                    for field in object.shape().fields() {
+                        match &field.key {
+                            Key::Extern(host) if !extern_type(host) => return false,
+                            Key::Value { value, .. } => pending.push(value),
+                            _ => {}
+                        }
+                    }
+                    (object.fields(), None)
+                }
+                Self::List(list) => (list.known(), list.rest()),
                 _ => continue,
             };
-            for part in parts {
+            for part in parts.iter().chain(rest) {
                 let Some(part) = part.computed() else {
                     return false;
                 };
-                values.push(part);
+                pending.push(part);
             }
         }
         true

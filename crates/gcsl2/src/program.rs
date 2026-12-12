@@ -451,10 +451,10 @@ impl Program {
     }
 
     pub(crate) fn accepts_raw(&self, value: &Value) -> bool {
-        value.is_host_value(|value| {
+        self.0.graph.accepts_host_value(value, |value| {
             let data: &dyn std::any::Any = value.data().as_ref();
             self.0.extern_types.get(value.mark().id()) == Some(&data.type_id())
-        }) && self.0.graph.marks_fit(value)
+        })
     }
 
     /// The type declared for values that carry `mark`: by the mark itself,

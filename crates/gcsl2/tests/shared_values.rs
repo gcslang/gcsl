@@ -1,9 +1,10 @@
-//! Completing a shared container can skip only successful traversals.
+//! Completion and host validation of shared containers.
 
 use std::sync::Arc;
 
 use gcsl2::{
-    Bindings, Int, Load, MemoryHost, Options, Program, Sequential, Stop, Value, View, Want,
+    Bindings, FromGcsl, Int, Key, Load, MakeError, MemoryHost, Options, Program, Sequential, Stop,
+    Value, View, Want,
 };
 
 fn program(text: &str, bindings: Bindings) -> Program {
@@ -66,7 +67,75 @@ fn abandoning_a_request_does_not_complete_a_shared_container() {
         let Stop::Finished(Ok(handle)) = result else {
             panic!("all parts should now be available")
         };
-        let value = <Value as gcsl2::FromGcsl>::from_gcsl(&handle).unwrap();
+        let value = Value::from_gcsl(&handle).unwrap();
         assert_eq!(value.to_string(), "[{ list = [[7]] }, { list = [[7]] }]");
     }
+}
+
+fn raw(text: &str) -> Value {
+    let origin = program(text, Bindings::nothing());
+    let Stop::Finished(Ok(root)) = origin.request(Want::Complete(origin.root())).run() else {
+        panic!("expected to read a value")
+    };
+    Value::from_gcsl(&root).unwrap()
+}
+
+#[test]
+fn raw_objects_with_hidden_definitions_need_a_handle() {
+    let destination = program("1", Bindings::nothing());
+    let suite = raw(
+        "defkind test<R>(_name: String, body: () -> R) -> R { body() }\nlet suite = { test boots() { 1 }; size = 2 }\nsuite",
+    );
+    assert_eq!(suite.to_string(), "{ size = 2 }");
+    for value in [
+        suite.clone(),
+        Value::list([suite.clone()]),
+        Value::object([(Key::from_value(suite), Value::None)]),
+    ] {
+        assert!(matches!(
+            destination.handle(value),
+            Err(MakeError::ForeignValue)
+        ));
+    }
+    assert!(destination.handle(raw("{ size = 2 }")).is_ok());
+}
+
+#[test]
+fn raw_object_keys_obey_the_same_mark_rules_as_fields() {
+    let destination = program("1", Bindings::nothing());
+    let foreign = raw("type Port = distinct Int\nPort{ 20 }");
+    let keyed = |key| Value::object([(Key::from_value(key), Value::None)]);
+    assert!(matches!(
+        destination.handle(keyed(foreign)),
+        Err(MakeError::ForeignValue)
+    ));
+    assert!(destination.handle(keyed(Value::from(20_i64))).is_ok());
+}
+
+#[test]
+fn a_deferred_answer_checks_the_keys_of_nested_objects() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let destination = program("extern fn read(): Any\nread()", bindings);
+    let foreign = raw("type Port = distinct Int\nPort{ 20 }");
+    let mut request = destination.request(Want::Complete(destination.root()));
+    let Stop::Waiting(calls) = request.run() else {
+        panic!("the deferred call should wait")
+    };
+    let object = Value::object([(Key::from_value(foreign), Value::None)]);
+    calls[0].take_fulfil().unwrap().value(Value::list([object]));
+    let Stop::Finished(Err(failure)) = request.run() else {
+        panic!("a raw answer cannot carry an undeclared mark")
+    };
+    assert!(failure.diagnostic.message.contains("another program"));
+}
+
+#[test]
+fn a_host_can_submit_a_large_shared_graph_as_plain_data() {
+    let destination = program("1", Bindings::nothing());
+    let mut data = Value::from(7_i64);
+    for _ in 0..64 {
+        data = Value::list([data.clone(), data]);
+    }
+    assert!(destination.handle(data).is_ok());
 }
