@@ -1,0 +1,105 @@
+# Both measurements use whole nanoseconds. Only now and sleep need a host.
+type Duration = distinct { nanoseconds: Int }
+type Instant = distinct { nanoseconds: Int }
+
+let extern "builtin" fn scaleNanos(nanos: Int, factor: Int | Float, divide: Bool): Int
+let extern "builtin" fn parseDuration(text: String): Int?
+let extern "builtin" fn showDuration(nanos: Int): String
+
+impl Duration {
+    static fn milliseconds(n: Int | Float): Duration {
+        Duration{ nanoseconds = scaleNanos(1000000, n, false) }
+    }
+
+    static fn seconds(n: Int | Float): Duration {
+        Duration{ nanoseconds = scaleNanos(1000000000, n, false) }
+    }
+
+    static fn minutes(n: Int | Float): Duration {
+        Duration{ nanoseconds = scaleNanos(60000000000, n, false) }
+    }
+
+    static fn hours(n: Int | Float): Duration {
+        Duration{ nanoseconds = scaleNanos(3600000000000, n, false) }
+    }
+
+    static fn days(n: Int | Float): Duration {
+        Duration{ nanoseconds = scaleNanos(86400000000000, n, false) }
+    }
+
+    static fn parse(text: String): Duration throws Error::Parse {
+        let n = parseDuration(text) ?? (throw Error::Parse{ text = text; expected = "a duration such as 1h30m" })
+        Duration{ nanoseconds = n }
+    }
+
+    fn inMilliseconds(): Float { this.nanoseconds / 1000000 }
+    fn inSeconds(): Float { this.nanoseconds / 1000000000 }
+    fn inMinutes(): Float { this.nanoseconds / 60000000000 }
+    fn inHours(): Float { this.nanoseconds / 3600000000000 }
+    fn inDays(): Float { this.nanoseconds / 86400000000000 }
+}
+
+impl ToString for Duration {
+    fn toString(): String { showDuration(this.nanoseconds) }
+}
+
+impl Comparable for Duration {
+    fn compare(other: Duration): Int { this.nanoseconds.compare(other.nanoseconds) }
+}
+
+impl Add<Duration, Duration> for Duration {
+    fn add(other: Duration): Duration { Duration{ nanoseconds = this.nanoseconds + other.nanoseconds } }
+}
+
+impl Subtract<Duration, Duration> for Duration {
+    fn subtract(other: Duration): Duration { Duration{ nanoseconds = this.nanoseconds - other.nanoseconds } }
+}
+
+impl Negate<Duration> for Duration {
+    fn negate(): Duration { Duration{ nanoseconds = -this.nanoseconds } }
+}
+
+impl Multiply<Int | Float, Duration> for Duration {
+    fn multiply(other: Int | Float): Duration { Duration{ nanoseconds = scaleNanos(this.nanoseconds, other, false) } }
+}
+
+impl Divide<Int | Float, Duration> for Duration {
+    fn divide(other: Int | Float): Duration throws Error::DivisionByZero {
+        if other == 0 { throw Error::DivisionByZero{} }
+        Duration{ nanoseconds = scaleNanos(this.nanoseconds, other, true) }
+    }
+}
+
+impl Divide<Duration, Float> for Duration {
+    fn divide(other: Duration): Float { this.nanoseconds / other.nanoseconds }
+}
+
+impl Instant {
+    static fn fromUnix(seconds: Int | Float): Instant {
+        Instant{ nanoseconds = scaleNanos(1000000000, seconds, false) }
+    }
+
+    fn unix(): Float { this.nanoseconds / 1000000000 }
+}
+
+impl Comparable for Instant {
+    fn compare(other: Instant): Int { this.nanoseconds.compare(other.nanoseconds) }
+}
+
+impl Add<Duration, Instant> for Instant {
+    fn add(other: Duration): Instant { Instant{ nanoseconds = this.nanoseconds + other.nanoseconds } }
+}
+
+impl Subtract<Duration, Instant> for Instant {
+    fn subtract(other: Duration): Instant { Instant{ nanoseconds = this.nanoseconds - other.nanoseconds } }
+}
+
+impl Subtract<Instant, Duration> for Instant {
+    fn subtract(other: Instant): Duration { Duration{ nanoseconds = this.nanoseconds - other.nanoseconds } }
+}
+
+let extern fn nowNanos() -> Int
+let extern fn sleepNanos(nanos: Int) -> {}
+
+fn now() -> Instant { Instant{ nanoseconds = nowNanos() } }
+fn sleep(duration: Duration) -> {} { sleepNanos(duration.nanoseconds) }

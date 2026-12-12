@@ -3,6 +3,7 @@
 mod bytes;
 mod number;
 mod text;
+mod time;
 
 use std::sync::Arc;
 
@@ -80,6 +81,13 @@ impl BuiltinType {
 use RtType::{Any, Bool, Bytes, Float as FloatType, Int as IntType, Range, String as StringType};
 
 primitives! {
+    /// A number of nanoseconds scaled once, rounding to the nearest nanosecond.
+    ScaleNanos: "scaleNanos"(IntType, RtType::union([IntType, FloatType]), Bool) -> IntType,
+        &[], time::scale;
+    /// A duration written as a sequence of quantities with units.
+    ParseDuration: "parseDuration"(StringType) -> optional(IntType), &[], time::parse_duration;
+    /// The canonical text of a signed count of nanoseconds.
+    ShowDuration: "showDuration"(IntType) -> StringType, &[], time::show_duration;
     /// The debug form of a complete value.
     DebugString: "debugString"(Any) -> StringType, &[0], |args| Ok(Value::from(args[0].to_string()));
     /// Whether a value's `ToString`, if it has one, is its own type's

@@ -30,6 +30,7 @@ pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
         "env" => Some(("env", include_str!("standard/env.gcsl"))),
         "fs" => Some(("fs", include_str!("standard/fs.gcsl"))),
         "posix" => Some(("posix", include_str!("standard/posix.gcsl"))),
+        "time" => Some(("time", include_str!("standard/time.gcsl"))),
         "io" => Some(("io", include_str!("standard/io.gcsl"))),
         "path" => Some(("path", include_str!("standard/path.gcsl"))),
         "builtins" => Some(("builtins", include_str!("standard/builtins.gcsl"))),
