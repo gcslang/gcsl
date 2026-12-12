@@ -282,7 +282,17 @@ impl Checker<'_> {
             let external = matches!(def.kind, crate::DefKind::Extern);
             let standard_prelude = self.modules.is_library_prelude_file(span.file);
             let standard_module = unit.is_some_and(|unit| self.modules.is_standard_module(unit));
-            if standard_host_only && !external && !standard_prelude && !standard_module {
+            // Typed host operations can reject a value by constructing
+            // this member. It lives in the language's own prelude file,
+            // outside the library files the standard host keeps.
+            let argument_error =
+                Some(span.file) == prelude && def.name.as_ref() == "Error::InvalidArgument";
+            if standard_host_only
+                && !external
+                && !standard_prelude
+                && !standard_module
+                && !argument_error
+            {
                 continue;
             }
             let named = crate::NamedTy::new(def.clone(), Vec::new());

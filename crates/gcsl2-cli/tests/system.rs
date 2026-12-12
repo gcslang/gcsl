@@ -3,6 +3,25 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 #[test]
+fn the_command_can_construct_a_core_prelude_argument_error() {
+    let output = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+        .args([
+            "run",
+            "-e",
+            "import \"process\"\n(try process.exec([])) is Error::InvalidArgument",
+        ])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"true\n");
+}
+
+#[test]
 fn a_script_sees_its_own_arguments_and_environment() {
     for arguments in [
         &["first arg", "--second"][..],
