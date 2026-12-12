@@ -110,26 +110,23 @@ impl Binding {
     /// The name declared, unless a pattern or a key is. In a dotted
     /// declaration, it is the last name, after the [`prefix`](Self::prefix).
     pub fn name(&self) -> Option<Name> {
-        self.0.children().find_map(Name::cast)
+        Name::first_in(&self.0)
     }
 
     /// The names before the name declared, in a dotted declaration such as
     /// `dev.peios.installerd = …`.
     pub fn prefix(&self) -> Option<DottedPrefix> {
-        self.0.children().find_map(DottedPrefix::cast)
+        DottedPrefix::first_in(&self.0)
     }
 
     /// The key of the field declared, if it is written `[key]`.
     pub fn key(&self) -> Option<KeyName> {
-        self.0
-            .children()
-            .find(|node| node.kind() == SyntaxKind::KeyName)
-            .map(KeyName)
+        KeyName::first_in(&self.0)
     }
 
     /// The name of the field declared, if it is computed, as in `$name`.
     pub fn computed(&self) -> Option<ComputedName> {
-        self.0.children().find_map(ComputedName::cast)
+        ComputedName::first_in(&self.0)
     }
 
     /// The pattern declared, if it is not a name.
@@ -144,7 +141,7 @@ impl Binding {
 
     /// The type written for it, if any.
     pub fn ty(&self) -> Option<TypeAnnotation> {
-        self.0.children().find_map(TypeAnnotation::cast)
+        TypeAnnotation::first_in(&self.0)
     }
 
     /// The `=`.
@@ -154,7 +151,7 @@ impl Binding {
 
     /// The value.
     pub fn value(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -174,7 +171,7 @@ pub struct Assignment(SyntaxNode);
 impl Assignment {
     /// The binding changed.
     pub fn target(&self) -> Option<NameRef> {
-        self.0.children().find_map(NameRef::cast)
+        NameRef::first_in(&self.0)
     }
 
     /// The operator and its token.
@@ -214,7 +211,7 @@ pub struct Spread(SyntaxNode);
 impl Spread {
     /// The object spread.
     pub fn value(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -225,7 +222,7 @@ pub struct ExprStmt(SyntaxNode);
 impl ExprStmt {
     /// The expression.
     pub fn expr(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 
     /// Whether the statement holds a syntax error, already reported.
@@ -309,173 +306,124 @@ fn token_name(token: &SyntaxToken) -> Option<String> {
 pub struct TypeAnnotation(SyntaxNode);
 
 impl TypeAnnotation {
-    fn cast(node: SyntaxNode) -> Option<Self> {
-        (node.kind() == SyntaxKind::TypeAnnotation).then_some(Self(node))
-    }
-
     /// The type written.
     pub fn ty(&self) -> Option<TypeExpr> {
-        self.0.children().find_map(TypeExpr::cast)
+        TypeExpr::first_in(&self.0)
     }
 }
 
-/// An expression.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub enum Expr {
-    /// A number or `true` or `false`.
-    Literal(Literal),
-    /// A name.
-    Name(NameRef),
-    /// An expression in parentheses.
-    Paren(ParenExpr),
-    /// Statements in braces.
-    Block(BlockExpr),
-    /// A field of an object.
-    Field(FieldExpr),
-    /// An operator before its operand.
-    Prefix(PrefixExpr),
-    /// An operator between two operands.
-    Binary(BinaryExpr),
-    /// A comparison, or a chain of them.
-    Comparison(ComparisonExpr),
-    /// A string.
-    String(StringExpr),
-    /// `if c { … } else { … }`.
-    If(IfExpr),
-    /// `x is T`.
-    Is(IsExpr),
-    /// `[a, b]`.
-    List(ListExpr),
-    /// `xs[i]`.
-    Index(IndexExpr),
-    /// `a..b`.
-    Range(RangeExpr),
-    /// `match x { … }`.
-    Match(MatchExpr),
-    /// `for x in xs { … }`.
-    For(ForExpr),
-    /// `while c { … }`.
-    While(WhileExpr),
-    /// `break`.
-    Break(BreakExpr),
-    /// `continue`.
-    Continue(ContinueExpr),
-    /// `f(a, b)`.
-    Call(CallExpr),
-    /// `x => x * 2`.
-    Lambda(LambdaExpr),
-    /// `return value`.
-    Return(ReturnExpr),
-    /// `this`.
-    This(ThisExpr),
-    /// `Toolchain::C`.
-    Path(Path),
-    /// `List<Int>` or `f<Int>`: a name given types.
-    Generic(GenericExpr),
-    /// `Version{ "1.3" }`: a value of a named type.
-    Construct(ConstructExpr),
-    /// `type { width: Int }`: a type written as a value.
-    TypeValue(TypeValue),
-    /// `typeof x`.
-    Typeof(TypeofExpr),
-    /// `(x: Int)`.
-    Ascribe(AscribeExpr),
-    /// `throw error`.
-    Throw(ThrowExpr),
-    /// An abort with a reason.
-    Abort(AbortExpr),
-    /// `try value catch fallback`.
-    Try(TryExpr),
-    /// `assert condition`.
-    Assert(AssertExpr),
-    /// `test@boots` or `Toolchain::C@gcc`.
-    KindedName(KindedName),
-    /// `lib.test@boots`.
-    KindedField(KindedField),
-}
-
-impl Expr {
-    /// `node` as an expression, if it is one.
-    pub fn cast(node: SyntaxNode) -> Option<Self> {
-        Some(match node.kind() {
-            SyntaxKind::Literal => Expr::Literal(Literal(node)),
-            SyntaxKind::NameRef => Expr::Name(NameRef(node)),
-            SyntaxKind::ParenExpr => Expr::Paren(ParenExpr(node)),
-            SyntaxKind::BlockExpr => Expr::Block(BlockExpr(node)),
-            SyntaxKind::FieldExpr => Expr::Field(FieldExpr(node)),
-            SyntaxKind::PrefixExpr => Expr::Prefix(PrefixExpr(node)),
-            SyntaxKind::BinaryExpr => Expr::Binary(BinaryExpr(node)),
-            SyntaxKind::ComparisonExpr => Expr::Comparison(ComparisonExpr(node)),
-            SyntaxKind::StringExpr => Expr::String(StringExpr(node)),
-            SyntaxKind::IfExpr => Expr::If(IfExpr(node)),
-            SyntaxKind::IsExpr => Expr::Is(IsExpr(node)),
-            SyntaxKind::ListExpr => Expr::List(ListExpr(node)),
-            SyntaxKind::IndexExpr => Expr::Index(IndexExpr(node)),
-            SyntaxKind::RangeExpr => Expr::Range(RangeExpr(node)),
-            SyntaxKind::MatchExpr => Expr::Match(MatchExpr(node)),
-            SyntaxKind::ForExpr => Expr::For(ForExpr(node)),
-            SyntaxKind::WhileExpr => Expr::While(WhileExpr(node)),
-            SyntaxKind::BreakExpr => Expr::Break(BreakExpr(node)),
-            SyntaxKind::ContinueExpr => Expr::Continue(ContinueExpr(node)),
-            SyntaxKind::CallExpr => Expr::Call(CallExpr(node)),
-            SyntaxKind::LambdaExpr => Expr::Lambda(LambdaExpr(node)),
-            SyntaxKind::ReturnExpr => Expr::Return(ReturnExpr(node)),
-            SyntaxKind::ThisExpr => Expr::This(ThisExpr(node)),
-            SyntaxKind::Path => Expr::Path(Path(node)),
-            SyntaxKind::GenericExpr => Expr::Generic(GenericExpr(node)),
-            SyntaxKind::ConstructExpr => Expr::Construct(ConstructExpr(node)),
-            SyntaxKind::TypeValue => Expr::TypeValue(TypeValue(node)),
-            SyntaxKind::TypeofExpr => Expr::Typeof(TypeofExpr(node)),
-            SyntaxKind::AscribeExpr => Expr::Ascribe(AscribeExpr(node)),
-            SyntaxKind::ThrowExpr => Expr::Throw(ThrowExpr(node)),
-            SyntaxKind::AbortExpr => Expr::Abort(AbortExpr(node)),
-            SyntaxKind::TryExpr => Expr::Try(TryExpr(node)),
-            SyntaxKind::AssertExpr => Expr::Assert(AssertExpr(node)),
-            SyntaxKind::KindedName => Expr::KindedName(KindedName(node)),
-            SyntaxKind::KindedField => Expr::KindedField(KindedField(node)),
-            _ => return None,
-        })
-    }
-
-    /// The underlying node.
-    pub fn syntax(&self) -> &SyntaxNode {
-        match self {
-            Expr::Literal(expr) => &expr.0,
-            Expr::Name(expr) => &expr.0,
-            Expr::Paren(expr) => &expr.0,
-            Expr::Block(expr) => &expr.0,
-            Expr::Field(expr) => &expr.0,
-            Expr::Prefix(expr) => &expr.0,
-            Expr::Binary(expr) => &expr.0,
-            Expr::Comparison(expr) => &expr.0,
-            Expr::String(expr) => &expr.0,
-            Expr::If(expr) => &expr.0,
-            Expr::Is(expr) => &expr.0,
-            Expr::List(expr) => &expr.0,
-            Expr::Index(expr) => &expr.0,
-            Expr::Range(expr) => &expr.0,
-            Expr::Match(expr) => &expr.0,
-            Expr::For(expr) => &expr.0,
-            Expr::While(expr) => &expr.0,
-            Expr::Break(expr) => &expr.0,
-            Expr::Continue(expr) => &expr.0,
-            Expr::Call(expr) => &expr.0,
-            Expr::Lambda(expr) => &expr.0,
-            Expr::Return(expr) => &expr.0,
-            Expr::This(expr) => &expr.0,
-            Expr::Path(expr) => &expr.0,
-            Expr::Generic(expr) => &expr.0,
-            Expr::Construct(expr) => &expr.0,
-            Expr::TypeValue(expr) => &expr.0,
-            Expr::Typeof(expr) => &expr.0,
-            Expr::Ascribe(expr) => &expr.0,
-            Expr::Throw(expr) => &expr.0,
-            Expr::Abort(expr) => &expr.0,
-            Expr::Try(expr) => &expr.0,
-            Expr::Assert(expr) => &expr.0,
-            Expr::KindedName(expr) => &expr.0,
-            Expr::KindedField(expr) => &expr.0,
+// Keep typed conversion and lookup in agreement. Rowan can scan green
+// children by kind before it builds a cursor for the first matching node.
+macro_rules! syntax_choices {
+    (
+        $(#[$doc:meta])*
+        pub enum $name:ident {
+            $($(#[$item:meta])* $variant:ident($node:ident),)*
         }
+    ) => {
+        $(#[$doc])*
+        #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+        pub enum $name {
+            $($(#[$item])* $variant($node),)*
+        }
+
+        impl $name {
+            /// The typed view, if the node is one of these kinds.
+            pub fn cast(node: SyntaxNode) -> Option<Self> {
+                match node.kind() {
+                    $(SyntaxKind::$node => Some(Self::$variant($node(node))),)*
+                    _ => None,
+                }
+            }
+
+            fn first_in(parent: &SyntaxNode) -> Option<Self> {
+                parent.first_child_by_kind(&|kind| matches!(kind, $(SyntaxKind::$node)|*))
+                    .and_then(Self::cast)
+            }
+
+            /// The underlying node.
+            pub fn syntax(&self) -> &SyntaxNode {
+                match self {
+                    $(Self::$variant(node) => &node.0,)*
+                }
+            }
+        }
+    };
+}
+
+syntax_choices! {
+    /// An expression.
+    pub enum Expr {
+        /// A number or `true` or `false`.
+        Literal(Literal),
+        /// A name.
+        Name(NameRef),
+        /// An expression in parentheses.
+        Paren(ParenExpr),
+        /// Statements in braces.
+        Block(BlockExpr),
+        /// A field of an object.
+        Field(FieldExpr),
+        /// An operator before its operand.
+        Prefix(PrefixExpr),
+        /// An operator between two operands.
+        Binary(BinaryExpr),
+        /// A comparison, or a chain of them.
+        Comparison(ComparisonExpr),
+        /// A string.
+        String(StringExpr),
+        /// `if c { … } else { … }`.
+        If(IfExpr),
+        /// `x is T`.
+        Is(IsExpr),
+        /// `[a, b]`.
+        List(ListExpr),
+        /// `xs[i]`.
+        Index(IndexExpr),
+        /// `a..b`.
+        Range(RangeExpr),
+        /// `match x { … }`.
+        Match(MatchExpr),
+        /// `for x in xs { … }`.
+        For(ForExpr),
+        /// `while c { … }`.
+        While(WhileExpr),
+        /// `break`.
+        Break(BreakExpr),
+        /// `continue`.
+        Continue(ContinueExpr),
+        /// `f(a, b)`.
+        Call(CallExpr),
+        /// `x => x * 2`.
+        Lambda(LambdaExpr),
+        /// `return value`.
+        Return(ReturnExpr),
+        /// `this`.
+        This(ThisExpr),
+        /// `Toolchain::C`.
+        Path(Path),
+        /// `List<Int>` or `f<Int>`: a name given types.
+        Generic(GenericExpr),
+        /// `Version{ "1.3" }`: a value of a named type.
+        Construct(ConstructExpr),
+        /// `type { width: Int }`: a type written as a value.
+        TypeValue(TypeValue),
+        /// `typeof x`.
+        Typeof(TypeofExpr),
+        /// `(x: Int)`.
+        Ascribe(AscribeExpr),
+        /// `throw error`.
+        Throw(ThrowExpr),
+        /// An abort with a reason.
+        Abort(AbortExpr),
+        /// `try value catch fallback`.
+        Try(TryExpr),
+        /// `assert condition`.
+        Assert(AssertExpr),
+        /// `test@boots` or `Toolchain::C@gcc`.
+        KindedName(KindedName),
+        /// `lib.test@boots`.
+        KindedField(KindedField),
     }
 }
 
@@ -501,7 +449,7 @@ pub struct ParenExpr(SyntaxNode);
 impl ParenExpr {
     /// The expression inside.
     pub fn expr(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -513,7 +461,7 @@ impl BlockExpr {
     /// The parameters it declares, if it is a call's trailing block that
     /// declares them: `{ x => … }`.
     pub fn params(&self) -> Option<ParamList> {
-        self.0.children().find_map(ParamList::cast)
+        ParamList::first_in(&self.0)
     }
 
     /// The block's statements, in order.
@@ -529,7 +477,7 @@ pub struct FieldExpr(SyntaxNode);
 impl FieldExpr {
     /// The object.
     pub fn object(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 
     /// The field's name.
@@ -547,7 +495,7 @@ impl FieldExpr {
 impl FieldExpr {
     /// The field's name, if it is computed, as in `obj.$key`.
     pub fn computed(&self) -> Option<ComputedName> {
-        self.0.children().find_map(ComputedName::cast)
+        ComputedName::first_in(&self.0)
     }
 
     /// The `?.` that reads the field only if the object is not `none`, if
@@ -584,7 +532,7 @@ impl PrefixExpr {
 
     /// The operand.
     pub fn operand(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -784,15 +732,8 @@ impl BinaryExpr {
 
 /// The string of an extern provider.
 fn extern_provider(declaration: &SyntaxNode) -> Option<StringExpr> {
-    let provider = declaration
-        .children()
-        .find(|node| node.kind() == SyntaxKind::ExternProvider)?;
-    provider
-        .children()
-        .find_map(|node| match Expr::cast(node)? {
-            Expr::String(string) => Some(string),
-            _ => None,
-        })
+    let provider = declaration.first_child_by_kind(&|kind| kind == SyntaxKind::ExternProvider)?;
+    StringExpr::first_in(&provider)
 }
 
 /// A string: `"…"`, perhaps tagged, as in `r"…"`.
@@ -853,7 +794,7 @@ pub struct Interpolation(SyntaxNode);
 impl Interpolation {
     /// The expression.
     pub fn expr(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -1085,7 +1026,7 @@ pub struct RestPattern(SyntaxNode);
 impl RestPattern {
     /// The name the items left are given.
     pub fn name(&self) -> Option<Name> {
-        self.0.children().find_map(Name::cast)
+        Name::first_in(&self.0)
     }
 }
 
@@ -1274,12 +1215,12 @@ impl FnDef {
     /// The name it defines. In a dotted definition, it is the last name,
     /// after the [`prefix`](Self::prefix).
     pub fn name(&self) -> Option<Name> {
-        self.0.children().find_map(Name::cast)
+        Name::first_in(&self.0)
     }
 
     /// The names before the name it defines, as in `fn dev.peios.build()`.
     pub fn prefix(&self) -> Option<DottedPrefix> {
-        self.0.children().find_map(DottedPrefix::cast)
+        DottedPrefix::first_in(&self.0)
     }
 
     /// The `let` that makes it private to its file, if there is one.
@@ -1311,17 +1252,17 @@ impl FnDef {
 
     /// Its parameters.
     pub fn params(&self) -> Option<ParamList> {
-        self.0.children().find_map(ParamList::cast)
+        ParamList::first_in(&self.0)
     }
 
     /// Its type parameters, if it has any.
     pub fn type_params(&self) -> Option<TypeParamList> {
-        self.0.children().find_map(TypeParamList::cast)
+        TypeParamList::first_in(&self.0)
     }
 
     /// Its name, if it is computed, as in `fn $name()`.
     pub fn computed(&self) -> Option<ComputedName> {
-        self.0.children().find_map(ComputedName::cast)
+        ComputedName::first_in(&self.0)
     }
 
     /// The type written for its result, if any: after its parameters, so
@@ -1343,15 +1284,12 @@ impl FnDef {
 
     /// The errors it is written to throw, if they are.
     pub fn throws(&self) -> Option<ThrowsClause> {
-        self.0.children().find_map(ThrowsClause::cast)
+        ThrowsClause::first_in(&self.0)
     }
 
     /// Its body.
     pub fn body(&self) -> Option<BlockExpr> {
-        self.0.children().find_map(|node| match Expr::cast(node)? {
-            Expr::Block(block) => Some(block),
-            _ => None,
-        })
+        BlockExpr::first_in(&self.0)
     }
 
     /// The properties put on it.
@@ -1385,18 +1323,18 @@ macro_rules! definition_parts {
             /// The name it defines. In a dotted definition, it is the last
             /// name, after the [`prefix`](Self::prefix).
             pub fn name(&self) -> Option<Name> {
-                self.0.children().find_map(Name::cast)
+                Name::first_in(&self.0)
             }
 
             /// The names before the name it defines, as in `package
             /// dev.peios.installerd()`.
             pub fn prefix(&self) -> Option<DottedPrefix> {
-                self.0.children().find_map(DottedPrefix::cast)
+                DottedPrefix::first_in(&self.0)
             }
 
             /// Its name, if it is computed, as in `test $name()`.
             pub fn computed(&self) -> Option<ComputedName> {
-                self.0.children().find_map(ComputedName::cast)
+                ComputedName::first_in(&self.0)
             }
 
             /// The `let` that makes it private to its file, if there is
@@ -1412,12 +1350,12 @@ macro_rules! definition_parts {
 
             /// Its type parameters, if it has any.
             pub fn type_params(&self) -> Option<TypeParamList> {
-                self.0.children().find_map(TypeParamList::cast)
+                TypeParamList::first_in(&self.0)
             }
 
             /// Its parameters.
             pub fn params(&self) -> Option<ParamList> {
-                self.0.children().find_map(ParamList::cast)
+                ParamList::first_in(&self.0)
             }
 
             /// The type written for its result, if any: after its
@@ -1437,15 +1375,12 @@ macro_rules! definition_parts {
 
             /// The errors it is written to throw, if they are.
             pub fn throws(&self) -> Option<ThrowsClause> {
-                self.0.children().find_map(ThrowsClause::cast)
+                ThrowsClause::first_in(&self.0)
             }
 
             /// Its body.
             pub fn body(&self) -> Option<BlockExpr> {
-                self.0.children().find_map(|node| match Expr::cast(node)? {
-                    Expr::Block(block) => Some(block),
-                    _ => None,
-                })
+                BlockExpr::first_in(&self.0)
             }
         }
     )*};
@@ -1553,7 +1488,7 @@ impl PropertyDecl {
 
     /// The name it declares.
     pub fn name(&self) -> Option<Name> {
-        self.0.children().find_map(Name::cast)
+        Name::first_in(&self.0)
     }
 
     /// The `let` that makes it private to its file, if there is one.
@@ -1579,12 +1514,12 @@ impl PropertyDecl {
 
     /// Its type parameters, which a property cannot have, if written.
     pub fn type_params(&self) -> Option<TypeParamList> {
-        self.0.children().find_map(TypeParamList::cast)
+        TypeParamList::first_in(&self.0)
     }
 
     /// Its parameters.
     pub fn params(&self) -> Option<ParamList> {
-        self.0.children().find_map(ParamList::cast)
+        ParamList::first_in(&self.0)
     }
 }
 
@@ -1594,10 +1529,6 @@ impl PropertyDecl {
 pub struct PropertyUse(SyntaxNode);
 
 impl PropertyUse {
-    fn cast(node: SyntaxNode) -> Option<Self> {
-        (node.kind() == SyntaxKind::PropertyUse).then_some(Self(node))
-    }
-
     /// The property, by its name, perhaps read through fields, as in
     /// `jig.timeout`.
     pub fn property(&self) -> Option<Expr> {
@@ -1609,17 +1540,18 @@ impl PropertyUse {
 
     /// Its arguments, unless it is written without brackets, as `#[slow]`.
     pub fn args(&self) -> Option<ArgList> {
-        self.0
-            .children()
-            .find(|node| node.kind() == SyntaxKind::ArgList)
-            .map(ArgList)
+        ArgList::first_in(&self.0)
     }
 }
 
 /// The properties put on the declaration `node`: a statement's, or a
 /// member's of a trait or an `impl`.
 pub fn properties(node: &SyntaxNode) -> impl Iterator<Item = PropertyUse> + use<> {
-    node.children().filter_map(PropertyUse::cast)
+    let property = |kind| kind == SyntaxKind::PropertyUse;
+    std::iter::successors(node.first_child_by_kind(&property), move |node| {
+        node.next_sibling_by_kind(&property)
+    })
+    .map(PropertyUse)
 }
 
 /// `test@boots` or `Toolchain::C@gcc`: a definition of a kind, by its
@@ -1668,7 +1600,7 @@ pub struct KindedField(SyntaxNode);
 impl KindedField {
     /// The object it is read from.
     pub fn object(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 
     /// The kind's name, after the dot.
@@ -1708,10 +1640,6 @@ fn kinded_name(node: &SyntaxNode) -> Option<String> {
 pub struct ParamList(SyntaxNode);
 
 impl ParamList {
-    fn cast(node: SyntaxNode) -> Option<Self> {
-        (node.kind() == SyntaxKind::ParamList).then_some(Self(node))
-    }
-
     /// The parameters, in order.
     pub fn params(&self) -> impl Iterator<Item = Param> {
         self.0
@@ -1733,12 +1661,12 @@ impl Param {
 
     /// The type written for it, if any.
     pub fn ty(&self) -> Option<TypeAnnotation> {
-        self.0.children().find_map(TypeAnnotation::cast)
+        TypeAnnotation::first_in(&self.0)
     }
 
     /// Its default, if it has one.
     pub fn default(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 
     /// The `...` that makes it take the arguments left, if any.
@@ -1768,10 +1696,7 @@ impl CallExpr {
 
     /// The arguments in parentheses.
     pub fn args(&self) -> Option<ArgList> {
-        self.0
-            .children()
-            .find(|node| node.kind() == SyntaxKind::ArgList)
-            .map(ArgList)
+        ArgList::first_in(&self.0)
     }
 
     /// The block after the parentheses, if any.
@@ -1830,12 +1755,12 @@ pub struct NamedArg(SyntaxNode);
 impl NamedArg {
     /// The parameter's name.
     pub fn name(&self) -> Option<Name> {
-        self.0.children().find_map(Name::cast)
+        Name::first_in(&self.0)
     }
 
     /// The value.
     pub fn value(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -1846,12 +1771,12 @@ pub struct LambdaExpr(SyntaxNode);
 impl LambdaExpr {
     /// Its parameters.
     pub fn params(&self) -> Option<ParamList> {
-        self.0.children().find_map(ParamList::cast)
+        ParamList::first_in(&self.0)
     }
 
     /// Its body, unless it is an assignment.
     pub fn body(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 
     /// Its body, if it is an assignment: `x => total += x`.
@@ -1870,7 +1795,7 @@ pub struct ReturnExpr(SyntaxNode);
 impl ReturnExpr {
     /// The value given, if any.
     pub fn value(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -1885,7 +1810,7 @@ pub struct ThrowExpr(SyntaxNode);
 impl ThrowExpr {
     /// The error thrown.
     pub fn value(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 
     /// The word `from`, if a cause is given.
@@ -1910,7 +1835,7 @@ pub struct AbortExpr(SyntaxNode);
 impl AbortExpr {
     /// The reason for aborting.
     pub fn reason(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -1926,12 +1851,12 @@ impl TryExpr {
 
     /// The value tried.
     pub fn body(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 
     /// The `catch`, if there is one.
     pub fn catch(&self) -> Option<CatchClause> {
-        self.0.children().find_map(CatchClause::cast)
+        CatchClause::first_in(&self.0)
     }
 }
 
@@ -1940,10 +1865,6 @@ impl TryExpr {
 pub struct CatchClause(SyntaxNode);
 
 impl CatchClause {
-    fn cast(node: SyntaxNode) -> Option<Self> {
-        (node.kind() == SyntaxKind::CatchClause).then_some(Self(node))
-    }
-
     /// The `catch` keyword.
     pub fn catch_token(&self) -> Option<SyntaxToken> {
         token(&self.0, SyntaxKind::CatchKw)
@@ -1951,7 +1872,7 @@ impl CatchClause {
 
     /// The name the error is given, before the arms.
     pub fn name(&self) -> Option<Name> {
-        self.0.children().find_map(Name::cast)
+        Name::first_in(&self.0)
     }
 
     /// Whether it has arms: a name and braces.
@@ -1972,7 +1893,7 @@ impl CatchClause {
         if self.has_arms() {
             return None;
         }
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -2012,13 +1933,9 @@ impl AssertExpr {
 pub struct ThrowsClause(SyntaxNode);
 
 impl ThrowsClause {
-    fn cast(node: SyntaxNode) -> Option<Self> {
-        (node.kind() == SyntaxKind::ThrowsClause).then_some(Self(node))
-    }
-
     /// The errors written.
     pub fn ty(&self) -> Option<TypeExpr> {
-        self.0.children().find_map(TypeExpr::cast)
+        TypeExpr::first_in(&self.0)
     }
 }
 
@@ -2046,71 +1963,33 @@ impl IsExpr {
     }
 }
 
-/// A type, as written.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub enum TypeExpr {
-    /// A type's name, such as `Int`.
-    Name(NameRef),
-    /// A literal, such as `"debug"`.
-    Literal(LiteralType),
-    /// `A | B`.
-    Union(UnionType),
-    /// `T?`.
-    Optional(OptionalType),
-    /// `List<T>`.
-    Generic(GenericType),
-    /// `[A, B]`.
-    Tuple(TupleType),
-    /// `{ width: Int; height: Int }`.
-    Object(ObjectType),
-    /// `(Int): Int` or `(Int) -> Int`.
-    Callable(CallableType),
-    /// `(T)`.
-    Paren(ParenType),
-    /// `escaping T`, which only a callable type's parameter can be.
-    Escaping(EscapingType),
-    /// `Toolchain::C`.
-    Path(Path),
-    /// `typeof x`.
-    Typeof(TypeofType),
-}
-
-impl TypeExpr {
-    /// `node` as a type, if it is one.
-    pub fn cast(node: SyntaxNode) -> Option<Self> {
-        Some(match node.kind() {
-            SyntaxKind::NameRef => TypeExpr::Name(NameRef(node)),
-            SyntaxKind::LiteralType => TypeExpr::Literal(LiteralType(node)),
-            SyntaxKind::UnionType => TypeExpr::Union(UnionType(node)),
-            SyntaxKind::OptionalType => TypeExpr::Optional(OptionalType(node)),
-            SyntaxKind::GenericType => TypeExpr::Generic(GenericType(node)),
-            SyntaxKind::TupleType => TypeExpr::Tuple(TupleType(node)),
-            SyntaxKind::ObjectType => TypeExpr::Object(ObjectType(node)),
-            SyntaxKind::CallableType => TypeExpr::Callable(CallableType(node)),
-            SyntaxKind::ParenType => TypeExpr::Paren(ParenType(node)),
-            SyntaxKind::EscapingType => TypeExpr::Escaping(EscapingType(node)),
-            SyntaxKind::Path => TypeExpr::Path(Path(node)),
-            SyntaxKind::TypeofType => TypeExpr::Typeof(TypeofType(node)),
-            _ => return None,
-        })
-    }
-
-    /// The underlying node.
-    pub fn syntax(&self) -> &SyntaxNode {
-        match self {
-            TypeExpr::Name(ty) => &ty.0,
-            TypeExpr::Literal(ty) => &ty.0,
-            TypeExpr::Union(ty) => &ty.0,
-            TypeExpr::Optional(ty) => &ty.0,
-            TypeExpr::Generic(ty) => &ty.0,
-            TypeExpr::Tuple(ty) => &ty.0,
-            TypeExpr::Object(ty) => &ty.0,
-            TypeExpr::Callable(ty) => &ty.0,
-            TypeExpr::Paren(ty) => &ty.0,
-            TypeExpr::Escaping(ty) => &ty.0,
-            TypeExpr::Path(ty) => &ty.0,
-            TypeExpr::Typeof(ty) => &ty.0,
-        }
+syntax_choices! {
+    /// A type, as written.
+    pub enum TypeExpr {
+        /// A type's name, such as `Int`.
+        Name(NameRef),
+        /// A literal, such as `"debug"`.
+        Literal(LiteralType),
+        /// `A | B`.
+        Union(UnionType),
+        /// `T?`.
+        Optional(OptionalType),
+        /// `List<T>`.
+        Generic(GenericType),
+        /// `[A, B]`.
+        Tuple(TupleType),
+        /// `{ width: Int; height: Int }`.
+        Object(ObjectType),
+        /// `(Int): Int` or `(Int) -> Int`.
+        Callable(CallableType),
+        /// `(T)`.
+        Paren(ParenType),
+        /// `escaping T`, which only a callable type's parameter can be.
+        Escaping(EscapingType),
+        /// `Toolchain::C`.
+        Path(Path),
+        /// `typeof x`.
+        Typeof(TypeofType),
     }
 }
 
@@ -2121,7 +2000,7 @@ pub struct OptionalType(SyntaxNode);
 impl OptionalType {
     /// `T`.
     pub fn inner(&self) -> Option<TypeExpr> {
-        self.0.children().find_map(TypeExpr::cast)
+        TypeExpr::first_in(&self.0)
     }
 }
 
@@ -2132,15 +2011,12 @@ pub struct GenericType(SyntaxNode);
 impl GenericType {
     /// The type's name, unless it is a path.
     pub fn name(&self) -> Option<NameRef> {
-        self.0.children().find_map(NameRef::cast)
+        NameRef::first_in(&self.0)
     }
 
     /// The type's path, if it is one, as in `Result::Ok<Int>`.
     pub fn path(&self) -> Option<Path> {
-        self.0
-            .children()
-            .find(|node| node.kind() == SyntaxKind::Path)
-            .map(Path)
+        Path::first_in(&self.0)
     }
 
     /// The types it is given, in order.
@@ -2204,7 +2080,7 @@ pub struct ObjectTypeRest(SyntaxNode);
 impl ObjectTypeRest {
     /// The keys' type.
     pub fn key(&self) -> Option<TypeExpr> {
-        self.0.children().find_map(TypeExpr::cast)
+        TypeExpr::first_in(&self.0)
     }
 
     /// The fields' type.
@@ -2226,7 +2102,7 @@ pub struct ObjectTypeSpread(SyntaxNode);
 impl ObjectTypeSpread {
     /// `T`.
     pub fn ty(&self) -> Option<TypeExpr> {
-        self.0.children().find_map(TypeExpr::cast)
+        TypeExpr::first_in(&self.0)
     }
 }
 
@@ -2237,12 +2113,12 @@ pub struct ObjectTypeField(SyntaxNode);
 impl ObjectTypeField {
     /// The field's name.
     pub fn name(&self) -> Option<Name> {
-        self.0.children().find_map(Name::cast)
+        Name::first_in(&self.0)
     }
 
     /// The field's type.
     pub fn ty(&self) -> Option<TypeExpr> {
-        self.0.children().find_map(TypeExpr::cast)
+        TypeExpr::first_in(&self.0)
     }
 
     /// Whether it is written `name?: Type`: a field that may be absent.
@@ -2259,8 +2135,7 @@ impl CallableType {
     /// The parameters' types, in order.
     pub fn params(&self) -> Vec<TypeExpr> {
         self.0
-            .children()
-            .find(|node| node.kind() == SyntaxKind::ParenType)
+            .first_child_by_kind(&|kind| kind == SyntaxKind::ParenType)
             .map(|node| type_list(&node))
             .unwrap_or_default()
     }
@@ -2280,7 +2155,7 @@ impl CallableType {
 
     /// The errors it is written to throw, if they are.
     pub fn throws(&self) -> Option<ThrowsClause> {
-        self.0.children().find_map(ThrowsClause::cast)
+        ThrowsClause::first_in(&self.0)
     }
 }
 
@@ -2296,7 +2171,7 @@ impl EscapingType {
 
     /// `T`.
     pub fn inner(&self) -> Option<TypeExpr> {
-        self.0.children().find_map(TypeExpr::cast)
+        TypeExpr::first_in(&self.0)
     }
 }
 
@@ -2313,8 +2188,7 @@ impl ParenType {
 
 /// The types in the [`SyntaxKind::TypeList`] that is a child of `node`.
 fn type_list(node: &SyntaxNode) -> Vec<TypeExpr> {
-    node.children()
-        .find(|node| node.kind() == SyntaxKind::TypeList)
+    node.first_child_by_kind(&|kind| kind == SyntaxKind::TypeList)
         .map(|list| list.children().filter_map(TypeExpr::cast).collect())
         .unwrap_or_default()
 }
@@ -2337,10 +2211,7 @@ impl LiteralType {
 
     /// The string, if the literal is one.
     pub fn string(&self) -> Option<StringExpr> {
-        self.0.children().find_map(|node| match Expr::cast(node)? {
-            Expr::String(string) => Some(string),
-            _ => None,
-        })
+        StringExpr::first_in(&self.0)
     }
 }
 
@@ -2390,12 +2261,12 @@ impl TypeDecl {
     /// The names before the name declared, as in `type dev.peios.Version
     /// = …`.
     pub fn prefix(&self) -> Option<DottedPrefix> {
-        self.0.children().find_map(DottedPrefix::cast)
+        DottedPrefix::first_in(&self.0)
     }
 
     /// Its type parameters, if it has any.
     pub fn type_params(&self) -> Option<TypeParamList> {
-        self.0.children().find_map(TypeParamList::cast)
+        TypeParamList::first_in(&self.0)
     }
 
     /// The word, before the type, that says what kind of type it is, if
@@ -2409,13 +2280,13 @@ impl TypeDecl {
 
     /// The type written, if any.
     pub fn ty(&self) -> Option<TypeExpr> {
-        self.0.children().find_map(TypeExpr::cast)
+        TypeExpr::first_in(&self.0)
     }
 
     /// The members of the trait it declares, if it declares one, as in
     /// `type ToString = trait { fn toString(): String }`.
     pub fn trait_members(&self) -> Option<MemberList> {
-        self.0.children().find_map(MemberList::cast)
+        MemberList::first_in(&self.0)
     }
 }
 
@@ -2424,10 +2295,6 @@ impl TypeDecl {
 pub struct MemberList(SyntaxNode);
 
 impl MemberList {
-    fn cast(node: SyntaxNode) -> Option<Self> {
-        (node.kind() == SyntaxKind::MemberList).then_some(Self(node))
-    }
-
     /// The definitions, in order.
     pub fn members(&self) -> impl Iterator<Item = FnDef> {
         self.0
@@ -2459,12 +2326,12 @@ impl StaticValue {
 
     /// The declared name.
     pub fn name(&self) -> Option<Name> {
-        self.0.children().find_map(Name::cast)
+        Name::first_in(&self.0)
     }
 
     /// The initializer, if present.
     pub fn value(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 
     /// The declaration's syntax.
@@ -2485,7 +2352,7 @@ impl ImplDecl {
 
     /// Its type parameters, if it has any.
     pub fn type_params(&self) -> Option<TypeParamList> {
-        self.0.children().find_map(TypeParamList::cast)
+        TypeParamList::first_in(&self.0)
     }
 
     /// The word `default`, if it is written: an `impl` that gives way to
@@ -2526,7 +2393,7 @@ impl ImplDecl {
 
     /// Its methods.
     pub fn members(&self) -> Option<MemberList> {
-        self.0.children().find_map(MemberList::cast)
+        MemberList::first_in(&self.0)
     }
 }
 
@@ -2535,10 +2402,6 @@ impl ImplDecl {
 pub struct TypeParamList(SyntaxNode);
 
 impl TypeParamList {
-    fn cast(node: SyntaxNode) -> Option<Self> {
-        (node.kind() == SyntaxKind::TypeParamList).then_some(Self(node))
-    }
-
     /// The parameters, in order.
     pub fn params(&self) -> impl Iterator<Item = TypeParam> {
         self.0
@@ -2555,12 +2418,12 @@ pub struct TypeParam(SyntaxNode);
 impl TypeParam {
     /// Its name.
     pub fn name(&self) -> Option<Name> {
-        self.0.children().find_map(Name::cast)
+        Name::first_in(&self.0)
     }
 
     /// The type it must fit inside, if it is written.
     pub fn bound(&self) -> Option<TypeExpr> {
-        self.0.children().find_map(TypeExpr::cast)
+        TypeExpr::first_in(&self.0)
     }
 }
 
@@ -2630,7 +2493,7 @@ impl Import {
 
     /// The path it names, if it is written.
     pub fn path(&self) -> Option<ImportPath> {
-        self.0.children().find_map(ImportPath::cast)
+        ImportPath::first_in(&self.0)
     }
 
     /// The `*` of `import * from …`, if it is written.
@@ -2653,7 +2516,7 @@ impl Import {
     /// The name written after `as`, which it binds what it names to, if
     /// any.
     pub fn alias(&self) -> Option<Name> {
-        self.0.children().find_map(Name::cast)
+        Name::first_in(&self.0)
     }
 }
 
@@ -2663,16 +2526,9 @@ impl Import {
 pub struct ImportPath(SyntaxNode);
 
 impl ImportPath {
-    fn cast(node: SyntaxNode) -> Option<Self> {
-        (node.kind() == SyntaxKind::ImportPath).then_some(Self(node))
-    }
-
     /// The string, if the path is quoted.
     pub fn string(&self) -> Option<StringExpr> {
-        self.0.children().find_map(|node| match Expr::cast(node)? {
-            Expr::String(string) => Some(string),
-            _ => None,
-        })
+        StringExpr::first_in(&self.0)
     }
 
     /// The path's text as written, if it is not quoted.
@@ -2701,7 +2557,7 @@ impl ImportItem {
 
     /// The name taken, if it is written.
     pub fn name(&self) -> Option<Name> {
-        self.0.children().find_map(Name::cast)
+        Name::first_in(&self.0)
     }
 
     /// The name it is bound to, written after `as`, if any.
@@ -2749,10 +2605,6 @@ impl ImportItem {
 pub struct DottedPrefix(SyntaxNode);
 
 impl DottedPrefix {
-    fn cast(node: SyntaxNode) -> Option<Self> {
-        (node.kind() == SyntaxKind::DottedPrefix).then_some(Self(node))
-    }
-
     /// The names, in order.
     pub fn names(&self) -> Vec<Name> {
         self.0.children().filter_map(Name::cast).collect()
@@ -2766,7 +2618,7 @@ pub struct GenericExpr(SyntaxNode);
 impl GenericExpr {
     /// What is given types: a name or a path.
     pub fn target(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 
     /// The types given, in order.
@@ -2790,10 +2642,7 @@ impl ConstructExpr {
 
     /// The block.
     pub fn block(&self) -> Option<BlockExpr> {
-        self.0.children().find_map(|node| match Expr::cast(node)? {
-            Expr::Block(block) => Some(block),
-            _ => None,
-        })
+        BlockExpr::first_in(&self.0)
     }
 }
 
@@ -2804,7 +2653,7 @@ pub struct TypeValue(SyntaxNode);
 impl TypeValue {
     /// The type.
     pub fn ty(&self) -> Option<TypeExpr> {
-        self.0.children().find_map(TypeExpr::cast)
+        TypeExpr::first_in(&self.0)
     }
 }
 
@@ -2815,7 +2664,7 @@ pub struct TypeofExpr(SyntaxNode);
 impl TypeofExpr {
     /// The expression whose type it is.
     pub fn operand(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -2826,7 +2675,7 @@ pub struct TypeofType(SyntaxNode);
 impl TypeofType {
     /// The expression whose type it is.
     pub fn operand(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -2837,7 +2686,7 @@ pub struct AscribeExpr(SyntaxNode);
 impl AscribeExpr {
     /// The expression.
     pub fn expr(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 
     /// The type.
@@ -2857,7 +2706,7 @@ pub struct KeyName(SyntaxNode);
 impl KeyName {
     /// The key.
     pub fn expr(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -2866,13 +2715,9 @@ impl KeyName {
 pub struct ComputedName(SyntaxNode);
 
 impl ComputedName {
-    fn cast(node: SyntaxNode) -> Option<Self> {
-        (node.kind() == SyntaxKind::ComputedName).then_some(Self(node))
-    }
-
     /// The string: a name, or an expression in parentheses.
     pub fn expr(&self) -> Option<Expr> {
-        self.0.children().find_map(Expr::cast)
+        Expr::first_in(&self.0)
     }
 }
 
@@ -2887,8 +2732,41 @@ fn first_token(node: &SyntaxNode) -> Option<SyntaxToken> {
 }
 
 fn token(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxToken> {
-    tokens(node).find(|token| token.kind() == kind)
+    node.first_child_or_token_by_kind(&|candidate| candidate == kind)?
+        .into_token()
 }
+
+// Single-kind views use the same green lookup as expression alternatives.
+macro_rules! first_child_accessors {
+    ($($ty:ident),* $(,)?) => {
+        $(
+            impl $ty {
+                fn first_in(parent: &SyntaxNode) -> Option<Self> {
+                    parent.first_child_by_kind(&|kind| kind == SyntaxKind::$ty).map(Self)
+                }
+            }
+        )*
+    };
+}
+
+first_child_accessors!(
+    KeyName,
+    ArgList,
+    Path,
+    BlockExpr,
+    StringExpr,
+    Name,
+    NameRef,
+    TypeAnnotation,
+    ParamList,
+    CatchClause,
+    ThrowsClause,
+    MemberList,
+    TypeParamList,
+    ImportPath,
+    DottedPrefix,
+    ComputedName,
+);
 
 macro_rules! syntax_accessors {
     ($($ty:ident),*) => {
