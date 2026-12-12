@@ -342,6 +342,45 @@ fn reading_a_filter_result_reaches_only_as_far_as_it_reads() {
 }
 
 #[test]
+fn appending_preserves_the_versions_captured_in_a_loop() {
+    let text = "let mut xs: List<Int> = []
+let versions = for i in 0..384 {
+    let previous = xs
+    xs := xs + [i]
+    fn last(): Int { if previous.len() == 0 { -1 } else { previous[-1] } }
+    last
+}
+[versions[0](), versions[33](), versions[255](), versions[383](), xs.len(), xs[-1], xs[29..34]]";
+    assert_eq!(
+        value(text),
+        "[-1, 32, 254, 382, 384, 383, [29, 30, 31, 32, 33]]"
+    );
+}
+
+#[test]
+fn a_break_and_an_unread_failure_in_an_append_loop() {
+    let text = "let mut xs: List<Int> = []
+for i in 0..200 {
+    if i == 100 { break }
+    xs := xs + [if i == 50 { 1 // 0 } else { i }]
+}
+[xs.len(), xs[49], xs[51], xs[-1]]";
+    assert_eq!(value(text), "[100, 49, 51, 99]");
+}
+
+#[test]
+fn length_and_last_item_can_be_read_between_appends() {
+    let text = "let mut xs: List<Int> = []
+let mut sum = 0
+for i in 0..100 {
+    xs := xs + [i]
+    sum += xs[-1] + xs.len()
+}
+[xs.len(), sum]";
+    assert_eq!(value(text), "[100, 10000]");
+}
+
+#[test]
 fn indexing_a_growing_prefix_never_needs_its_failing_tail() {
     let text = numbers(4097)
         + "

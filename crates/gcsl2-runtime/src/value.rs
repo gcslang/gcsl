@@ -11,6 +11,7 @@ use crate::ir::{BodyId, FragmentId};
 use crate::key::Key;
 use crate::lazy::{Lazy, dismantle};
 
+mod joined;
 mod list_index;
 
 /// A value a program computes.
@@ -720,6 +721,7 @@ impl Value {
                 Ok(mut data) => {
                     let mut parts = match &mut data.known {
                         Known::Own(items) => std::mem::take(items).into_vec(),
+                        Known::Joined(joined) => joined.take_parts(),
                         Known::View { base, .. } => {
                             // Let go of the base here: the view's own drop
                             // then has nothing to do but drop the empty
@@ -815,6 +817,8 @@ fn deepest(items: &[Lazy]) -> u32 {
 enum Known {
     /// Slots of its own.
     Own(Box<[Lazy]>),
+    /// Flat blocks shared with preceding versions, combined on demand.
+    Joined(Box<joined::Joined>),
     /// Slots `from..to` of `base`'s, which are its own: a view.
     View { base: List, from: u32, to: u32 },
 }
@@ -823,6 +827,7 @@ impl Drop for ListData {
     fn drop(&mut self) {
         let mut parts = match &mut self.known {
             Known::Own(items) => std::mem::take(items).into_vec(),
+            Known::Joined(joined) => joined.take_parts(),
             Known::View { .. } => Vec::new(),
         };
         if let Some(rest) = self.rest.take() {
@@ -1012,7 +1017,7 @@ impl List {
     /// it reads, counts it so, as each rest it makes holds the same list.
     pub(crate) fn held_depth(&self) -> u32 {
         let known = match &self.0.known {
-            Known::Own(_) => self.viewed_depth(),
+            Known::Own(_) | Known::Joined(_) => self.viewed_depth(),
             Known::View { base, .. } => base.viewed_depth(),
         };
         known.max(self.rest().map_or(0, Lazy::depth))
@@ -1023,7 +1028,11 @@ impl List {
         let viewed = &self.0.viewed_depth;
         match viewed.load(Ordering::Relaxed) {
             UNKNOWN_DEPTH => {
-                let depth = deepest(self.known()).min(UNKNOWN_DEPTH - 1);
+                let depth = match &self.0.known {
+                    Known::Joined(joined) => joined.depth(),
+                    _ => deepest(self.known()),
+                }
+                .min(UNKNOWN_DEPTH - 1);
                 viewed.store(depth, Ordering::Relaxed);
                 depth
             }
@@ -1035,7 +1044,23 @@ impl List {
     pub(crate) fn known(&self) -> &[Lazy] {
         match &self.0.known {
             Known::Own(items) => items,
+            Known::Joined(joined) => joined.slots(),
             Known::View { base, from, to } => &base.known()[*from as usize..*to as usize],
+        }
+    }
+
+    /// Count or read the known items without flattening a join.
+    fn known_len(&self) -> usize {
+        match &self.0.known {
+            Known::Joined(joined) => joined.len,
+            _ => self.known().len(),
+        }
+    }
+
+    fn known_item(&self, at: usize) -> Option<&Lazy> {
+        match &self.0.known {
+            Known::Joined(joined) => joined.get(at),
+            _ => self.known().get(at),
         }
     }
 
@@ -1080,7 +1105,7 @@ impl List {
     /// The base and the positions in it of its known items `from..to`.
     fn view_of(&self, from: usize, to: usize) -> (List, u32, u32) {
         let (base, offset) = match &self.0.known {
-            Known::Own(_) => (self.clone(), 0),
+            Known::Own(_) | Known::Joined(_) => (self.clone(), 0),
             Known::View { base, from, .. } => (base.clone(), *from as usize),
         };
         let position =
@@ -1109,7 +1134,21 @@ impl List {
     /// How many items it has, if its length is known: it has no rest, or
     /// each rest down its chain has been computed.
     pub fn len(&self) -> Option<usize> {
-        self.finished().map(<[Lazy]>::len)
+        match self.rest() {
+            None => Some(self.known_len()),
+            Some(_) => self.finished().map(<[Lazy]>::len),
+        }
+    }
+
+    /// A single item after the length is known, including an index
+    /// counted from the end. A joined list need not be flattened.
+    pub(crate) fn finished_item(&self, at: usize) -> &Lazy {
+        match self.rest() {
+            None => self
+                .known_item(at)
+                .expect("index checked against the length"),
+            Some(_) => &self.finished().expect("its end was reached")[at],
+        }
     }
 
     /// Whether it has no items, if that is known without computing a rest.

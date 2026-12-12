@@ -54,15 +54,15 @@ impl List {
     /// check whether the list is finished.
     pub(crate) fn item(&self, target: usize) -> Result<Option<Lazy>, Cursor> {
         let Some(rest) = &self.0.rest else {
-            return Ok(self.known().get(target).cloned());
+            return Ok(self.known_item(target).cloned());
         };
         if let Some(whole) = rest.whole.get() {
             return Ok(whole.known().get(target).cloned());
         }
-        if let Some(item) = self.known().get(target) {
+        if let Some(item) = self.known_item(target) {
             return Ok(Some(item.clone()));
         }
-        let prefix = self.known().len();
+        let prefix = self.known_len();
         let mut cursor = if target == usize::MAX || target - prefix < STRIDE {
             Cursor::new(self)
         } else {

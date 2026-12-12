@@ -104,7 +104,7 @@ impl Machine<'_> {
                 self.code().node(index_node).span,
             ));
         };
-        self.force_at(&list.finished().expect("its end was reached")[at], need);
+        self.force_at(list.finished_item(at), need);
         Ok(())
     }
 
@@ -527,11 +527,8 @@ impl Machine<'_> {
     /// The list `a + b`: their items, sharing their slots, with a rest if
     /// either has one, which nothing is computed to find.
     pub(super) fn join(&self, left: &List, right: &List, span: gcsl2_diagnostics::Span) -> List {
-        match left.finished() {
-            Some(items) => {
-                let items: Vec<Lazy> = items.iter().chain(right.known()).cloned().collect();
-                List::with_rest(items, right.rest().cloned())
-            }
+        match left.appended(right) {
+            Some(list) => list,
             None => {
                 let rest = self.joined(left.rest().cloned(), std::slice::from_ref(right), span);
                 left.known_from(0, rest)
