@@ -347,6 +347,31 @@ fn unguarded_parameter_bounds_stop_before_the_function_body() {
 }
 
 #[test]
+fn checking_a_generic_argument_follows_guarded_bounds_once() {
+    for shape in ["List<$>", "{ next: $? }", "Type<$>", "{ [1]: $ }"] {
+        let (bound, other) = (shape.replace('$', "T"), shape.replace('$', "U"));
+        let text = format!("type A<T: {bound}> = {{ value: T }}\ntype B<U: {other}> = A<U>\n1");
+        assert_eq!(value(&text), "1", "{text}");
+    }
+    let invalid = "type A<T: List<T>> = { value: T }\ntype B<U: { next: U }> = A<U>\n1";
+    let message = failure(invalid);
+    assert!(message.contains("List<U>"), "{message}");
+
+    // Seeing the recursive parameter first must not hide a later
+    // trait whose implementations have yet to be declared.
+    let types = "type Score = trait { fn score(): Int }
+                 type A<T: { next: T?; item: Score }> = { value: T }
+                 type B<U: { next: U?; item: Int }> = A<U>";
+    assert_eq!(
+        value(&format!(
+            "{types}\nimpl Score for Int {{ fn score(): Int {{ this }} }}\n1"
+        )),
+        "1"
+    );
+    assert!(failure(&format!("{types}\n1")).contains("Score"));
+}
+
+#[test]
 fn structures_can_guard_a_recursive_parameter_bound() {
     values(&[
         ("fn first<T: List<T>>(items: T) { items[0] }\n1", "1"),

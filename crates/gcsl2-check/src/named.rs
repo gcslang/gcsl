@@ -1958,29 +1958,30 @@ pub(crate) fn shown_name(name: &str) -> String {
         .join("::")
 }
 
-/// Whether `ty` holds a trait anywhere in its structure.
+/// Whether `ty` holds a trait anywhere in its structure or its parameters'
+/// bounds. A guarded bound can lead back to the same parameter, as in
+/// `T: List<T>`. Inspect each bound once and keep looking in the others.
 fn holds_trait(ty: &Ty) -> bool {
-    match ty {
-        Ty::Named(named) => named.def.is_trait() || named.args.iter().any(holds_trait),
-        Ty::Union(members) | Ty::Tuple(members) => members.iter().any(holds_trait),
-        Ty::List(element) | Ty::Type(element) | Ty::Exact(element) => holds_trait(element),
-        Ty::Object(object) => {
-            object.fields().iter().any(|(_, field)| holds_trait(field))
-                || object
-                    .keyed_fields()
-                    .iter()
-                    .any(|(_, field)| holds_trait(field))
-                || object
-                    .rests()
-                    .iter()
-                    .any(|(key, value)| holds_trait(key) || holds_trait(value))
+    if matches!(ty, Ty::Any) {
+        return false;
+    }
+    let mut followed = HashSet::new();
+    let mut pending = Vec::new();
+    let mut bound = ty.clone();
+    loop {
+        if each_named(&bound, &mut |named| named.def.is_trait()) {
+            return true;
         }
-        Ty::Function(function) => {
-            function.params.iter().any(|param| holds_trait(&param.ty))
-                || holds_trait(&function.result)
-        }
-        Ty::Var(var) => holds_trait(&var.bound()),
-        _ => false,
+        bound.any_var(|var| {
+            if followed.insert(Arc::as_ptr(var)) {
+                pending.push(var.bound());
+            }
+            false
+        });
+        let Some(next) = pending.pop() else {
+            return false;
+        };
+        bound = next;
     }
 }
 
