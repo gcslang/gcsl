@@ -118,6 +118,40 @@ let bad = Box<String>{ value = "pkg" }
 }
 
 #[test]
+fn trait_bounds_consider_individual_members_of_nested_aliases() {
+    for (a, b, needed, allowed) in [
+        ("Choice<String>", "Choice<Bool>", "A | None", "B | Float"),
+        ("Choice<String>", "Choice<Bool>", "A | A", "B | B"),
+        (
+            "Int | List<A>",
+            "Int | { next: B? }",
+            "A | None",
+            "B | String",
+        ),
+    ] {
+        check(
+            &format!(
+                r#"import "inspect"
+type Source<T> = trait {{ fn first(): T }}
+type Box<T> = distinct {{ value: T }}
+type Choice<T> = Int | T
+type A = {a}
+type B = {b}
+type Needed = {needed}
+type Allowed = {allowed}
+impl<T: Allowed> Source<T> for Box<T> {{ fn first(): T {{ this.value }} }}
+fn accepts(x: Any, t: Type) {{ x is t }}
+let item: Source<Needed> = Box<Int>{{ value = 1 }}
+[item.first(), inspect.implements(Box<Int>, Source<Needed>), accepts(item, Source<Needed>),
+ Source<Needed> == Box<Int>, inspect.implements(Box<String>, Source<Needed>),
+ inspect.implements(Box<Bool>, Source<Needed>)]"#
+            ),
+            "[1, true, true, true, false, false]",
+        );
+    }
+}
+
+#[test]
 fn a_receiver_parameter_not_in_the_trait_takes_its_specialized_bound() {
     for params in ["T, U: T", "U: T, T"] {
         check(

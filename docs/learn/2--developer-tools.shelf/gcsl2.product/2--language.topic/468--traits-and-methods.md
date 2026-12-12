@@ -461,6 +461,13 @@ An `impl` can use one parameter to bound another. For example, in
 `Duo<Int, Int>` and excludes `Duo<Int, String>`. The second type must fit
 inside `Int` whichever parameter the `impl` declares first.
 
+A union in a bound keeps each of its alternatives, even through an
+alias. Suppose `type Scalar = Int | Bool` and
+`impl<T: Scalar | String> Source<T> for Box<T>`. A `Source<Int | None>`
+accepts `Box<Int>`. Of the types the `impl` allows, only `Int` fits the
+requested result. A test against the trait held in a variable and
+`inspect.implements` make the same choice.
+
 An `impl` can also depend on another implementation of the same trait.
 For example, `impl<T: Source<T>> Source<T> for Box<T>` gives
 `Box<Int>` a `Source<Int>` implementation only if `Int` itself implements

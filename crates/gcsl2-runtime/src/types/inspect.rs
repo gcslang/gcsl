@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use super::{Branch, Fitting, InspectedImpl, Program, RtNamed, RtType, TypeDefKind};
+use super::{Branch, Fitting, InspectedImpl, Program, RtNamed, RtType, TestedAliases, TypeDefKind};
 
 impl Program {
     /// Follow aliases, stopping at a trait. A trait's implementation types
@@ -67,22 +67,32 @@ impl<'p> Fitting<'p> {
         if self.fits(bound, arg) {
             return Some(bound.clone());
         }
-        fn parts(ty: &RtType) -> &[RtType] {
-            match ty {
-                RtType::Union(parts) => parts,
-                _ => std::slice::from_ref(ty),
-            }
-        }
-        let arg = self.program.inspected_base(arg);
-        let bound = self.program.inspected_base(bound);
         let mut common = Vec::new();
-        for (ty, other) in [(&arg, &bound), (&bound, &arg)] {
-            common.extend(
-                parts(ty)
-                    .iter()
-                    .filter(|part| self.fits(part, other))
-                    .cloned(),
-            );
+        for (ty, other) in [(arg, bound), (bound, arg)] {
+            // We already tried the whole type in both directions.
+            if !matches!(ty, RtType::Union(_) | RtType::Named(_)) {
+                continue;
+            }
+            // As in Head::kept, an alias can name a union even inside
+            // another union. Only one of its alternatives need fit.
+            // Stay in this comparison so recursive impls remain guarded.
+            let mut seen = TestedAliases::default();
+            let mut pending = vec![ty.clone()];
+            while let Some(part) = pending.pop() {
+                match &part {
+                    RtType::Never => {}
+                    RtType::Union(items) => pending.extend(items.iter().rev().cloned()),
+                    RtType::Named(named)
+                        if matches!(self.program.type_def(named.def).kind, TypeDefKind::Alias) =>
+                    {
+                        if !seen.repeated(&part) {
+                            pending.push(self.alias_payload(named));
+                        }
+                    }
+                    _ if self.fits(&part, other) => common.push(part),
+                    _ => {}
+                }
+            }
         }
         let common = RtType::union(common);
         (!matches!(common, RtType::Never)).then_some(common)

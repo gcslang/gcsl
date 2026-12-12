@@ -372,10 +372,15 @@ impl Head {
                 bound
             } else {
                 Ty::union(
-                    ty.members()
+                    ty.narrowing_members()
                         .iter()
                         .filter(|part| part.fits(&bound))
-                        .chain(bound.members().iter().filter(|part| part.fits(ty)))
+                        .chain(
+                            bound
+                                .narrowing_members()
+                                .iter()
+                                .filter(|part| part.fits(ty)),
+                        )
                         .cloned(),
                 )
             };
