@@ -726,17 +726,10 @@ impl Checker<'_> {
     /// The binding `id` stands for: the one it imports, if an import made
     /// it, through every import between.
     fn imported_binding(&mut self, id: BindingId) -> BindingId {
-        let mut id = id;
-        for _ in 0..64 {
-            let Some(Imported::Name(unit, name)) = self.imported.get(&id).cloned() else {
-                break;
-            };
-            match self.unit_binding(unit, &name, true) {
-                Some(target) if target != id => id = target,
-                _ => break,
-            }
-        }
-        id
+        let Some(Imported::Name(unit, name)) = self.imported.get(&id).cloned() else {
+            return id;
+        };
+        self.unit_binding(unit, &name, true).unwrap_or(id)
     }
 
     /// Checks the properties put on `statement`, which is not a definition,

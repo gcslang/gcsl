@@ -826,6 +826,46 @@ fn export_of_everything_a_directory_shares() {
     );
 }
 
+#[test]
+fn a_named_reexport_can_return_to_another_binding_in_the_same_directory() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/a/a.gcsl", "z = 42\nexport y as x from b"),
+        ("/proj/b/b.gcsl", "export z as y from a"),
+        ("/proj/main.gcsl", "import x from a\nx"),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "42");
+}
+
+#[test]
+fn named_reexports_follow_long_chains_but_stop_at_a_repeated_binding() {
+    let chain: Vec<_> = (0..96)
+        .map(|i| {
+            (
+                format!("/proj/u{i}/a.gcsl"),
+                format!("export x from u{}", i + 1),
+            )
+        })
+        .collect();
+    let mut files = vec![
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/main.gcsl",
+            "import x from u0\nimport u0\n[x, u0.x, u0]",
+        ),
+    ];
+    files.extend(
+        chain
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str())),
+    );
+    files.push(("/proj/u96/a.gcsl", "x = 42"));
+    assert_eq!(value(&files, "/proj/main.gcsl"), "[42, 42, { x = 42 }]");
+    *files.last_mut().unwrap() = ("/proj/u96/a.gcsl", "export x from u0");
+    let errors = failure(&files, "/proj/main.gcsl");
+    assert!(errors.contains("declares no `x`"), "{errors}");
+}
+
 /// Directories that `export *` from each other share each other's names,
 /// and so does one that exports from either, through both.
 #[test]

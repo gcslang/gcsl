@@ -2323,12 +2323,10 @@ impl Checker<'_> {
     /// As `unit_binding`, retaining the place of a public statement
     /// whose binding is still pending when tooling records declarations.
     pub(crate) fn unit_name(&mut self, id: UnitId, name: &str, check: bool) -> Option<UnitName> {
-        /// How many imports of one name a lookup follows, past which they
-        /// lead round in a circle.
-        const MAX_HOPS: usize = 64;
         let mut unit = id;
         let mut name: Arc<str> = name.into();
-        for _ in 0..MAX_HOPS {
+        let mut followed = HashSet::new();
+        loop {
             if check && self.answering {
                 // As for a name read in a unit's chain: see `lookup`. A
                 // name the unit does not share is not there either way.
@@ -2361,13 +2359,17 @@ impl Checker<'_> {
             };
             match self.imported.get(&found) {
                 Some(Imported::Name(next, next_name)) => {
+                    // A chain may revisit a directory under another name.
+                    // Only following the same binding again closes a cycle.
+                    if !followed.insert(found) {
+                        return None;
+                    }
                     unit = *next;
                     name = next_name.clone();
                 }
                 _ => return Some(UnitName::Bound(found)),
             }
         }
-        None
     }
 
     /// The value of `imported`, which an import binding refers to, read
