@@ -3868,6 +3868,18 @@ impl Checker<'_> {
         function: &Arc<FnTy>,
     ) -> Option<Arc<FnTy>> {
         let info = &self.impls[candidate.index];
+        if info.vars.is_empty() && info.trait_def.is_none() {
+            // Only This can come from the receiver. Most methods of
+            // Object never mention it, even on a very wide receiver.
+            let this = OnceCell::new();
+            let specialized = Ty::Function(function.clone()).substitute_with(&|id| {
+                (id == info.this.id()).then(|| this.get_or_init(|| this_type(receiver)).clone())
+            });
+            let Ty::Function(function) = specialized else {
+                unreachable!()
+            };
+            return Some(function);
+        }
         let mut map = type_args(info, receiver, span);
         let this = this_type(receiver);
         map.insert(info.this.id().clone(), this.clone());

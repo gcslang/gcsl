@@ -203,6 +203,20 @@ impl Receiver {
 
     /// The value types of all fields this key could name.
     pub(crate) fn value_at(&self, key: &Ty) -> Option<Ty> {
+        if let Some(scalar) = Scalar::of(key)
+            && self.objects.iter().all(|object| object.is_plain())
+        {
+            let Scalar::Literal(Literal::String(name)) = scalar else {
+                return None;
+            };
+            let mut values = self
+                .objects
+                .iter()
+                .filter_map(|object| object.last_field(name).cloned())
+                .peekable();
+            values.peek()?;
+            return Some(Ty::union(values));
+        }
         let mut values = self
             .members()
             .iter()
@@ -634,6 +648,23 @@ mod tests {
             ]
         );
         assert_eq!(receiver.value_at(&name("x")), Some(Ty::Bytes));
+    }
+
+    #[test]
+    fn literal_get_uses_the_last_listing_without_enumerating_plain_records() {
+        for count in [0, 30, 31, 32, 99] {
+            let mut fields = vec![("name".into(), Ty::Int)];
+            fields.extend((0..count).map(|i| (format!("field{i}").into(), Ty::Bool)));
+            fields.push(("name".into(), Ty::String));
+            let row = Arc::new(ObjectTy::new(fields));
+            assert_eq!(row.field("name"), Some((0, &Ty::Int)));
+            let receiver = Receiver::of(&Ty::Object(row)).unwrap();
+            assert_eq!(receiver.value_at(&name("name")), Some(Ty::String));
+            assert_eq!(receiver.value_at(&name("a")), None);
+            assert_eq!(receiver.value_at(&name("z")), None);
+            assert_eq!(receiver.value_at(&Ty::None), None);
+            assert!(receiver.entries.get().is_none());
+        }
     }
 
     #[test]

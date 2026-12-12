@@ -913,17 +913,21 @@ impl NameIndex {
         Self((len >= Self::MIN_FIELDS).then(|| Arc::new(OnceLock::new())))
     }
 
-    /// The first matching entry, including when an unfinished program
-    /// declares the same name more than once.
-    fn position<T>(&self, entries: &[(Arc<str>, T)], name: &str) -> Option<usize> {
-        let Some(index) = &self.0 else {
-            return entries.iter().position(|(key, _)| &**key == name);
-        };
-        let order = index.get_or_init(|| {
+    /// Stable order keeps equal names in their original source order.
+    fn order<T>(&self, entries: &[(Arc<str>, T)]) -> Option<&[usize]> {
+        Some(self.0.as_ref()?.get_or_init(|| {
             let mut order: Vec<_> = (0..entries.len()).collect();
             order.sort_by_key(|&i| &entries[i].0);
             order.into_boxed_slice()
-        });
+        }))
+    }
+
+    /// The first matching entry, including when an unfinished program
+    /// declares the same name more than once.
+    fn position<T>(&self, entries: &[(Arc<str>, T)], name: &str) -> Option<usize> {
+        let Some(order) = self.order(entries) else {
+            return entries.iter().position(|(key, _)| &**key == name);
+        };
         let at = order.partition_point(|&i| &*entries[i].0 < name);
         let &i = order.get(at)?;
         (&*entries[i].0 == name).then_some(i)
@@ -1243,6 +1247,21 @@ impl ObjectTy {
     pub fn field(&self, name: &str) -> Option<(usize, &Ty)> {
         let i = self.field_index.position(&self.fields, name)?;
         Some((i, &self.fields[i].1))
+    }
+
+    /// Object methods enumerate the last listing of a repeated name.
+    pub(crate) fn last_field(&self, name: &str) -> Option<&Ty> {
+        let Some(order) = self.field_index.order(&self.fields) else {
+            return self
+                .fields
+                .iter()
+                .rev()
+                .find(|(key, _)| &**key == name)
+                .map(|(_, ty)| ty);
+        };
+        let end = order.partition_point(|&i| &*self.fields[i].0 <= name);
+        let i = *order[..end].last()?;
+        (&*self.fields[i].0 == name).then_some(&self.fields[i].1)
     }
 
     /// The runtime shape of objects of this type: its named fields, then
@@ -1708,9 +1727,16 @@ impl Ty {
     /// The type with each type parameter in `map`, by its identity,
     /// replaced by the type it maps to.
     pub fn substitute(&self, map: &HashMap<DeclId, Ty>) -> Ty {
-        let each = |ty: &Ty| ty.substitute(map);
+        self.substitute_with(&|id| map.get(id).cloned())
+    }
+
+    /// Look up a replacement only when its parameter is reached. In
+    /// particular, a method need not construct a widened `This` for
+    /// every field of its receiver if its signature never uses it.
+    pub(crate) fn substitute_with(&self, replacement: &dyn Fn(&DeclId) -> Option<Ty>) -> Ty {
+        let each = |ty: &Ty| ty.substitute_with(replacement);
         match self {
-            Ty::Var(var) => map.get(&var.id).cloned().unwrap_or_else(|| self.clone()),
+            Ty::Var(var) => replacement(&var.id).unwrap_or_else(|| self.clone()),
             Ty::List(element) => Ty::List(Arc::new(each(element))),
             Ty::Tuple(items) => Ty::Tuple(items.iter().map(each).collect()),
             Ty::Object(object) => {
