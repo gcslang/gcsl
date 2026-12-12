@@ -889,6 +889,39 @@ fn types_are_values() {
 }
 
 #[test]
+fn typeof_preserves_sharing_in_inferred_runtime_records() {
+    use gcsl2::{RtType, Value};
+    use std::fmt::Write;
+    use std::sync::Arc;
+
+    let mut text = String::from("let item0 = { key = 1 }\n");
+    for i in 0..12 {
+        writeln!(
+            text,
+            "let item{} = {{ left = item{i}; right = item{i} }}",
+            i + 1
+        )
+        .unwrap();
+    }
+    let mut sources = SourceMap::new();
+    let outcome = run(&mut sources, "shared", &format!("{text}typeof item12"));
+    assert!(outcome.diagnostics.is_empty());
+    let Some(Value::Type(ty)) = outcome.value else {
+        panic!("expected a type")
+    };
+    let RtType::Object(object) = ty.as_ref() else {
+        panic!("expected a record")
+    };
+    let [(_, _, RtType::Object(left)), (_, _, RtType::Object(right))] = object.fields.as_slice()
+    else {
+        panic!("expected two record fields")
+    };
+    assert!(Arc::ptr_eq(left, right));
+    text.push_str("[typeof item12 == typeof item12, typeof item12 == typeof item11]");
+    assert_eq!(value(&text), "[true, false]");
+}
+
+#[test]
 fn types_that_refer_to_themselves_are_compared_as_values() {
     values(&[
         (

@@ -32,6 +32,41 @@ use crate::{Checker, Ty, Typed};
 /// place among the declaration's parameters.
 type Params = HashMap<DeclId, u32>;
 
+/// One walk of a borrowed type, with one fixed set of parameters. Each
+/// declaration's target gets its own walk, since its parameter numbers
+/// need not have the same meaning. A forward alias makes the entire walk
+/// provisional, even if it appears several declarations down.
+#[derive(Default)]
+struct Lowering {
+    pending: bool,
+    visits: usize,
+    done: HashMap<Branch, RtType>,
+}
+
+/// Inferred records and tuples can refer to the same child repeatedly.
+/// Follow their allocations so the runtime type shares those children too.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Branch {
+    Tuple(*const [Ty]),
+    Union(*const [Ty]),
+    Object(*const crate::ty::ObjectTy),
+    Function(*const crate::ty::FnTy),
+    Named(*const NamedTy),
+}
+
+impl Branch {
+    fn of(ty: &Ty) -> Option<Self> {
+        Some(match ty {
+            Ty::Tuple(items) => Self::Tuple(Arc::as_ptr(items)),
+            Ty::Union(items) => Self::Union(Arc::as_ptr(items)),
+            Ty::Object(object) => Self::Object(Arc::as_ptr(object)),
+            Ty::Function(function) => Self::Function(Arc::as_ptr(function)),
+            Ty::Named(named) => Self::Named(Arc::as_ptr(named)),
+            _ => return None,
+        })
+    }
+}
+
 /// Remember whether a declaration can be a value at the same time as
 /// putting it in the table. Walking an alias chain at every use would
 /// repeat the work of making its runtime meaning.
@@ -198,19 +233,24 @@ impl Checker<'_> {
     /// parameters in `params` as the parameters of the declaration whose
     /// meaning it is. `None` if it cannot be kept.
     pub(crate) fn rt_type(&mut self, ty: &Ty, params: &Params) -> Option<RtType> {
-        self.lower_type(ty, params, &mut false).ok()
+        self.lower_type(ty, params, &mut Lowering::default()).ok()
     }
 
-    /// A declaration that uses a forward alias must be checked again
-    /// when the alias resolves, even if the two are several uses apart.
     fn lower_type(
         &mut self,
         ty: &Ty,
         params: &Params,
-        pending: &mut bool,
+        walk: &mut Lowering,
     ) -> Result<RtType, Unavailable> {
-        let mut each = |this: &mut Self, ty: &Ty| this.lower_type(ty, params, pending);
-        Ok(match ty {
+        walk.visits += 1;
+        if walk.visits > 32
+            && let Some(key) = Branch::of(ty)
+            && let Some(done) = walk.done.get(&key)
+        {
+            return Ok(done.clone());
+        }
+        let mut each = |this: &mut Self, ty: &Ty| this.lower_type(ty, params, walk);
+        let lowered = match ty {
             Ty::Int => RtType::Int,
             Ty::Float => RtType::Float,
             Ty::Bool => RtType::Bool,
@@ -285,7 +325,7 @@ impl Checker<'_> {
                     args.push(each(self, arg)?);
                 }
                 match entry.state {
-                    RuntimeState::Pending => *pending = true,
+                    RuntimeState::Pending => walk.pending = true,
                     RuntimeState::PerCallLambda => return Err(Unavailable::PerCallLambda),
                     RuntimeState::Ready => {}
                 }
@@ -300,7 +340,13 @@ impl Checker<'_> {
             Ty::Exact(inner) => RtType::Exact(Arc::new(each(self, inner)?)),
             Ty::Lambda(_) => return Err(Unavailable::PerCallLambda),
             Ty::Error => return Err(Unavailable::Other),
-        })
+        };
+        if walk.visits > 32
+            && let Some(key) = Branch::of(ty)
+        {
+            walk.done.insert(key, lowered.clone());
+        }
+        Ok(lowered)
     }
 
     /// The place in the program's table of `def`, a type declaration,
@@ -346,11 +392,11 @@ impl Checker<'_> {
                 (param.id().clone(), position)
             })
             .collect();
-        let mut pending = false;
-        match self.lower_type(&def.target(), &params, &mut pending) {
+        let mut walk = Lowering::default();
+        match self.lower_type(&def.target(), &params, &mut walk) {
             Ok(target) => {
                 self.builder.set_type_def(index, target);
-                if pending {
+                if walk.pending {
                     entry.state = RuntimeState::Pending;
                     self.rt_defs.insert(def.id().clone(), entry);
                 }
