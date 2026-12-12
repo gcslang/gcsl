@@ -110,10 +110,10 @@ def strings(n):
 def definitions(directory, n):
     # Checking a module asks for every answer. Put the caller on either
     # side of the callee, and include a wide independent control.
-    for case in ("independent", "forward", "reverse"):
+    for case in ("independent", "forward", "reverse", "merged"):
         with tempfile.TemporaryDirectory(dir=directory) as module:
             path = Path(module)
-            (path / "mod.gcsl").write_text("")
+            (path / "mod.gcsl").write_text("version = 3\n" if case == "merged" else "")
             functions = ["fn f0(): Int { 1 }\n"]
             for i in range(1, n):
                 body = "1" if case == "independent" else f"f{i-1}()"

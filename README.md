@@ -127,7 +127,8 @@ Both Python scripts take a second executable for alternating comparisons
 and check their results. The default suites cover records and lists.
 The unions suite includes records that repeat values in every column,
 with both literal and wider fields. The definitions suite compares
-independent definitions with call chains in both declaration orders.
+independent definitions with call chains in both declaration orders
+and with a second file in the same directory declaring a field.
 The strings suite builds individual paths and accumulates the same text
 with interpolation and concatenation.
 The effects suite checks independent files and a chain of dependencies,

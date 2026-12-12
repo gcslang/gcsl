@@ -595,8 +595,15 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
             reads,
         );
     }
-    // The names each file's definitions read, for those that name them.
-    let mut def_reads: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
+    // Walk backwards from fields to the definitions that depend on
+    // them. A chain of calls with no field reads costs only one scan,
+    // even when every definition in the chain is a statement here.
+    let mut callers: HashMap<Arc<str>, Vec<Arc<str>>> = HashMap::new();
+    let mut record = |name: Arc<str>, syntax: &SyntaxNode| {
+        for read in name_references(syntax) {
+            callers.entry(read).or_default().push(name.clone());
+        }
+    };
     for (_, statements) in files {
         for statement in statements {
             let def = match statement {
@@ -608,10 +615,7 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
                 && def.prefix().is_none()
                 && let Some(name) = def.name().and_then(|name| name.text())
             {
-                def_reads
-                    .entry(name.into())
-                    .or_default()
-                    .extend(names_read(def.syntax()));
+                record(name.into(), def.syntax());
             }
             if let Stmt::Impl(implementation) = statement {
                 for value in implementation
@@ -622,21 +626,31 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
                     if let (Some(name), Some(initializer)) =
                         (value.name().and_then(|name| name.text()), value.value())
                     {
-                        def_reads
-                            .entry(name.into())
-                            .or_default()
-                            .extend(names_read(initializer.syntax()));
+                        record(name.into(), initializer.syntax());
                     }
                 }
             }
         }
     }
-    // The file and statement that declares each public field.
-    let mut declared_by: HashMap<Arc<str>, Vec<(usize, usize)>> = HashMap::new();
+    // Statements in one file run in order. Only its last required
+    // statement matters. Visit the fields backwards, so the first
+    // visit to a name settles it for this file, including in cycles.
+    let mut requires: HashMap<Arc<str>, Vec<(usize, usize)>> = HashMap::new();
+    let mut pending = Vec::new();
     for (file, (_, statements)) in files.iter().enumerate() {
-        for (index, statement) in statements.iter().enumerate() {
+        for (index, statement) in statements.iter().enumerate().rev() {
             if let Some(name) = field_declared(statement) {
-                declared_by.entry(name).or_default().push((file, index));
+                pending.push(name);
+                while let Some(name) = pending.pop() {
+                    let places = requires.entry(name.clone()).or_default();
+                    if places.last().is_some_and(|&(other, _)| other == file) {
+                        continue;
+                    }
+                    places.push((file, index));
+                    if let Some(users) = callers.get(&name) {
+                        pending.extend(users.iter().cloned());
+                    }
+                }
             }
         }
     }
@@ -652,27 +666,17 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
                 .iter()
                 .map(|statement| {
                     let top_level = reads_at_top_level(statement);
-                    let mut reads = HashSet::new();
+                    let mut needs = HashSet::new();
                     for name in name_references(statement.syntax()) {
                         if top_level && read_set.insert(name.clone()) {
                             read.push(name.clone());
                         }
-                        reads.insert(name);
-                    }
-                    let mut pending: Vec<Arc<str>> = reads.iter().cloned().collect();
-                    while let Some(name) = pending.pop() {
-                        for read in def_reads.get(&name).into_iter().flatten() {
-                            if reads.insert(read.clone()) {
-                                pending.push(read.clone());
-                            }
+                        if let Some(places) = requires.get(&name) {
+                            needs
+                                .extend(places.iter().copied().filter(|&(other, _)| other != file));
                         }
                     }
-                    reads
-                        .iter()
-                        .flat_map(|name| declared_by.get(name).into_iter().flatten())
-                        .filter(|(other, _)| *other != file)
-                        .copied()
-                        .collect()
+                    needs.into_iter().collect()
                 })
                 .collect()
         })
@@ -718,6 +722,18 @@ fn ordering_keeps_file_positions_and_first_reads() {
     let (places, reads) = order(&[marker, functions, fields]);
     assert_eq!(places, [(2, 0), (2, 1), (1, 0), (1, 1), (1, 2)]);
     assert_eq!(reads, [Arc::from("g"), Arc::from("y")]);
+
+    // Both functions need the last field, even around the cycle. The
+    // final unrelated statement of that file can still be checked last.
+    let call = parse(0, "x = first()");
+    let cycle = parse(
+        1,
+        "fn first() { a + second() }\nfn second() { b + first() }",
+    );
+    let bindings = parse(2, "a = 1\nb = 2\nc = 3");
+    let (places, reads) = order(&[call, cycle, bindings]);
+    assert_eq!(places, [(2, 0), (2, 1), (0, 0), (1, 0), (1, 1), (2, 2)]);
+    assert_eq!(reads, [Arc::from("first")]);
 }
 
 /// `index` as a place in a list.
