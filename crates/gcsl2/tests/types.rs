@@ -1645,6 +1645,28 @@ fn scalar_alias_unions_keep_integer_choices_and_strip_marks_as_usual() {
 }
 
 #[test]
+fn dynamic_bounds_use_all_alias_arguments_and_reject_non_types() {
+    let choices = "type Choices<T> = Type<T> | Type<T>
+type Both = Choices<Int> | Choices<String>";
+    let source = format!(
+        r#"{choices}
+fn check(x: Any, kind: Both): Bool {{ x is kind }}
+fn either(kind: Both): Type<Int | String | Bool> {{ kind | Bool }}
+[check(1, Int), check("hi", Int), check("hi", String), either(String) == (String | Bool)]"#
+    );
+    assert_eq!(value(&source), "[true, false, true, true]");
+    for (body, expected) in [
+        ("1 is kind", "`kind` is not a type"),
+        ("kind | Bool", "`|` joins types into a union"),
+    ] {
+        let message = failure(&format!(
+            "{choices} | Bool\nfn check(kind: Both) {{ {body} }}\ntrue"
+        ));
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
+#[test]
 fn dynamic_union_tests_keep_argument_identity_and_test_order() {
     let test = |first: &str, last: &str, expression: &str| {
         let earlier = format!("Id<{first}> | ").repeat(24);

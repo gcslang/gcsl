@@ -577,28 +577,16 @@ impl Checker<'_> {
         right: &crate::expr::Operand,
         span: Span,
     ) -> Option<Typed> {
-        let is_type = |ty: &Ty| {
-            !ty.members().is_empty()
-                && ty
-                    .members()
-                    .iter()
-                    .all(|member| matches!(member, Ty::Type(_) | Ty::Exact(_)))
-        };
-        if !is_type(&left.ty) || !is_type(&right.ty) {
-            return None;
-        }
         // Two types known before the program runs make one.
         if let (Ty::Exact(a), Ty::Exact(b)) = (&left.ty, &right.ty) {
             let union = Ty::written_union([(**a).clone(), (**b).clone()]);
             return Some(self.type_value(&union, span));
         }
-        let bound = |ty: &Ty| {
-            Ty::union(ty.members().iter().map(|member| match member {
-                Ty::Type(inner) | Ty::Exact(inner) => (**inner).clone(),
-                _ => Ty::Never,
-            }))
-        };
-        let ty = Ty::Type(Arc::new(Ty::union([bound(&left.ty), bound(&right.ty)])));
+        let bounds = [
+            Self::dynamic_bound(&left.ty)?,
+            Self::dynamic_bound(&right.ty)?,
+        ];
+        let ty = Ty::Type(Arc::new(Ty::union(bounds)));
         let node = self.add(NodeKind::TypeUnion(left.node, right.node), span);
         Some(Typed::new(node, ty))
     }
@@ -659,7 +647,9 @@ impl Checker<'_> {
     /// the union of the types it fits inside, if every value of it is a
     /// type.
     pub(crate) fn dynamic_bound(ty: &Ty) -> Option<Ty> {
-        let members = ty.members();
+        // Inferred bounds simplify repeated alternatives. Keep the first
+        // expansion of each alias instead of materializing every path.
+        let members = ty.test_members();
         if members.is_empty() {
             return None;
         }

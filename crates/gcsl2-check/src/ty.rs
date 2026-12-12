@@ -1837,7 +1837,7 @@ fn throws_fit(mine: &FnTy, theirs: &FnTy, fitting: &mut Fitting) -> bool {
         return true;
     };
     let anything = |errors: &Ty| {
-        errors.members().iter().any(|member| {
+        errors.test_members().iter().any(|member| {
             matches!(member, Ty::Named(named) if matches!(named.def.kind, DefKind::Enum { .. }))
         })
     };
@@ -2307,6 +2307,36 @@ impl Ty {
     /// of a union that is an alias is replaced by its own members.
     pub fn members(&self) -> Cow<'_, [Ty]> {
         self.flattened(false)
+    }
+
+    /// Whether `members()` would produce at least two alternatives,
+    /// including repeated aliases but excluding `Never`. Avoid expanding
+    /// the entire union just to choose the wording of a diagnostic.
+    pub(crate) fn has_multiple_members(&self) -> bool {
+        fn count(ty: &Ty, counts: &mut HashMap<SharedType, u8>) -> u8 {
+            let members = match ty.unfold() {
+                Ty::Union(members) => members,
+                Ty::Never => return 0,
+                _ => return 1,
+            };
+            let key = SharedType::alias(ty);
+            if let Some(count) = key.as_ref().and_then(|key| counts.get(key)) {
+                return *count;
+            }
+            let mut total = 0;
+            for member in members.iter() {
+                total += count(member, counts);
+                if total >= 2 {
+                    return 2;
+                }
+            }
+            // Only empty and singleton expansions can be visited again.
+            if let Some(key) = key {
+                counts.insert(key, total);
+            }
+            total
+        }
+        count(self, &mut HashMap::new()) >= 2
     }
 
     /// For questions answered by testing any or all of the alternatives.
@@ -4148,15 +4178,27 @@ mod tests {
         }))
     }
 
+    fn alias(ty: Ty, i: u32) -> Ty {
+        let span = Span::new(gcsl2_diagnostics::FileId::from_index(i), Default::default());
+        let id = DeclId::At(span, Role::Type);
+        let def = Arc::new(TypeDef::new(id, "Choice".into(), vec![], DefKind::Alias));
+        def.set_target(ty);
+        Ty::Named(Arc::new(NamedTy::new(def, Vec::new())))
+    }
+
+    #[test]
+    fn counting_alternatives_skips_empty_aliases_but_keeps_repeats() {
+        let empty = (0..32).fold(Ty::Never, |ty, i| {
+            alias(Ty::written_union([ty.clone(), ty]), i)
+        });
+        assert!(!empty.has_multiple_members());
+        let single = alias(Ty::written_union([empty.clone(), Ty::String]), 32);
+        assert!(!Ty::written_union([single.clone(), empty]).has_multiple_members());
+        assert!(Ty::written_union([single.clone(), single]).has_multiple_members());
+    }
+
     #[test]
     fn field_origins_follow_a_shorter_route_to_a_shared_union() {
-        let alias = |ty, i| {
-            let span = Span::new(gcsl2_diagnostics::FileId::from_index(i), Default::default());
-            let id = DeclId::At(span, Role::Type);
-            let def = Arc::new(TypeDef::new(id, "Row".into(), vec![], DefKind::Alias));
-            def.set_target(ty);
-            Ty::Named(Arc::new(NamedTy::new(def, Vec::new())))
-        };
         let key = crate::facts::SymbolKey::BuiltIn("value".into());
         let row = ObjectTy::new(vec![("n".into(), Ty::Int)])
             .with_origins(Some(Arc::from([("n".into(), Arc::from([key.clone()]))])));
@@ -4169,13 +4211,6 @@ mod tests {
 
     #[test]
     fn operational_unions_keep_the_order_of_repeated_aliases() {
-        let alias = |ty, i| {
-            let span = Span::new(gcsl2_diagnostics::FileId::from_index(i), Default::default());
-            let id = DeclId::At(span, Role::Type);
-            let def = Arc::new(TypeDef::new(id, "Choice".into(), vec![], DefKind::Alias));
-            def.set_target(ty);
-            Ty::Named(Arc::new(NamedTy::new(def, Vec::new())))
-        };
         let (mut left, mut right) = (int(1), string("source"));
         for i in 0..20 {
             let a = alias(left, i * 2);

@@ -513,7 +513,7 @@ pub(crate) struct ObjectCall {
 /// Marks each type parameter in `ty` as a type of keys: an object type the
 /// checker makes takes it as its key type.
 fn mark_keyed(ty: &Ty) {
-    for member in ty.members().iter() {
+    for member in ty.test_members().iter() {
         if let Ty::Var(var) = member {
             var.set_keyed();
         }
@@ -4884,13 +4884,15 @@ impl Checker<'_> {
         // fit one. A type parameter's values are any its bound allows,
         // which the trait the object's type is bounded by makes fit, so its
         // value chooses among every method that may take it.
-        let members: Vec<Ty> = ty.members().to_vec();
-        let lacking = members
-            .iter()
-            .any(|member| group.iter().all(|&index| !takes(index, *at, member)));
-        if !ty.holds_var() && (members.is_empty() || lacking) {
-            self.report_no_overload(&shown, &picked, ty, *arg_span);
-            return None;
+        if !ty.holds_var() {
+            let members = ty.test_members();
+            let lacking = members
+                .iter()
+                .any(|member| group.iter().all(|&index| !takes(index, *at, member)));
+            if members.is_empty() || lacking {
+                self.report_no_overload(&shown, &picked, ty, *arg_span);
+                return None;
+            }
         }
         self.overload_choice(set, group, (*at, ty, *slot), span)
     }
@@ -5032,7 +5034,7 @@ impl Checker<'_> {
             {
                 continue;
             }
-            for member in info.bounded.members().iter() {
+            for member in info.bounded.test_members().iter() {
                 if let Ty::Named(named) = member
                     && !named.def.is_alias()
                 {
@@ -5106,7 +5108,7 @@ impl Checker<'_> {
             {
                 continue;
             }
-            for member in info.bounded.members().iter() {
+            for member in info.bounded.test_members().iter() {
                 if let Ty::Named(named) = member
                     && !named.def.is_alias()
                 {
@@ -5145,7 +5147,7 @@ impl Checker<'_> {
             {
                 continue;
             }
-            for member in info.bounded.members().iter() {
+            for member in info.bounded.test_members().iter() {
                 if let Ty::Named(named) = member
                     && !named.def.is_alias()
                 {

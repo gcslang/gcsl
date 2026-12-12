@@ -429,7 +429,7 @@ impl Checker<'_> {
                     "a value of type `Any` can only be passed on until `is` tells its type, as in `if x is Int { x.toString() }`",
                 )
             } else {
-                let what = if object.ty.members().len() > 1 {
+                let what = if object.ty.has_multiple_members() {
                     format!("this can be {}", member.with_article())
                 } else {
                     format!("this is {}", object.ty.with_article())
