@@ -1737,6 +1737,19 @@ fn long_string_reads_preserve_signed_scalar_bounds_across_sources() {
 }
 
 #[test]
+fn a_type_error_does_not_expand_every_path_of_a_shared_record() {
+    use std::fmt::Write;
+    let mut source = String::from("let v0 = { key = \"x\" }\n");
+    for i in 0..32 {
+        writeln!(source, "let v{} = {{ left = v{i}; right = v{i} }}", i + 1).unwrap();
+    }
+    source.push_str("let n: Int = v32\nn");
+    let report = failure(&source);
+    assert!(report.len() < 32_768, "error took {} bytes", report.len());
+    assert!(report.contains("left: { left: ") && report.contains('…'));
+}
+
+#[test]
 fn ranges() {
     values(&[
         ("0..10", "0..10"),

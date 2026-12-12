@@ -635,6 +635,15 @@ fn a_directory_object_holds_its_definitions() {
 }
 
 #[test]
+fn definitions_distinguish_otherwise_identical_objects_in_errors() {
+    let report = failure(&format!(
+        "{TEST}let a = {{ test one() {{ 1 }} }}\nlet b = {{ test two() {{ 1 }} }}\nfn f(c: Bool) {{ if c {{ a }} else {{ b }} }}\nf(true).test@one()"
+    ));
+    assert!(report.contains("test@one: () -> 1"), "{report}");
+    assert!(report.contains("test@two: () -> 1"), "{report}");
+}
+
+#[test]
 fn an_object_without_the_definition_is_reported() {
     insta::assert_snapshot!(failure(&format!(
         "{TEST}let suite = {{ size = 2; test boots() {{ 1 }} }}\nsuite.test@bots()"

@@ -233,7 +233,7 @@ impl Checker<'_> {
                     shape: Arc::new(function.shape()),
                     params: types,
                     result: each(self, &function.result)?,
-                    written: function.to_string().into(),
+                    written: function.runtime_signature().into(),
                 }))
             }
             Ty::Named(named) if named.def.is_implicit() => {
