@@ -18,7 +18,7 @@ use crate::error::{ErrorKind, EvalError, Sequence};
 use crate::int::Int;
 use crate::ir::{Coercion, NodeId, NodeKind, Program};
 use crate::lazy::Lazy;
-use crate::rest::{JoinTail, Step, calling_fails};
+use crate::rest::{IteratorState, JoinTail, Step, calling_fails};
 use crate::value::{Cursor, Function, List, Next, PreviousWindow, Range, Value};
 
 /// A comparison of two lists whose lengths are being found, before their
@@ -299,7 +299,7 @@ impl Machine<'_> {
                     self.values.push(Value::List(list));
                     return;
                 }
-                let call = self.call_given(pull, iterator.clone(), span, fails);
+                let call = self.call_given(pull, iterator.argument(), span, fails);
                 self.rest_waits(Task::Pulled(pull.clone(), span), &call, false);
             }
         }
@@ -312,7 +312,7 @@ impl Machine<'_> {
     /// and identity.
     fn pull_range(
         &self,
-        iterator: &Lazy,
+        iterator: &IteratorState,
         pull: &Function,
         span: Span,
         fails: bool,
@@ -331,7 +331,7 @@ impl Machine<'_> {
             return Some(List::new(Vec::new()));
         };
         let step = Step::Pull {
-            iterator: Lazy::done(range.into_value()),
+            iterator: IteratorState::Range(range.into_value()),
             pull: pull.clone(),
         };
         let rest = self.next_rest(step, span, fails);
@@ -353,7 +353,7 @@ impl Machine<'_> {
                         let fails = self.calling_fails(&pull) || rest.may_fail();
                         self.next_rest(
                             Step::Pull {
-                                iterator: rest.clone(),
+                                iterator: IteratorState::Lazy(rest.clone()),
                                 pull,
                             },
                             span,
@@ -852,7 +852,7 @@ impl Machine<'_> {
                 let pull = function();
                 let fails = self.calling_fails(&pull);
                 let step = Step::Pull {
-                    iterator: Lazy::done(args[0].clone()),
+                    iterator: IteratorState::Lazy(Lazy::done(args[0].clone())),
                     pull,
                 };
                 List::with_rest(Vec::new(), Some(self.next_rest(step, span, fails)))

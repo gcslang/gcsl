@@ -809,7 +809,9 @@ impl ValueIdentities {
             }
             Step::Pull { iterator, pull } => {
                 recipe.hash.write(b"p");
-                recipe.input(iterator);
+                // A range stored directly has the same recipe as the
+                // already computed argument that dispatch would pass.
+                recipe.input(&iterator.argument());
                 self.function(&mut recipe, pull);
             }
             Step::Convert { source, coercion } => {

@@ -13,9 +13,9 @@
 //! A step that uses up a part of its source moves on to that part's rest,
 //! so no step walks its source's chain from the start again.
 //!
-//! A step holds only lazy values, lists, functions and numbers, so a rest
-//! keeps only what existed when it was made, and lazy values still never
-//! form a cycle: see [`crate::lazy`].
+//! A step holds only lazy values, lists, functions, ranges and numbers.
+//! A rest therefore keeps only what existed when it was made, and lazy
+//! values still never form a cycle: see [`crate::lazy`].
 //!
 //! [`State::Rest`]: crate::lazy::State::Rest
 
@@ -27,6 +27,33 @@ use crate::value::{Function, List, PreviousWindow, Value};
 
 mod joins;
 pub(crate) use joins::JoinTail;
+
+/// A direct range step creates a fresh, already computed range. It fits
+/// in the space the other steps need, with no lazy cell, locks or inputs
+/// of its own. An iterator returned by user code keeps its original cell
+/// even if it happens to contain a range.
+#[derive(Clone)]
+pub(crate) enum IteratorState {
+    Lazy(Lazy),
+    Range(Value),
+}
+
+impl IteratorState {
+    pub(crate) fn computed(&self) -> Option<&Value> {
+        match self {
+            Self::Lazy(lazy) => lazy.computed(),
+            Self::Range(range) => Some(range),
+        }
+    }
+
+    /// The ordinary argument, for fallback calls and fingerprinting.
+    pub(crate) fn argument(&self) -> Lazy {
+        match self {
+            Self::Lazy(lazy) => lazy.clone(),
+            Self::Range(range) => Lazy::done(range.clone()),
+        }
+    }
+}
 
 /// How the items of a list's rest are found.
 #[derive(Clone)]
@@ -64,7 +91,10 @@ pub(crate) enum Step {
     },
     /// The items an iterator gives: `pull` called with `iterator` gives
     /// `[item, rest]`, or `none` at the end.
-    Pull { iterator: Lazy, pull: Function },
+    Pull {
+        iterator: IteratorState,
+        pull: Function,
+    },
     /// The items of the list `source` gives, each converted.
     Convert {
         source: Lazy,
@@ -78,7 +108,11 @@ impl Step {
     pub(crate) fn inputs(&self) -> Vec<Lazy> {
         match self {
             Step::Map { source, .. } | Step::Convert { source, .. } => vec![source.clone()],
-            Step::Pull { iterator, .. } => vec![iterator.clone()],
+            Step::Pull {
+                iterator: IteratorState::Lazy(iterator),
+                ..
+            } => vec![iterator.clone()],
+            Step::Pull { .. } => Vec::new(),
             Step::Filter { source, .. }
             | Step::Window { source, .. }
             | Step::Chunks { source, .. } => source.parts().cloned().collect(),
@@ -98,7 +132,11 @@ impl Step {
         };
         let held = match self {
             Step::Map { source, .. } | Step::Convert { source, .. } => source.depth(),
-            Step::Pull { iterator, .. } => iterator.depth(),
+            Step::Pull {
+                iterator: IteratorState::Lazy(iterator),
+                ..
+            } => iterator.depth(),
+            Step::Pull { .. } => 0,
             // Each rest a step makes holds the same list, so its slots are
             // counted once, not by each rest: see `List::held_depth`.
             Step::Filter { source, .. }
@@ -123,7 +161,11 @@ impl Step {
     pub(crate) fn into_inputs(self, taken: &mut Vec<Lazy>) {
         match self {
             Step::Map { source, .. } | Step::Convert { source, .. } => taken.push(source),
-            Step::Pull { iterator, .. } => taken.push(iterator),
+            Step::Pull {
+                iterator: IteratorState::Lazy(iterator),
+                ..
+            } => taken.push(iterator),
+            Step::Pull { .. } => {}
             Step::Filter { source, .. }
             | Step::Window { source, .. }
             | Step::Chunks { source, .. } => Value::List(source).into_parts(taken),
@@ -143,4 +185,58 @@ pub(crate) fn calling_fails(program: &Program, function: &Function) -> bool {
     code.body(body)
         .entry_node()
         .is_none_or(|entry| code.node_fails(entry))
+}
+
+#[cfg(test)]
+#[test]
+fn an_inline_range_keeps_the_same_pull_identity() {
+    use crate::ir::{NodeKind, ProgramBuilder};
+    use crate::operation::tests::{int, place};
+    use crate::{Graph, LazyValue, Range, Run, RunStop};
+
+    // Every rest holds a step. Saving the range must not make other steps larger.
+    assert!(std::mem::size_of::<Step>() <= 48);
+    let mut builder = ProgramBuilder::new();
+    let body = builder.begin_body(1);
+    let entry = builder.add(NodeKind::Const(Value::None), place(0));
+    builder.set_entry(body, entry);
+    builder.end_body();
+    let root = int(&mut builder, 0);
+    let graph = Arc::new(Graph::new(builder.finish(root)));
+    let pull = Function::new(
+        "end".into(),
+        (graph.program().entry(), body),
+        Box::new([]),
+        None,
+        false,
+    );
+    let rest = |iterator| {
+        let step = Step::Pull {
+            iterator,
+            pull: pull.clone(),
+        };
+        LazyValue(Lazy::rest(step, place(1), None, false))
+    };
+    let bounds = Range {
+        start: Some(5.into()),
+        end: Some(0.into()),
+        inclusive: true,
+    };
+    for value in [
+        Value::Range(bounds.clone()),
+        bounds.stepped((-2).into()).unwrap(),
+    ] {
+        let ordinary = rest(IteratorState::Lazy(Lazy::done(value.clone())));
+        let id = graph.identity(&ordinary);
+        let pending = rest(IteratorState::Range(value.clone()));
+        assert_eq!(id, graph.identity(&pending));
+        // A non-prelude pull still makes the call, which gives no items.
+        let kept = rest(IteratorState::Range(value));
+        let RunStop::Finished(Ok(list)) = Run::for_value(graph.clone(), kept.clone(), true).step()
+        else {
+            panic!("pull failed")
+        };
+        assert_eq!(list.to_string(), "[]");
+        assert_eq!(id, graph.identity(&kept));
+    }
 }
