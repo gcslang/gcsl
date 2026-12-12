@@ -3182,6 +3182,9 @@ impl FitPart {
     }
 }
 
+/// Both inputs keep the keys alive, including fields of temporary types.
+type CompletedFits = HashMap<(FitPart, FitPart), (Ty, Ty, bool)>;
+
 /// Working out whether one type fits another.
 struct Fitting {
     /// Whether an object only fits an object type with the same fields.
@@ -3194,9 +3197,8 @@ struct Fitting {
     assumed: Vec<(Ty, Ty)>,
     /// Small written unions are cheaper to check without indexing.
     alternatives: usize,
-    /// The values keep both keys alive, including fields of temporary
-    /// types. Nothing survives a change of strictness or conversion mode.
-    complete: Option<HashMap<(FitPart, FitPart), (Ty, Ty, bool)>>,
+    /// Nothing survives a change of strictness or conversion mode.
+    complete: Option<CompletedFits>,
 }
 
 impl Fitting {
