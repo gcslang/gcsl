@@ -1703,6 +1703,40 @@ fn components_are_found_without_recursion() {
     assert_eq!(rings[0], [100_000, 100_001, 100_002]);
 }
 
+#[cfg(test)]
+#[test]
+fn checker_text_matches_source_at_every_character_boundary() {
+    use gcsl2_diagnostics::{TextRange, TextSize};
+
+    let file = FileId::from_index(0);
+    let prelude = gcsl2_syntax::parse(file, PRELUDE);
+    let mut checker = Checker::start(Modules::new(), (file, &prelude), false);
+    for source in [
+        "",
+        "x = (1: Int)\ny = (x: Float)",
+        "type `a λ` = List< Int | None >\r\n# 😀\r\n`clé` = \"déjà\"",
+        "a = 1  # value\r\n  - 2\nb = (foo: { count: Int; n: T })",
+        "fn missing(, a:, b) { x = )\n y = (\n # incomplete",
+        "type Broken::\nlet item = `unfinished\n⊕\nvalue = \"🧩",
+    ] {
+        checker.source = gcsl2_syntax::parse(file, source).syntax();
+        let offsets = (0..=source.len()).filter(|&i| source.is_char_boundary(i));
+        for start in offsets.clone() {
+            for end in offsets.clone().filter(|&end| end >= start) {
+                let range = TextRange::new(
+                    TextSize::try_from(start).unwrap(),
+                    TextSize::try_from(end).unwrap(),
+                );
+                assert_eq!(
+                    checker.text(range),
+                    &source[start..end],
+                    "{source:?} {range:?}"
+                );
+            }
+        }
+    }
+}
+
 /// What a global of an answer's part reads, which a program that links
 /// the part gives it.
 #[derive(Clone, Debug)]
@@ -3478,7 +3512,32 @@ impl Checker<'_> {
 
     /// The source text in `range`.
     fn text(&self, range: gcsl2_diagnostics::TextRange) -> String {
-        self.source.text().slice(range).to_string()
+        use gcsl2_diagnostics::TextRange;
+
+        // Rowan's SyntaxText::slice visits every token under its node.
+        // Doing that from the root for each ascription is quadratic.
+        // Find the first token by byte, then walk only the ones we need.
+        let mut text = String::with_capacity(usize::from(range.len()));
+        let mut start = range.start();
+        let mut next = None;
+        while start < range.end() {
+            // next_token can also stop at an empty recovery node.
+            let token = next.unwrap_or_else(|| {
+                self.source
+                    .covering_element(TextRange::at(start, 1.into()))
+                    .into_token()
+                    .expect("every source byte belongs to a token")
+            });
+            let span = token.text_range();
+            let end = span.end().min(range.end());
+            text.push_str(&token.text()[TextRange::new(start, end) - span.start()]);
+            start = end;
+            if start == range.end() {
+                break;
+            }
+            next = token.next_token();
+        }
+        text
     }
 
     /// How to show `ty`, written at `span`: as written, unless that spans
