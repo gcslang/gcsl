@@ -749,6 +749,27 @@ type Iterator<Item> = trait {
 # one is ordered.
 type Stream<Item> = trait {
     fn next() -> Item?
+
+    # Calls the body once for each remaining item.
+    fn each(body: (Item) -> {}) -> {} {
+        for item in this { body(item) }
+    }
+
+    # Stops at the limit without pulling the next item.
+    fn take(count: Int) -> List<Item> {
+        let mut items: List<Item> = []
+        while items.len() < count {
+            let item = this.next()
+            if item == none { break }
+            items += [item]
+        }
+        items
+    }
+
+    # Pulls the remaining items in order.
+    fn toList() -> List<Item> {
+        for item in this { item }
+    }
 }
 
 impl Add<Int, Int> for Int {

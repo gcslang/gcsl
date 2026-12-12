@@ -1,16 +1,17 @@
 //! The standard modules, and the host operations of them and of the
 //! prelude.
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::{
-    Answer, Bindings, FromGcsl, Handle, HostData, HostType, Identity, Int, IntoError, Mismatch,
-    Need, Operation, OperationCall, Program, Value,
+    Answer, Bindings, FromGcsl, IntoError, Mismatch, Need, Operation, OperationCall, Program, Value,
 };
 
+mod streams;
+use streams::{Stream, Streams};
+
 pub(crate) const DEBUG: &str = "prelude:debug";
-const IO_ERROR: &str = "io:Error::Io";
 
 pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
@@ -22,111 +23,80 @@ pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-type Sink = Arc<Mutex<dyn Write + Send>>;
-
-#[derive(Clone, Copy)]
-enum Stream {
-    Stdout,
-    Stderr,
-}
-
-impl Stream {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
-        }
-    }
-}
-
-impl HostData for Stream {
-    fn identity(&self) -> Identity {
-        Identity::from_bytes(self.name().as_bytes())
-    }
-
-    fn debug(&self) -> String {
-        self.name().to_owned()
-    }
-}
-
-struct Descriptor(Stream);
-
-impl FromGcsl for Descriptor {
-    const NEED: Need = Int::NEED;
-
-    fn accepts() -> HostType {
-        Int::accepts()
-    }
-
-    fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
-        match Int::from_gcsl(handle)?.to_i64() {
-            Some(1) => Ok(Self(Stream::Stdout)),
-            Some(2) => Ok(Self(Stream::Stderr)),
-            _ => Err(Mismatch::new("expected standard stream descriptor 1 or 2")),
-        }
-    }
-}
-
 pub(crate) fn bindings(
+    stdin: impl BufRead + Send + 'static,
     stdout: impl Write + Send + 'static,
     stderr: impl Write + Send + 'static,
 ) -> Bindings {
-    let stdout: Sink = Arc::new(Mutex::new(stdout));
-    let stderr: Sink = Arc::new(Mutex::new(stderr));
+    let streams = Streams::new(stdin, stdout, stderr, [false; 3]);
+    standard(streams)
+}
+
+pub(crate) fn system() -> Bindings {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let terminals = [
+        stdin.is_terminal(),
+        stdout.is_terminal(),
+        stderr.is_terminal(),
+    ];
+    let streams = Streams::new(io::BufReader::new(stdin), stdout, stderr, terminals);
+    standard(streams)
+}
+
+fn standard(streams: Streams) -> Bindings {
     let mut bindings = Bindings::new();
-    bindings.extern_type::<Stream>("io:Handle");
-    bindings.function("io:standardHandle", |descriptor: Descriptor| {
-        Arc::new(descriptor.0)
-    });
-    let debug = stderr.clone();
-    bindings.function(
-        "io:Handle.write",
-        move |stream: Arc<Stream>, text: String| {
-            let sink = match *stream {
-                Stream::Stdout => &stdout,
-                Stream::Stderr => &stderr,
-            };
-            write(sink, &text).map_err(|error| WriteError {
-                stream: *stream,
-                error,
-            })
+    streams.bind(&mut bindings);
+    bindings.operation(
+        DEBUG,
+        DebugValue {
+            stderr: streams.stderr.clone(),
         },
     );
-    bindings.operation(DEBUG, DebugValue { stderr: debug });
     bindings.mark_standard();
     bindings
 }
 
-fn write(sink: &Sink, text: &str) -> io::Result<()> {
-    let mut sink = sink.lock().unwrap_or_else(PoisonError::into_inner);
-    sink.write_all(text.as_bytes())?;
-    sink.flush()
-}
+/// A checked error payload, labelled with the member that declares it.
+struct Error(&'static str, Value);
 
-struct WriteError {
-    stream: Stream,
-    error: io::Error,
-}
-
-impl IntoError for WriteError {
-    fn error_type() -> Option<&'static str> {
-        Some(IO_ERROR)
+impl Error {
+    fn io(path: &str, error: impl ToString) -> Self {
+        Self(
+            "io:Error::Io",
+            Value::object([
+                ("path", Value::String(path.into())),
+                ("reason", Value::String(error.to_string().into())),
+            ]),
+        )
     }
 
+    fn decode(path: &str, bytes: Vec<u8>) -> Result<String, Self> {
+        String::from_utf8(bytes).map_err(|error| {
+            let position = error.utf8_error().valid_up_to();
+            Self(
+                "prelude:Error::NotText",
+                Value::object([
+                    ("position", Value::Int((position as i64).into())),
+                    ("path", Value::String(path.into())),
+                ]),
+            )
+        })
+    }
+}
+
+impl IntoError for Error {
     fn into_error(self, program: &Program) -> Result<Answer, Mismatch> {
-        let payload = Value::object([
-            ("path", Value::String(self.stream.name().into())),
-            ("reason", Value::String(self.error.to_string().into())),
-        ]);
         program
-            .make(IO_ERROR, payload)
+            .make(self.0, self.1)
             .map(Answer::Error)
             .map_err(|error| Mismatch::new(error.to_string()))
     }
 }
 
 struct DebugValue {
-    stderr: Sink,
+    stderr: Arc<Stream>,
 }
 
 impl Operation for DebugValue {
@@ -142,7 +112,9 @@ impl Operation for DebugValue {
                 Some(label) => format!("{label}: {value}\n"),
                 None => format!("{value}\n"),
             };
-            write(&self.stderr, &text).map_err(|error| Mismatch::new(error.to_string()))
+            self.stderr
+                .write(&text)
+                .map_err(|error| Mismatch::new(error.to_string()))
         })();
         match result {
             Ok(()) => Answer::Handle(call.args()[0].clone()),

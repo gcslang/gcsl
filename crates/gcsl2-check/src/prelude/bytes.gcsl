@@ -112,7 +112,7 @@ impl Iterable<Int> for Bytes {
 
 # Bytes that are not UTF-8 text: `position` is the first byte that is not
 # part of a whole character.
-type Error::NotText = { position: Int }
+type Error::NotText = { position: Int; path?: String }
 
 impl Error for Error::NotText {
     fn message(): String { "the bytes are not UTF-8 text, from the byte at {this.position}" }

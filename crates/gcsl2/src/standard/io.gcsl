@@ -2,12 +2,36 @@ type Writer = trait {
     fn write(text: String) -> {}
 }
 
+type Reader = trait {
+    fn read() -> String
+    fn readLine() -> String?
+}
+
 extern type Handle
 
 impl Writer for Handle {
     extern fn write(text: String) -> {} throws Error::Io
 }
 
+impl Reader for Handle {
+    extern fn read() -> String throws Error::Io | Error::NotText
+    extern fn readLine() -> String? throws Error::Io | Error::NotText
+}
+
+impl Handle {
+    extern fn flush() -> {} throws Error::Io
+    extern fn close() -> {} throws Error::Io
+    extern fn isTerminal(): Bool
+    fn lines(): Stream<String> { Lines{ input = this } }
+}
+
+let type Lines = { input: Handle }
+
+impl Stream<String> for Lines {
+    fn next() -> String? { this.input.readLine() }
+}
+
+stdin: Handle = standardHandle(0)
 stdout: Handle = standardHandle(1)
 stderr: Handle = standardHandle(2)
 

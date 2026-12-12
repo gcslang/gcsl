@@ -78,7 +78,8 @@ impl Bindings {
         Self::default()
     }
 
-    /// Starts with the standard operations, writing to process stdout and stderr.
+    /// Starts with the standard streams, reading EOF and writing to process
+    /// stdout and stderr. Use [`Self::system`] for the command's host access.
     pub fn standard() -> Self {
         Self::standard_with_writers(std::io::stdout(), std::io::stderr())
     }
@@ -89,7 +90,21 @@ impl Bindings {
         stdout: impl std::io::Write + Send + 'static,
         stderr: impl std::io::Write + Send + 'static,
     ) -> Self {
-        crate::standard::bindings(stdout, stderr)
+        Self::standard_with_streams(std::io::empty(), stdout, stderr)
+    }
+
+    /// Starts with the supplied streams, without access to the system.
+    pub fn standard_with_streams(
+        stdin: impl std::io::BufRead + Send + 'static,
+        stdout: impl std::io::Write + Send + 'static,
+        stderr: impl std::io::Write + Send + 'static,
+    ) -> Self {
+        crate::standard::bindings(stdin, stdout, stderr)
+    }
+
+    /// Grants the same system access as the command. Use only with trusted code.
+    pub fn system() -> Self {
+        crate::standard::system()
     }
 
     pub(crate) fn mark_standard(&mut self) {

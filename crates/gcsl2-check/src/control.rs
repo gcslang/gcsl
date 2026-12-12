@@ -782,7 +782,6 @@ impl Checker<'_> {
         } else {
             vec![Ty::Error; patterns.len()]
         };
-        let stream = iterate == Some(Iterate::Stream);
         let spec = LoopSpec::For {
             iterate,
             iterable: iterable_node,
@@ -792,13 +791,7 @@ impl Checker<'_> {
             filter: expr.filter(),
             keys: object_keys,
         };
-        let looped = self.run_loop(spec, expr.body(), span, statement);
-        // Each item of a stream is pulled in order, so the loop runs where
-        // it is written.
-        if stream {
-            return self.step(looped, span);
-        }
-        looped
+        self.run_loop(spec, expr.body(), span, statement)
     }
 
     /// How a `for` over `iterable`, at `at`, whose type as the language's
@@ -848,7 +841,9 @@ impl Checker<'_> {
                 item,
             });
         }
-        if !native && self.behavior_found(ty, "Stream", "next") {
+        // Like an Iterable, a Stream can keep its state in an object.
+        // Respect that implementation before offering key/value iteration.
+        if self.behavior_found(ty, "Stream", "next") {
             let item = self.trait_argument("Stream", ty, span);
             let pull = self.def_ref(self.prelude.pull_stream?, span).node?;
             return Some(Pulled {
@@ -963,6 +958,18 @@ impl Checker<'_> {
         statement: bool,
     ) -> Typed {
         let mark = self.steps_mark();
+        // Pulling a stream is itself ordered, even if the body only
+        // breaks. Schedule the loop slot, not the empty object that a
+        // non-collecting loop gives back.
+        if matches!(
+            &spec,
+            LoopSpec::For {
+                iterate: Some(Iterate::Stream),
+                ..
+            }
+        ) {
+            self.ordered_at(span);
+        }
         let mut parts: Vec<&SyntaxNode> = body.iter().map(BlockExpr::syntax).collect();
         let filter = match &spec {
             LoopSpec::For { filter, .. } => filter.as_ref(),
