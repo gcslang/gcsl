@@ -41,6 +41,20 @@ def unions(n):
     yield "reordered", program(row(i, i // 16, i % 3 == 0) for i in range(n)), "0"
     mixed = [row(i, i // 16) for i in range(n - 1)] + [row(n - 1, "j")]
     yield "broad", program(mixed, "let j: Int = 0\n"), "0"
+    for name, meta in [
+        ("broad-column", lambda i: "j"),
+        ("mixed-column", lambda i: str(i) if i % 3 else "j"),
+        ("nested", lambda i: f'["dep-{i % 5}", "dep-{i % 3}"]\nversion = j'),
+    ]:
+        rows = (f'{{ kind = "k{i % 16}"\na = {i // 16}\nmeta = {meta(i)} }}' for i in range(n))
+        yield name, program(rows, "let j: Int = 0\n"), "0"
+    for name, key, field in [
+        ("record-key", lambda i: row(i, i // 16), "a"),
+        ("tuple-key", lambda i: f'["k{i % 16}", {i // 16}]', None),
+    ]:
+        rows = ", ".join(f"{{ key = {key(i)}; version = j }}" for i in range(n))
+        read = f".{field}" if field else "[1]"
+        yield name, f"let j: Int = 0\nlet xs = [{rows}]\nxs[j].key{read}", "0"
     yield "constant", program(row(0, 0) for _ in range(n)), "0"
 
 
@@ -56,11 +70,36 @@ def collections(n):
     yield "index", even + f"for i in 0..{n} {{ sum += xs[i] }}\nsum", total
     yield "get", even + f"for i in 0..{n} {{ sum += xs.get(i) ?? -1 }}\nsum", total
     yield "slice", even + f"for i in 0..{n} {{ sum += xs[i..=i][0] }}\nsum", total
+    yield "prefix", even + f"for i in 0..{n} {{ sum += xs[..=i][i] }}\nsum", total
     yield "iterate", even + "for x in xs { sum += x }\nsum", total
+    width = max(1, n // 2)
+    windows = f"let xs = (0..{n}).toList().filter(x => x >= 0)\nxs.windows({width}).len()"
+    yield "windows", windows, str(n - width + 1)
+    count = max(1, n // 10)
+    spread = ", ".join(["...tail"] * count)
+    source = f"let xs = (0..{n}).toList().filter(x => x >= 0)\nlet tail = [42]\n"
+    yield "spread-tail", source + f"let ys = [...xs, {spread}]\nys.len()", str(n + count)
     # Sequential reads extend the reached prefix. A short slice mustn't
     # rescan it just to check if the list's length is now known.
     head = f"for x in xs {{ sum += x + xs.take(1)[0]; if x == {2*(n-1)} {{ break }} }}\nsum"
     yield "iterate-head", even + head, total
+
+
+def definitions(directory, n):
+    # Checking a module asks for every answer. Put the caller on either
+    # side of the callee, and include a wide independent control.
+    for case in ("independent", "forward", "reverse"):
+        with tempfile.TemporaryDirectory(dir=directory) as module:
+            path = Path(module)
+            (path / "mod.gcsl").write_text("")
+            functions = ["fn f0(): Int { 1 }\n"]
+            for i in range(1, n):
+                body = "1" if case == "independent" else f"f{i-1}()"
+                functions.append(f"fn f{i}(): Int {{ {body} }}\n")
+            if case == "reverse":
+                functions.reverse()
+            (path / "functions.gcsl").write_text("".join(functions))
+            yield case, path, 0
 
 
 def effects(directory, n):
@@ -101,7 +140,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--suite", choices=("records", "collections", "unions", "effects", "both"), default="both")
+    parser.add_argument("--suite", choices=("records", "collections", "unions", "effects",
+                                            "definitions", "both"), default="both")
     parser.add_argument("--sizes", nargs="+", type=int)
     args = parser.parse_args()
     if args.repeat < 1 or any(n < 1 for n in args.sizes or []):
@@ -109,9 +149,10 @@ def main():
     binaries = [path.resolve(strict=True) for path in args.binaries]
     print("median ms", *binaries)
     with tempfile.TemporaryDirectory(dir="target") as directory:
-        if args.suite == "effects":
+        if args.suite in ("effects", "definitions"):
+            generate = effects if args.suite == "effects" else definitions
             for n in args.sizes or [500, 1000, 2000]:
-                for name, path, warnings in effects(directory, n):
+                for name, path, warnings in generate(directory, n):
                     times = run(path, binaries, args.repeat, "", warnings)
                     print(name, n, *times, flush=True)
             return
