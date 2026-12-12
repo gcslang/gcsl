@@ -2022,10 +2022,15 @@ fn circular_bound(var: &TypeVar, bound: &Ty) -> bool {
             Ty::Var(other) if followed.insert(other.id().clone()) => pending.push(other.bound()),
             Ty::Union(items) => pending.extend_from_slice(&items),
             Ty::Named(named) if !named.def.is_trait() && named.def.is_resolved() => {
-                // During declaration, a forward reference can still be
-                // incomplete or an invalid recursive alias awaiting its
-                // own diagnostic. Never expand such an alias here.
-                if !named.def.recursion_checked() && References::default().recursive(&named.def) {
+                // A declaration's typeof can reach this bound before
+                // recursion checks finish. Skip invalid aliases pending
+                // their own diagnostic, but follow guarded ones. In
+                // Node<T> = T | { next: Node<T> }, the naked T can still
+                // lead straight back to the parameter we are binding.
+                if !named.def.recursion_checked()
+                    && References::default().recursive(&named.def)
+                    && unguarded(&named.def.target(), &mut vec![named.def.id().clone()])
+                {
                     continue;
                 }
                 pending.push(named.payload().clone());

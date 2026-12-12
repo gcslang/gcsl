@@ -333,6 +333,7 @@ fn unguarded_parameter_bounds_stop_before_the_function_body() {
         "fn bad<T: T | Int>(x: T): Int { x }\n1",
         "type Id<A> = A\nfn bad<T: Id<Id<T>>>(x: T): Int { x }\n1",
         "type Node<T> = T | { next: Node<T> }\nfn bad<T: Node<T>>(x: T): Int { x }\n1",
+        "type Node<T> = T | { next: Node<T> }\ntype Probe = typeof bad(1)\nfn bad<T: Node<T>>(x: T): Int { x }\n1",
         "type Bad<T: T> = { value: T }\n1",
         "type Bad<T: Id<T>> = { value: T }\ntype Id<A> = A\n1",
     ] {
