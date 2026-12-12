@@ -513,7 +513,9 @@ impl Checker<'_> {
         // payload or its bound does, and a value given another type loses
         // its mark with the fields it loses.
         if PlainPayload::scalar_identity(target)
-            || (!plans.through_bound && objects::same_plain_rows(source, target))
+            || (!plans.through_bound
+                && (objects::same_plain_rows(source, target)
+                    || objects::plain_sequences(source, target)))
         {
             return None;
         }

@@ -52,20 +52,35 @@ fn plain_scalar(ty: &Ty) -> bool {
     )
 }
 
+fn plain_column(ty: &Ty) -> bool {
+    match ty {
+        Ty::List(item) => plain_scalar(item),
+        Ty::Tuple(items) => items.iter().all(plain_scalar),
+        _ => plain_scalar(ty),
+    }
+}
+
+/// Grouping records can leave a separate tuple of dependency names for
+/// every package in a column. None of those alternatives can convert if
+/// both sides contain only unmarked, non-float scalars and sequences of
+/// those scalars. Check both sides before joining the inputs per tuple.
+pub(super) fn plain_sequences(source: &Ty, target: &Ty) -> bool {
+    let Ty::Union(choices) = target else {
+        return false;
+    };
+    choices.iter().all(plain_column)
+        && match source {
+            Ty::Union(inputs) => inputs.iter().all(plain_column),
+            _ => plain_column(source),
+        }
+}
+
 /// A generic call can give a type parameter the union of the records it
 /// was passed. If those very records all have one shape and no field can
 /// need conversion, grouping them by their keys and checking every pair
 /// would produce no plan. In particular, keep floats, marks and callbacks
 /// on the ordinary path, including inside lists.
 pub(super) fn same_plain_rows(source: &Ty, target: &Ty) -> bool {
-    fn plain_column(ty: &Ty) -> bool {
-        match ty {
-            Ty::List(item) => plain_scalar(item),
-            Ty::Tuple(items) => items.iter().all(plain_scalar),
-            _ => plain_scalar(ty),
-        }
-    }
-
     // For a List<T> parameter the tuple supplies the alternatives
     // directly, before the item types have been joined. As in the
     // regular conversion, follow aliases but stop at distinct types.
@@ -250,4 +265,34 @@ pub(super) fn group<'a>(members: &'a [Ty], inputs: Option<&[Ty]>) -> Cow<'a, [Ty
         output.retain(|member| !matches!(member, Ty::Never));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_sequences_skip_only_plain_scalar_items_on_both_sides() {
+        let choices = |ty| {
+            Ty::written_union([
+                Ty::None,
+                Ty::List(Arc::new(Ty::String)),
+                Ty::Tuple(vec![Ty::Bool, ty].into()),
+            ])
+        };
+        let plain = choices(Ty::Int);
+        assert!(plain_sequences(&plain, &plain));
+        assert!(plain_sequences(&Ty::List(Arc::new(Ty::String)), &plain));
+        for item in [
+            Ty::Any,
+            Ty::Float,
+            Ty::Callable,
+            Ty::empty_object(),
+            Ty::List(Arc::new(Ty::Int)),
+        ] {
+            let other = choices(item);
+            assert!(!plain_sequences(&plain, &other));
+            assert!(!plain_sequences(&other, &plain));
+        }
+    }
 }
