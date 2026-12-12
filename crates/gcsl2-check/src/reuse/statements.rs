@@ -253,9 +253,10 @@ impl Declared {
         found: &ProgramAnswers,
     ) -> ModuleAnalysis {
         if let Some(reused) = &self.reused
+            && let Some(active) = &reused.active_groups
             && let Some(saved) = &reused.base.statements
             && saved.groups.units == units
-            && let Some((facts, reused_units)) = saved.after_edit(self, answers, &reused.dirty)
+            && let Some((facts, reused_units)) = saved.after_edit(self, answers, active)
         {
             return ModuleAnalysis {
                 diagnostics: Vec::new(),
@@ -304,18 +305,27 @@ impl Declared {
 }
 
 impl Statements {
-    fn after_edit(
+    /// A plan to recheck the dirty groups, if at least one can be skipped.
+    pub(super) fn active_groups(
         &self,
-        declared: &Arc<Declared>,
-        answers: &dyn Answers,
         dirty: &std::collections::HashSet<UnitId>,
-    ) -> Option<(ProgramFacts, usize)> {
+    ) -> Option<Vec<bool>> {
         let groups = &self.groups;
         let mut active = vec![false; groups.count];
         active[0] = true;
         for unit in dirty {
             active[groups.by_unit[unit.index()]] = true;
         }
+        active.contains(&false).then_some(active)
+    }
+
+    fn after_edit(
+        &self,
+        declared: &Arc<Declared>,
+        answers: &dyn Answers,
+        active: &[bool],
+    ) -> Option<(ProgramFacts, usize)> {
+        let groups = &self.groups;
         let mut skipped = 0;
         let mut check = Vec::new();
         for &unit in &groups.units {
@@ -325,13 +335,11 @@ impl Statements {
                 skipped += 1;
             }
         }
-        if skipped == 0 {
-            return None;
-        }
+        debug_assert!(skipped > 0);
         let mut checker = Checker::over(declared, None, false);
         checker.answers = Some(answers);
         checker.check_unit_set(&check);
-        if !groups.local(&checker, &active) {
+        if !groups.local(&checker, active) {
             return None;
         }
         let mut taken = std::mem::take(&mut checker.recorder.as_mut()?.taken);

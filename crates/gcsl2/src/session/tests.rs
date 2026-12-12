@@ -853,6 +853,31 @@ fn statement_reuse_preserves_every_fact_across_edits_in_separate_directories() {
 }
 
 #[test]
+fn editing_every_statement_group_starts_a_new_baseline() {
+    let top = Path::new("/proj");
+    let a = Path::new("/proj/a/main.gcsl");
+    let b = Path::new("/proj/b/main.gcsl");
+    let host = MemoryHost::new()
+        .with_file("/proj/mod.gcsl", "")
+        .with_file(a, "x = 0")
+        .with_file(b, "x = 0");
+    let mut session = Session::new(Arc::new(host), &Options::new());
+    session.analyze_module(&Sequential, top).unwrap();
+    session.computations();
+    for (n, path, reused) in [(1, a, 1), (2, b, 0), (3, b, 1), (4, a, 0), (5, a, 1)] {
+        session.set_text(path, format!("x = {n}"));
+        let result = session.analyze_module(&Sequential, top).unwrap();
+        assert!(result.diagnostics.is_empty());
+        let counts = session.computations();
+        assert_eq!(
+            counts.get("ReusedUnitStatements").copied().unwrap_or(0),
+            reused,
+            "edit {n}"
+        );
+    }
+}
+
+#[test]
 fn version_edits_recheck_importers_even_without_any_functions() {
     let top = Path::new("/proj");
     let path = Path::new("/proj/lib/package.gcsl");

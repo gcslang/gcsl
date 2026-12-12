@@ -27,6 +27,7 @@ pub struct Baseline {
 pub(crate) struct Reused {
     base: Arc<Baseline>,
     dirty: HashSet<UnitId>,
+    active_groups: Option<Vec<bool>>,
 }
 
 impl Declared {
@@ -148,7 +149,13 @@ impl Declared {
         }
         // A configuration module can consist entirely of bindings. Its
         // independent groups have statement facts but no function answers.
-        if base.statements.is_some()
+        // Once edits have touched every group, a complete check can
+        // become the next baseline instead of retaining an exhausted one.
+        let active_groups = base
+            .statements
+            .as_ref()
+            .and_then(|s| s.active_groups(&dirty));
+        if active_groups.is_some()
             || base
                 .answers
                 .keys()
@@ -157,6 +164,7 @@ impl Declared {
             self.reused = Some(Reused {
                 base: base.clone(),
                 dirty,
+                active_groups,
             });
         }
     }
