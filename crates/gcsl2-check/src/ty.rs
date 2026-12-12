@@ -3805,6 +3805,10 @@ fn subtract_object(member: &Ty, pattern: &Ty, walk: &mut Narrowing) -> Ty {
     let (Ty::Object(object), Ty::Object(pattern)) = (member, pattern) else {
         return member.clone();
     };
+    enum Field {
+        Named(usize),
+        Keyed(usize),
+    }
     let mut differing = None;
     for (name, pattern_ty) in &pattern.fields {
         let Some((index, field_ty)) = object.field(name) else {
@@ -3816,7 +3820,21 @@ fn subtract_object(member: &Ty, pattern: &Ty, walk: &mut Narrowing) -> Ty {
             if differing.is_some() {
                 return member.clone();
             }
-            differing = Some((index, field_ty, pattern_ty));
+            differing = Some((Field::Named(index), field_ty, pattern_ty));
+        }
+    }
+    // A listed literal key is a required field too. Ignoring it can
+    // make a single arm such as `{ [1]: String }` appear exhaustive.
+    for (key, pattern_ty) in &pattern.keyed {
+        let Some(index) = object.keyed.iter().position(|(listed, _)| listed == key) else {
+            return member.clone();
+        };
+        let field_ty = &object.keyed[index].1;
+        if !field_ty.fits(pattern_ty) {
+            if differing.is_some() {
+                return member.clone();
+            }
+            differing = Some((Field::Keyed(index), field_ty, pattern_ty));
         }
     }
     let Some((index, field, pattern)) = differing else {
@@ -3826,9 +3844,12 @@ fn subtract_object(member: &Ty, pattern: &Ty, walk: &mut Narrowing) -> Ty {
     if narrowed == Ty::Never {
         return Ty::Never;
     }
-    let mut fields = object.fields.clone();
-    fields[index].1 = narrowed;
-    Ty::Object(Arc::new(object.with_fields(fields)))
+    let mut result = object.with_fields(object.fields.clone());
+    match index {
+        Field::Named(index) => result.fields[index].1 = narrowed,
+        Field::Keyed(index) => result.keyed[index].1 = narrowed,
+    }
+    Ty::Object(Arc::new(result))
 }
 
 /// Whether two list types share a value: any two do, since both hold the

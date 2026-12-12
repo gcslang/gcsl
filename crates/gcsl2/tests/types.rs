@@ -1251,6 +1251,35 @@ fn type_tests_inspect_the_listed_keys_even_without_named_fields() {
 }
 
 #[test]
+fn narrowing_listed_keys_keeps_unmatched_values() {
+    values(&[
+        (
+            "type K = { [1]: Int | String }\ntype S = { [1]: String }\nfn f(x: K) { if x is S { x[1] } else { x[1] + 1 } }\n[f({ [1] = 3 }), f({ [1] = \"hi\" })]",
+            "[4, \"hi\"]",
+        ),
+        (
+            "type K = { [1]: Int | String }\ntype S = { [1]: String }\nfn f(x: K) { match x { S => 1; else => x[1] + 1 } }\nf({ [1] = 3 })",
+            "4",
+        ),
+        (
+            "type K = { [true]: Int | String; name: String }\nfn read(x: K) { match x { { [true]: Int } => x[true] + 1; { [true]: String } => x.name + x[true] } }\nread({ [true] = \"ok\"; name = \"is \" })",
+            "\"is ok\"",
+        ),
+        (
+            "type K = { [1]: Int | String; tag: Int | String }\nfn read(x: K) { match x { { [1]: Int; tag: Int } => 0; else => x.tag } }\nread({ [1] = \"ok\"; tag = 3 })",
+            "3",
+        ),
+    ]);
+    for text in [
+        "type K = { [1]: Int | String }\ntype S = { [1]: String }\nfn f(x: K) { match x { S => 1 } }\nf({ [1] = 3 })",
+        "fn read(x: { n: Int }) { match x { { [1]: Int } => 1 } }\nread({ n = 1 })",
+    ] {
+        let error = failure(text);
+        assert!(error.contains("does not handle every value"), "{error}");
+    }
+}
+
+#[test]
 fn implicit_member_conflicts_keep_both_origins_after_repeated_aliases() {
     let text = "type Problem = enum implicit
 type One = typeof (Problem::A{ x = 1 })

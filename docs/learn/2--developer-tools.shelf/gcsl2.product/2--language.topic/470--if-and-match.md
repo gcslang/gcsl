@@ -126,6 +126,19 @@ match found {
 }
 ```
 
+A field listed by its key works like a named field. After the first
+arm takes the strings, the remaining values at key `1` are integers.
+
+```gcsl
+fn read(row: { [1]: String | Int }) {
+    match row {
+        { [1]: String } => 0
+        else => row[1] + 1
+    }
+}
+read({ [1] = 3 })    # 4
+```
+
 A literal arm takes only values of its own type: `1` takes the integer
 `1`, not the float `1.0`.
 
