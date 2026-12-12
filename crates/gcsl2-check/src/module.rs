@@ -684,9 +684,15 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
     let mut next = vec![0; files.len()];
     let mut ordered = Vec::new();
     let total: usize = files.iter().map(|(_, statements)| statements.len()).sum();
+    let mut first = 0;
     while ordered.len() < total {
+        // An exhausted file stays exhausted. In the common case of
+        // independent files this keeps the merge linear.
+        while next[first] == files[first].1.len() {
+            first += 1;
+        }
         let done = |file: usize, index: usize| next[file] > index;
-        let ready = (0..files.len()).find(|&file| {
+        let ready = (first..files.len()).find(|&file| {
             next[file] < files[file].1.len()
                 && needs[file][next[file]]
                     .iter()
@@ -694,11 +700,7 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
         });
         // Statements that need each other cannot be ordered: the first
         // file's goes first, and checking reports what it reads too soon.
-        let file = ready.unwrap_or_else(|| {
-            (0..files.len())
-                .find(|&file| next[file] < files[file].1.len())
-                .expect("a statement is left")
-        });
+        let file = ready.unwrap_or(first);
         ordered.push((place(file), place(next[file])));
         next[file] += 1;
     }

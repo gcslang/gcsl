@@ -4688,36 +4688,52 @@ impl crate::Declared {
     /// adds what they read. A computation that checks the statements alone asks for these
     /// units' answers first, so that one not known yet costs it no checking.
     pub fn units_read(&self, unit: UnitId) -> Vec<UnitId> {
+        let reads = &self.units[unit.index()].declarations.reads;
+        if reads.is_empty() {
+            return Vec::new();
+        }
+        let files = &self.modules.unit(unit).files;
         let mut found = Vec::new();
         let mut chain = Vec::new();
         let mut at = Some(unit);
-        while let Some(unit) = at {
-            chain.push(unit);
-            at = self.modules.unit(unit).parent;
+        while let Some(owner) = at {
+            // Look across the files in order, taking the first private
+            // binding of each name. A single file already has this map.
+            let private = self.units[owner.index()].scope.as_ref().and_then(|scope| {
+                if scope.private.is_empty() {
+                    return None;
+                }
+                if let [file] = files.as_slice() {
+                    return scope
+                        .private
+                        .get(&file.file)
+                        .map(std::borrow::Cow::Borrowed);
+                }
+                let mut first = HashMap::new();
+                for file in files {
+                    if let Some(bindings) = scope.private.get(&file.file) {
+                        for (name, &binding) in bindings {
+                            first.entry(name.clone()).or_insert(binding);
+                        }
+                    }
+                }
+                Some(std::borrow::Cow::Owned(first))
+            });
+            chain.push((owner, private));
+            at = self.modules.unit(owner).parent;
         }
         let mut add = |other: UnitId| {
             if other != unit && !found.contains(&other) {
                 found.push(other);
             }
         };
-        let files: Vec<gcsl2_diagnostics::FileId> = self
-            .modules
-            .unit(unit)
-            .files
-            .iter()
-            .map(|file| file.file)
-            .collect();
-        for name in &self.units[unit.index()].declarations.reads {
-            for &owner in &chain {
+        for name in reads {
+            for &(owner, ref private) in &chain {
                 let state = &self.units[owner.index()];
-                let scope = state.scope.as_ref();
-                // Privately to any of its files, or publicly.
-                let private = scope.and_then(|scope| {
-                    files
-                        .iter()
-                        .find_map(|file| scope.private.get(file)?.get(name))
-                });
-                let binding = private.or_else(|| scope.and_then(|scope| scope.names.get(name)));
+                let binding = private
+                    .as_ref()
+                    .and_then(|names| names.get(name))
+                    .or_else(|| state.scope.as_ref()?.names.get(name));
                 if let Some(binding) = binding {
                     if let Some(crate::module::Imported::Unit(imported)) =
                         self.imported.get(binding)

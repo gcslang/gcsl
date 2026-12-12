@@ -135,6 +135,21 @@ def effects(directory, n):
             yield case, path, n - 1 if case == "chain" else 0
 
 
+def imports(directory, n):
+    with tempfile.TemporaryDirectory(dir=directory) as module:
+        path = Path(module)
+        (path / "mod.gcsl").write_text("")
+        (path / "common").mkdir()
+        (path / "common" / "package.gcsl").write_text('name = "example"\n')
+        for case in ("shared", "distinct"):
+            for i in range(n):
+                alias = "lib" if case == "shared" else f"lib{i}"
+                (path / f"p{i:06}.gcsl").write_text(
+                    f"import common as {alias}\noutput{i} = {alias}.name\n"
+                )
+            yield case, path, 0
+
+
 def run(path, binaries, repeat, expected, warnings=None):
     elapsed = {binary: [] for binary in binaries}
     command = "run" if warnings is None else "check"
@@ -163,7 +178,7 @@ def main():
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--suite", choices=("records", "collections", "unions", "effects",
-                                            "definitions", "strings", "both"), default="both")
+                                            "definitions", "strings", "imports", "both"), default="both")
     parser.add_argument("--sizes", nargs="+", type=int)
     args = parser.parse_args()
     if args.repeat < 1 or any(n < 1 for n in args.sizes or []):
@@ -171,8 +186,8 @@ def main():
     binaries = [path.resolve(strict=True) for path in args.binaries]
     print("median ms", *binaries)
     with tempfile.TemporaryDirectory(dir="target") as directory:
-        if args.suite in ("effects", "definitions"):
-            generate = effects if args.suite == "effects" else definitions
+        modules = {suite.__name__: suite for suite in (effects, definitions, imports)}
+        if generate := modules.get(args.suite):
             for n in args.sizes or [500, 1000, 2000]:
                 for name, path, warnings in generate(directory, n):
                     times = run(path, binaries, args.repeat, "", warnings)

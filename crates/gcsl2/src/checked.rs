@@ -845,6 +845,42 @@ mod tests {
     }
 
     #[test]
+    fn merged_files_predict_the_first_private_import_for_each_name() {
+        let front = front_of(&[
+            ("/proj/mod.gcsl", "version = 1"),
+            ("/proj/first/lib.gcsl", "name = 1"),
+            ("/proj/second/lib.gcsl", "name = 2"),
+            ("/proj/third/lib.gcsl", "name = 3"),
+            ("/proj/app/a.gcsl", "import first as lib\na = lib.name"),
+            ("/proj/app/b.gcsl", "import second as lib\nb = lib.name"),
+            (
+                "/proj/app/c.gcsl",
+                "import third as extra\nc = extra.name + version",
+            ),
+        ]);
+        let loaded = front.ask(&Program).unwrap();
+        let unit = |path: &str| {
+            let file = front.env().file(&crate::files::Source::Path(path.into()));
+            loaded.modules.unit_of(file).unwrap()
+        };
+        let app = unit("/proj/app/a.gcsl");
+        // These predictions only prefetch answers. Checking b still
+        // resolves its private import in b.gcsl.
+        assert_eq!(
+            front.ask(&ProgramDeclared).units_read(app),
+            [
+                unit("/proj/first/lib.gcsl"),
+                unit("/proj/third/lib.gcsl"),
+                unit("/proj/mod.gcsl")
+            ]
+        );
+        let UnitAnswer::Checked(answer) = front.ask(&super::UnitStatements(app)) else {
+            panic!("the application is answered")
+        };
+        assert!(answer.diagnostics.is_empty(), "{answer:?}");
+    }
+
+    #[test]
     fn a_units_statements_are_answered_unless_they_need_another_units_object() {
         let front = front_of(&[
             ("/proj/mod.gcsl", "base = 1"),

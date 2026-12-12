@@ -226,6 +226,9 @@ pub(crate) struct ScopeData {
     pub(crate) unit: bool,
     /// In a unit's scope, the names private to each of its files.
     pub(crate) private: HashMap<gcsl2_diagnostics::FileId, HashMap<Arc<str>, BindingId>>,
+    /// Whether a clash is possible, before looking up its first file.
+    /// Only merged files need this index.
+    private_names: std::sync::OnceLock<Arc<HashSet<Arc<str>>>>,
     declared: Vec<BindingId>,
     /// Whether the block is an object block: one that declares or spreads
     /// fields, whose definitions are fields too.
@@ -258,6 +261,45 @@ pub(crate) struct ScopeData {
     /// Where a computation that records facts keeps what it declares, if
     /// it does: see [`Checker::note_scope`].
     pub(crate) record: Option<u32>,
+}
+
+#[test]
+fn cached_private_names_follow_scope_copies_and_statement_additions() {
+    let mut original = Scope::default();
+    let file = gcsl2_diagnostics::FileId::from_index(1);
+    original.put_private(file, "first".into(), BindingId(1));
+    assert!(original.has_private("first"));
+    let mut copy = original.clone();
+    copy.put_private(file, "second".into(), BindingId(2));
+    assert!(copy.has_private("second"));
+    assert!(!original.has_private("second"));
+    let changes = copy.added_since(&original).unwrap();
+    original.add(changes);
+    assert!(original.has_private("second"));
+}
+
+impl ScopeData {
+    fn has_private(&self, name: &str) -> bool {
+        !self.private.is_empty()
+            && self
+                .private_names
+                .get_or_init(|| {
+                    Arc::new(
+                        self.private
+                            .values()
+                            .flat_map(|names| names.keys().cloned())
+                            .collect(),
+                    )
+                })
+                .contains(name)
+    }
+
+    fn put_private(&mut self, file: gcsl2_diagnostics::FileId, name: Arc<str>, id: BindingId) {
+        if let Some(names) = self.private_names.get_mut() {
+            Arc::make_mut(names).insert(name.clone());
+        }
+        self.private.entry(file).or_default().insert(name, id);
+    }
 }
 
 impl Scope {
@@ -419,11 +461,7 @@ impl Scope {
         for (file, names) in &self.private {
             for (name, id) in names {
                 if before.private.get(file).and_then(|names| names.get(name)) != Some(id) {
-                    added
-                        .private
-                        .entry(*file)
-                        .or_default()
-                        .insert(name.clone(), *id);
+                    added.put_private(*file, name.clone(), *id);
                 }
             }
         }
@@ -440,7 +478,9 @@ impl Scope {
         let added = Arc::unwrap_or_clone(added.0);
         self.names.extend(added.names);
         for (file, names) in added.private {
-            self.private.entry(file).or_default().extend(names);
+            for (name, id) in names {
+                self.put_private(file, name, id);
+            }
         }
         self.declared.extend(added.declared);
         for field in added.fields {
@@ -635,10 +675,14 @@ impl Checker<'_> {
                 // The first other file, in the unit's order, that declares
                 // it privately, whatever the files are numbered.
                 let files = unit.map_or(&[][..], |unit| &self.modules.unit(unit).files[..]);
-                files
-                    .iter()
-                    .filter(|other| other.file != file)
-                    .find_map(|other| scope.private.get(&other.file)?.get(&name).copied())
+                if files.len() < 2 || scope.has_private(&name) {
+                    files
+                        .iter()
+                        .filter(|other| other.file != file)
+                        .find_map(|other| scope.private.get(&other.file)?.get(&name).copied())
+                } else {
+                    None
+                }
             };
             if let Some(other) = clash {
                 let first = self.scopes.bindings[other.0].name_span;
@@ -662,7 +706,7 @@ impl Checker<'_> {
         let file = self.file;
         let scope = self.scopes.current();
         if private && scope.unit {
-            scope.private.entry(file).or_default().insert(name, id);
+            scope.put_private(file, name, id);
         } else {
             scope.names.insert(name, id);
         }
