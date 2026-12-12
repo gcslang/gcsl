@@ -174,6 +174,8 @@ pub enum Role {
     Trait,
     /// A kind, `defkind test(…) { … }`.
     Kind,
+    /// A property's declaration, `property timeout(…)`.
+    Property,
     /// A binding an `import` made of a directory, as `import lib` makes
     /// `lib`.
     ImportedModule,
@@ -2716,6 +2718,9 @@ impl Checker<'_> {
         if let Some(def) = binding.def {
             return match &self.defs[def.0].owner {
                 None if self.defs[def.0].form == crate::function::DefForm::Kind => Role::Kind,
+                None if self.defs[def.0].form == crate::function::DefForm::Property => {
+                    Role::Property
+                }
                 None => Role::Function,
                 Some(Owner::Impl {
                     is_static: true, ..

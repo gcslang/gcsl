@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/properties.rs
+assertion_line: 138
+expression: "failure(&format!(\"{check}let computed = f()\\n{put} fn g(): Int {{ computed }}\\ng()\"))"
+---
+error: a property's argument must be a constant, not an interpolated string
+  ╭▸ input:5:9
+  │
+5 │ #[named("{1}")] fn g(): Int { computed }
+  │         ━━━━━
+  │
+  ├ note: a property is read without running the program, so what it is given is a literal, a type or a member, a list or an object of those, or a name of a binding whose value is one
+  ╰ help: give the value itself, or a name of a binding not declared `mut` whose value is a constant

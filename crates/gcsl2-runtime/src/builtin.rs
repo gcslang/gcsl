@@ -45,11 +45,16 @@ macro_rules! primitives {
 }
 
 /// A type that an `extern "builtin" type` can declare: one the runtime
-/// represents itself, with a [`Value`] and an [`RtType`] of its own.
+/// represents itself, with a [`Value`] and an [`RtType`] of its own, or
+/// whose values the checker makes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum BuiltinType {
     /// `Bytes`: [`Value::Bytes`], [`RtType::Bytes`].
     Bytes,
+    /// `Property<P>`, a property's declaration as a value: a
+    /// [`Value::Extern`] the checker makes, marked as its declaration's
+    /// type is, whose identity is the property's key.
+    Property,
 }
 
 impl BuiltinType {
@@ -57,14 +62,17 @@ impl BuiltinType {
     pub fn named(name: &str) -> Option<Self> {
         match name {
             "Bytes" => Some(Self::Bytes),
+            "Property" => Some(Self::Property),
             _ => None,
         }
     }
 
-    /// Its runtime type.
-    pub fn rt_type(self) -> RtType {
+    /// Its runtime type, if the runtime has one of its own for it: a
+    /// value of `Property<P>` is tested by its declaration's mark.
+    pub fn rt_type(self) -> Option<RtType> {
         match self {
-            Self::Bytes => RtType::Bytes,
+            Self::Bytes => Some(RtType::Bytes),
+            Self::Property => None,
         }
     }
 }

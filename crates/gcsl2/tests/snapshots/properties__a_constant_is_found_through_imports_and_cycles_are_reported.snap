@@ -1,0 +1,27 @@
+---
+source: crates/gcsl2/tests/properties.rs
+assertion_line: 200
+expression: "run_files(&cycle, \"/proj/one.gcsl\")"
+---
+error: `b` is used before its value is made
+  ╭▸ /proj/one.gcsl:2:5
+  │
+2 │ a = b
+  │     ━
+  │
+  ⸬  /proj/two.gcsl:1:1
+  │
+1 │ b = a
+  │ ─ `b` is declared here
+  │
+  ├ note: the values of a directory's files are made so that each comes after those it uses, and this one and that one need each other, directly or through others
+  ╰ help: make one of them not need the other
+
+error: a property's argument must be a constant, not a binding whose value is not a constant
+  ╭▸ /proj/one.gcsl:3:11
+  │
+3 │ #[timeout(a)] fn f(): Int { 1 }
+  │           ━
+  │
+  ├ note: a property is read without running the program, so what it is given is a literal, a type or a member, a list or an object of those, or a name of a binding whose value is one
+  ╰ help: give the value itself, or a name of a binding not declared `mut` whose value is a constant

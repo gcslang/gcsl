@@ -74,6 +74,7 @@ mod module;
 mod named;
 mod object;
 mod operation;
+mod properties;
 mod replacement;
 mod reports;
 mod reuse;
@@ -1134,7 +1135,7 @@ impl Declared {
                     .zip(part.clone())
                     .map(|(slot, part)| Body { slot, part });
                 CheckedDefinition {
-                    ty: ty.map(Ty::Function),
+                    ty: ty.map(|ty| checker.def_value_ty(id, &ty)),
                     diagnostics,
                     result,
                     body,
@@ -1152,6 +1153,7 @@ impl Declared {
                             .any(|link| matches!(link, Link::Field { .. })),
                     lambda,
                     facts: facts.take().flatten(),
+                    defaults: checker.property_defaults.get(&id).cloned(),
                 }
             })
             .collect();
@@ -1336,6 +1338,10 @@ impl Declared {
             .filter(|id| id.0 >= threshold || changed.contains(&id.0))
             .map(|id| (id, checker.scopes.bindings[id.0].clone()))
             .collect();
+        let constants: Vec<(BindingId, Arc<gcsl2_runtime::Value>)> = bindings
+            .iter()
+            .filter_map(|(id, _)| Some((*id, checker.constants.get(id)?.clone())))
+            .collect();
         if scope.mentions_lambda()
             || bindings.iter().any(|(_, info)| {
                 info.declared.mentions_lambda() || info.current.ty.mentions_lambda()
@@ -1462,6 +1468,7 @@ impl Declared {
             operations,
             scope,
             bindings,
+            constants,
             threshold,
             slots,
             guards,
@@ -1515,6 +1522,9 @@ pub struct CheckedUnit {
     /// those, and those of the program's that its statements changed.
     scope: block::Scope,
     bindings: Vec<(BindingId, block::BindingInfo)>,
+    /// The values of those of `bindings` whose values are constants: see
+    /// [`properties`](crate::properties).
+    constants: Vec<(BindingId, Arc<gcsl2_runtime::Value>)>,
     threshold: usize,
     /// Each slot of its part's root that its scope, guards or lines hold,
     /// with whether it can fail and whether it is a step.
@@ -1812,6 +1822,8 @@ pub struct CheckedDefinition {
     /// What its computation learned in it, if it recorded what it learned:
     /// see [`facts`].
     facts: Option<Arc<facts::Facts>>,
+    /// Defaults for each parameter of this property, in declaration order.
+    defaults: Option<Arc<Vec<Option<gcsl2_runtime::Value>>>>,
     /// Data produced once, shared by all answers of a recursive group.
     computation: Arc<DefinitionCheck>,
 }
@@ -2271,6 +2283,10 @@ impl Checker<'_> {
             call_only_ok: None,
             wrapped_thunk: None,
             kinded_body: None,
+            body_proper: None,
+            constants: HashMap::new(),
+            constant_horizon: None,
+            property_defaults: HashMap::new(),
             generics: std::collections::HashMap::new(),
             generic_log: Vec::new(),
             instances_checking: 0,
@@ -2524,6 +2540,10 @@ impl Checker<'_> {
             call_only_ok: None,
             wrapped_thunk: None,
             kinded_body: None,
+            body_proper: None,
+            constants: HashMap::new(),
+            constant_horizon: None,
+            property_defaults: HashMap::new(),
             generics: HashMap::new(),
             generic_log: Vec::new(),
             instances_checking: 0,
@@ -2786,6 +2806,7 @@ impl Checker<'_> {
             gcsl2_syntax::ast::Stmt::FnDef(def) => def,
             gcsl2_syntax::ast::Stmt::KindDef(def) => def.definition(),
             gcsl2_syntax::ast::Stmt::KindedDef(def) => def.definition(),
+            gcsl2_syntax::ast::Stmt::Property(decl) => decl.definition(),
             _ => panic!("a place of a definition is where one is"),
         }
     }
@@ -2890,6 +2911,23 @@ pub(crate) struct Checker<'a> {
     /// and the definition: it is checked as a callable of no arguments,
     /// and reported as the definition's. See [`crate::kinds`].
     kinded_body: Option<(Span, function::DefId)>,
+    /// The body proper of the definition of a kind last checked, which
+    /// holds the properties put on it as its entry does. See
+    /// [`crate::properties`].
+    body_proper: Option<gcsl2_runtime::ir::BodyId>,
+    /// The value of each binding at a unit's top level whose value is a
+    /// constant, as a property's argument can be, worked out where it is
+    /// declared: kept apart from the bindings, which few are. See
+    /// [`crate::properties`].
+    constants: HashMap<BindingId, Arc<gcsl2_runtime::Value>>,
+    /// While the value of a binding in a block is worked out as a constant
+    /// where it is named, where the binding is declared: a name in its
+    /// value means what it means there. See [`crate::properties`].
+    constant_horizon: Option<Span>,
+    /// For each property checked, the value of each of its parameters'
+    /// defaults, a constant, worked out where it is declared; `None` for
+    /// one with none. See [`crate::properties`].
+    property_defaults: HashMap<function::DefId, Arc<Vec<Option<gcsl2_runtime::Value>>>>,
     /// The lambdas checked at each call made so far.
     generics: std::collections::HashMap<generic::LambdaId, generic::Generic>,
     /// Each lambda made and instance begun, with the number of its body,
@@ -3242,6 +3280,7 @@ impl Checker<'_> {
         self.prelude.error =
             decl(self, "Error").filter(|def| matches!(def.kind, DefKind::Enum { implicit: true }));
         self.prelude.error_message = decl(self, "Error::Message");
+        self.prelude.property = decl(self, "Property");
         for name in failure::LANGUAGE_MEMBERS {
             if let Some(def) = decl(self, &format!("Error::{name}")) {
                 self.prelude.members.insert(name, def);

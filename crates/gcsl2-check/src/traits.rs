@@ -679,6 +679,8 @@ pub(crate) struct Prelude {
     pub(crate) error: Option<Arc<TypeDef>>,
     /// `Error::Message`, what `throw "text"` throws.
     pub(crate) error_message: Option<Arc<TypeDef>>,
+    /// `Property<P>`, the type of a property's declaration as a value.
+    pub(crate) property: Option<Arc<TypeDef>>,
     /// The members of `Error` for the language's own failures, by name.
     pub(crate) members: std::collections::HashMap<&'static str, Arc<TypeDef>>,
     /// The traits behind the language's operations, by name: see

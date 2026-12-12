@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/properties.rs
+assertion_line: 162
+expression: "failure(&format!(\"{check}{put} fn g(): Int {{ 1 }}\\ng()\"))"
+---
+error: `#[timeout]` is written without arguments, but `timeout` takes some
+  ╭▸ input:5:1
+  │
+5 │ #[timeout] fn g(): Int { 1 }
+  │ ━━━━━━━━━━
+  │
+  ├ note: it is `property timeout(seconds: Int)`
+  ╰ help: give them, as in `#[timeout(…)]`

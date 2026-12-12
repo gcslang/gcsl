@@ -137,3 +137,35 @@ impl fmt::Debug for ExternValue {
             .finish()
     }
 }
+
+/// A property's declaration as a value, as `timeout` is where `property
+/// timeout(seconds: Int)` is declared: a value of `Property<P>`, which the
+/// checker makes. Its identity is its key, the name of the module that
+/// declares it and its own, as `lib:timeout`, so the values of one
+/// declaration are equal wherever they are made.
+#[derive(Debug)]
+pub struct PropertyData {
+    key: Arc<str>,
+}
+
+impl PropertyData {
+    /// The declaration whose key is `key`.
+    pub fn new(key: Arc<str>) -> Self {
+        Self { key }
+    }
+
+    /// Its key, as `lib:timeout`.
+    pub fn key(&self) -> &Arc<str> {
+        &self.key
+    }
+}
+
+impl HostData for PropertyData {
+    fn identity(&self) -> Identity {
+        Identity::from_bytes(self.key.as_bytes())
+    }
+
+    fn debug(&self) -> String {
+        format!("<property {}>", self.key)
+    }
+}

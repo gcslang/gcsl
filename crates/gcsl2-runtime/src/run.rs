@@ -205,6 +205,47 @@ impl Run {
     }
 }
 
+/// The properties put on a definition: each property's key, as
+/// `lib:timeout`, with its value.
+pub type Properties = Vec<(Arc<str>, Value)>;
+
+/// The properties put on the definition whose body is `body`, computed,
+/// at `place`: each property's key, as `lib:timeout`, with its value, the
+/// object of its arguments, or for a repeated one a list of them. `None`
+/// if none are put on it. Their values are made by a body of their own,
+/// which reads nothing and calls nothing, so this runs it to its end on
+/// this thread, with no host.
+pub fn definition_properties(
+    graph: &Arc<Graph>,
+    body: (crate::ir::FragmentId, crate::ir::BodyId),
+    place: gcsl2_diagnostics::Span,
+) -> Option<Result<Properties, EvalError>> {
+    let properties = graph.program().fragment(body.0).properties(body.1)?.clone();
+    let function = crate::value::Function::new(
+        "properties".into(),
+        (body.0, properties.values),
+        Box::new([]),
+        None,
+        false,
+    );
+    let call = crate::lazy::Lazy::call(function, Vec::new(), place, None, false);
+    let mut run = Run::for_value(graph.clone(), LazyValue(call), true);
+    let RunStop::Finished(outcome) = run.step() else {
+        unreachable!("a property's value needs no host")
+    };
+    Some(outcome.map(|value| {
+        let Value::List(values) = value else {
+            unreachable!("the checker makes a list of the values")
+        };
+        properties
+            .keys
+            .iter()
+            .zip(values.known())
+            .map(|((key, _), value)| (key.clone(), value.value().expect("computed in full")))
+            .collect()
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

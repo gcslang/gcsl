@@ -1,0 +1,11 @@
+---
+source: crates/gcsl2/tests/properties.rs
+expression: "failure(\"property slow<T>(value: T)\\nslow\")"
+---
+error: a property takes no type parameters
+  ╭▸ input:1:14
+  │
+1 │ property slow<T>(value: T)
+  │              ━━━
+  │
+  ╰ note: what it holds is the object of its parameters, whose types are written

@@ -180,7 +180,7 @@ requests.
 When several answers are ready, give them together before running the
 request again. Each stop reports all the calls the request still needs.
 Don't wait for a whole batch to finish before resuming, since some work
-may depend on the request making progress.
+might depend on the request making progress.
 
 A handle keeps its program alive. A binding that keeps a handle of its
 own program, such as a closure that captures one, keeps the program, and

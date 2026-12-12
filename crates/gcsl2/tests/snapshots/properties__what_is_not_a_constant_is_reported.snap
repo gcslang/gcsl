@@ -1,0 +1,13 @@
+---
+source: crates/gcsl2/tests/properties.rs
+assertion_line: 145
+expression: "failure(\"fn f(): Int { 1 }\\nproperty timeout(seconds: Int = f())\\n1\")"
+---
+error: a property's default must be a constant, not a call
+  ╭▸ input:2:33
+  │
+2 │ property timeout(seconds: Int = f())
+  │                                 ━━━
+  │
+  ├ note: a property is read without running the program, so what it is given is a literal, a type or a member, a list or an object of those, or a name of a binding whose value is one
+  ╰ help: give the value itself, or a name of a binding not declared `mut` whose value is a constant

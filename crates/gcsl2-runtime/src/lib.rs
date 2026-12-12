@@ -32,7 +32,7 @@ pub use error::{ArgumentNotTaken, ArithError, ErrorKind, EvalError, Sequence, Tr
 pub use eval::{MAX_CALL_DEPTH, evaluate};
 pub use float::Float;
 pub use graph::{Graph, RetainedValue};
-pub use host::{ExternValue, HostData, Identity};
+pub use host::{ExternValue, HostData, Identity, PropertyData};
 pub use identity::CodeIdentities;
 pub use int::{Int, MAX_INT_BITS};
 pub use key::{Key, KeyFilter, written_name};
@@ -41,7 +41,7 @@ pub use lazy::count;
 pub use operation::{
     CallId, Fulfil, Issue, LazyValue, LineId, Need, Order, Pending, RawAnswer, RawCall, RawDemand,
 };
-pub use run::{Run, RunStop};
+pub use run::{Run, RunStop, definition_properties};
 pub use value::{FieldName, Function, List, Mark, MarkId, Marked, Object, Range, Shape, Value};
 
 #[cfg(test)]

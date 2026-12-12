@@ -363,9 +363,12 @@ impl Checker<'_> {
             }
             seen_in_order.push((key.0.is_some(), name.clone(), span));
             seen.insert(key, span);
+            // `Property<P>` is the one `extern type` with a type parameter:
+            // what reading the property gives.
+            let property = builtin == Some(gcsl2_runtime::BuiltinType::Property);
             let unparameterized = match kind {
                 DefKind::Enum { .. } => Some("an enum"),
-                DefKind::Extern => Some("an `extern type`"),
+                DefKind::Extern if !property => Some("an `extern type`"),
                 _ => None,
             };
             if let (Some(what), Some(params)) = (unparameterized, decl.type_params()) {
@@ -374,11 +377,8 @@ impl Checker<'_> {
                     self.span(params.syntax()),
                 ));
             }
-            if let Some(builtin) = builtin {
-                let ty = match builtin {
-                    gcsl2_runtime::BuiltinType::Bytes => Ty::Bytes,
-                };
-                self.declare_type_binding_in(name, span, TypeBinding::Plain(ty), private);
+            if builtin == Some(gcsl2_runtime::BuiltinType::Bytes) {
+                self.declare_type_binding_in(name, span, TypeBinding::Plain(Ty::Bytes), private);
                 continue;
             }
             let params = if unparameterized.is_some() {

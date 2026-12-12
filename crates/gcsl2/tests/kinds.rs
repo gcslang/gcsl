@@ -2,7 +2,6 @@
 //! A kind is a function, and its definitions are declared under their
 //! kinded keys and checked against what the kind's body parameter allows.
 //! A block's object holds its definitions, which are not its fields.
-//! Properties are not built yet.
 
 use std::sync::Arc;
 
@@ -699,15 +698,9 @@ fn a_mistake_in_a_definition_of_a_kind_is_reported_as_in_a_function() {
 }
 
 #[test]
-fn properties_are_not_built() {
+fn members_written_with_a_kind_are_not_built() {
+    // Properties on members are: see `properties.rs`.
     insta::assert_snapshot!(failure(
-        "property timeout(seconds: Int)\n#[timeout(30)]\nfn f(): Int { 1 }\nf()"
-    ));
-}
-
-#[test]
-fn properties_on_members_and_members_written_with_a_kind_are_not_built() {
-    insta::assert_snapshot!(failure(
-        "type Shape = trait { #[pure] fn area(): Int }\nimpl Int { #[slow] fn twice(): Int { this * 2 }; test check() { 1 } }\n1"
+        "property pure()\nproperty slow()\ntype Shape = trait { #[pure] fn area(): Int }\nimpl Int { #[slow] fn twice(): Int { this * 2 }; test check() { 1 } }\n1"
     ));
 }

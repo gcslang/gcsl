@@ -1,0 +1,9 @@
+---
+source: crates/gcsl2/tests/kinds.rs
+expression: "failure(\"property pure()\\nproperty slow()\\ntype Shape = trait { #[pure] fn area(): Int }\\nimpl Int { #[slow] fn twice(): Int { this * 2 }; test check() { 1 } }\\n1\")"
+---
+error: members written with a kind are not available yet
+  ╭▸ input:4:50
+  │
+4 │ impl Int { #[slow] fn twice(): Int { this * 2 }; test check() { 1 } }
+  ╰╴                                                 ━━━━━━━━━━━━━━━━━━

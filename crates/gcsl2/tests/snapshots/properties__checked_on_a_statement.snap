@@ -1,0 +1,20 @@
+---
+source: crates/gcsl2/tests/properties.rs
+assertion_line: 162
+expression: "failure(&format!(\"{check}{put} fn g(): Int {{ 1 }}\\ng()\"))"
+---
+error: a property can only be put on a declaration
+  ╭▸ input:5:9
+  │
+5 │ #[slow] f()
+  │         ━
+  │
+  ╰ note: a property is put on a definition, a type, an `impl` or a field, not on another statement
+
+error: this value is never used
+  ╭▸ input:5:9
+  │
+5 │ #[slow] f()
+  │         ━━━
+  │
+  ╰ note: it has no effect, so it would never be computed

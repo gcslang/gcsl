@@ -1069,11 +1069,16 @@ impl Callable {
             .name()
             .split_once('@')
             .unwrap_or(("fn", function.name()));
+        // What is put on it is constants, computed with no host.
+        let properties = gcsl2_runtime::definition_properties(&program.0.graph, body, place)
+            .map(|computed| computed.expect("a property's value is a constant"))
+            .unwrap_or_default();
         Some(Definition {
             kind: Arc::from(kind),
             name: Arc::from(name),
             directory: path.parent().unwrap_or(Path::new("")).to_path_buf(),
             place,
+            properties,
             identity,
         })
     }
@@ -1090,6 +1095,9 @@ pub struct Definition {
     pub directory: PathBuf,
     /// Where its name is written.
     pub place: Span,
+    /// The properties put on it, as `#[timeout(30)]`: see
+    /// [`properties`](Self::properties).
+    properties: Vec<(Arc<str>, Value)>,
     /// The identity of its code.
     identity: Identity,
 }
@@ -1098,5 +1106,13 @@ impl Definition {
     /// The identity of the definition's code.
     pub fn identity(&self) -> &Identity {
         &self.identity
+    }
+
+    /// The properties put on it, each its property's key, as
+    /// `lib:timeout`, with its value: the object of its arguments, as
+    /// `{ seconds = 30 }`, or for a `repeated` one a list of them, in the
+    /// order they are written. They are not part of its identity.
+    pub fn properties(&self) -> &[(Arc<str>, Value)] {
+        &self.properties
     }
 }

@@ -315,6 +315,28 @@ fn a_comment_above_a_wide_record_only_documents_the_binding() {
 }
 
 #[test]
+fn a_property_is_declared_with_a_role_of_its_own() {
+    let a = one("property timeout(seconds: Int)\nheld = timeout");
+    let declared = a.symbol(MOD, "property timeout", "timeout");
+    let (used, access) = a.at(MOD, "held = timeout", "timeout");
+    assert_eq!(access, Access::Read);
+    assert_eq!(a.analysis.definition(used), declared);
+    assert_eq!(a.analysis.symbol(declared).role, Role::Property);
+    // Put on a declaration, it is read there, and so is a constant its
+    // arguments name.
+    let a = one(
+        "property timeout(seconds: Int)\nlet limit = 30\n#[timeout(limit)] fn f(): Int { 1 }\nheld = f()",
+    );
+    let declared = a.symbol(MOD, "property timeout", "timeout");
+    let (used, _) = a.at(MOD, "#[timeout", "timeout");
+    assert_eq!(a.analysis.definition(used), declared);
+    let limit = a.symbol(MOD, "let limit", "limit");
+    let (used, access) = a.at(MOD, "(limit)", "limit");
+    assert_eq!(access, Access::Read);
+    assert_eq!(a.analysis.definition(used), limit);
+}
+
+#[test]
 fn a_primitive_has_the_facts_of_a_function() {
     let a = one(r#"# Counts code points in text.
 extern "builtin" fn stringLength(text: String): Int

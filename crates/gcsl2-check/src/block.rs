@@ -596,6 +596,26 @@ impl Scopes {
     /// The binding `name` refers to in `scope`, from the current file: in
     /// a unit's scope, the file's private one, unless the file declared a
     /// public one after it.
+    /// The binding `name` referred to just before `before`, in the scopes
+    /// here: the latest declared before it, of the innermost scope that
+    /// has one. One declared at or after `before`, in its file, which
+    /// hides it here, is passed over. See [`crate::properties`].
+    pub(crate) fn lookup_before(&self, name: &str, before: Span) -> Option<BindingId> {
+        let earlier = |id: &BindingId| {
+            let at = self.bindings[id.0].name_span;
+            at.file != before.file || at.range.start() < before.range.start()
+        };
+        self.scopes.iter().rev().find_map(|scope| {
+            scope
+                .declared
+                .iter()
+                .rev()
+                .find(|id| &*self.bindings[id.0].name == name && earlier(id))
+                .copied()
+                .or_else(|| self.in_scope(scope, name).filter(earlier))
+        })
+    }
+
     pub(crate) fn in_scope(&self, scope: &Scope, name: &str) -> Option<BindingId> {
         let public = scope.names.get(name).copied();
         if !scope.unit {
@@ -714,45 +734,6 @@ impl Checker<'_> {
 }
 
 impl Checker<'_> {
-    /// Reports what of kinds and properties `statement` uses, which is
-    /// parsed and not built: a property's declaration, and properties put
-    /// on it or on a member of a trait or an `impl` it declares, or such a
-    /// member written with its kind. A kind keyed on an enum is reported
-    /// where it is declared, and `kind@name` where it is checked.
-    pub(crate) fn unbuilt_kinds(&mut self, statement: &Stmt) {
-        if let Stmt::Property(decl) = statement {
-            self.not_built(decl.syntax(), "properties");
-        }
-        if !matches!(statement, Stmt::Property(_))
-            && let Some(property) = statement.properties().next()
-        {
-            self.not_built(property.syntax(), "properties");
-        }
-        // The members of a trait or an `impl` declared here, not of one
-        // declared in a body inside, which its own block reports.
-        if !matches!(statement, Stmt::TypeDecl(_) | Stmt::Impl(_)) {
-            return;
-        }
-        let node = statement.syntax().clone();
-        let lists: Vec<_> = node
-            .descendants()
-            .filter(|list| list.kind() == SyntaxKind::MemberList)
-            .filter(|list| {
-                !list
-                    .ancestors()
-                    .take_while(|ancestor| *ancestor != node)
-                    .any(|ancestor| ancestor.kind() == SyntaxKind::BlockExpr)
-            })
-            .collect();
-        for member in lists.iter().flat_map(|list| list.children()) {
-            if member.kind() == SyntaxKind::KindedDef {
-                self.not_built(&member, "members written with a kind");
-            } else if let Some(property) = gcsl2_syntax::ast::properties(&member).next() {
-                self.not_built(property.syntax(), "properties");
-            }
-        }
-    }
-
     /// Checks a block's statements, in a scope already pushed for it. If
     /// `control` is set, the block is where `break` and `continue` can be
     /// used: a loop's body, or a block in one.
@@ -967,7 +948,7 @@ impl Checker<'_> {
                 );
                 unreachable_reported = true;
             }
-            self.unbuilt_kinds(statement);
+            self.statement_properties(statement);
             // A part of a dotted declaration.
             if !dotted_groups.is_empty() && self.dotted_part(statement).is_some() {
                 self.dotted_statement(statement, index, &mut dotted_groups);
@@ -1022,8 +1003,7 @@ impl Checker<'_> {
                 Stmt::Impl(decl) => self.impl_statement(decl),
                 Stmt::KindDef(def) => self.fn_def_statement(&def.definition()),
                 Stmt::KindedDef(def) => self.fn_def_statement(&def.definition()),
-                // Reported by `unbuilt_kinds`.
-                Stmt::Property(_) => {}
+                Stmt::Property(decl) => self.fn_def_statement(&decl.definition()),
                 // At a unit's top level, bound before the unit is checked.
                 Stmt::Import(import) => {
                     self.note_import_mention(import);
@@ -1906,6 +1886,14 @@ impl Checker<'_> {
         let current = self.version(slot, ty.clone(), value_span);
         // A binding a definition read too early has been reported already.
         let read = self.excused.contains(&name_span);
+        // Its value, if it is a constant that a property's argument can
+        // name: one declared `mut` is not, nor one whose value is wrong.
+        let constant = match typed.node {
+            Some(node) if mut_range.is_none() && self.may_name_constant() => {
+                self.binding_constant(&value_expr, node)
+            }
+            _ => None,
+        };
         self.scopes.bindings.push(BindingInfo {
             name: name.clone(),
             name_span,
@@ -1921,6 +1909,9 @@ impl Checker<'_> {
             ty_binding: None,
             attached: None,
         });
+        if let Some(constant) = constant {
+            self.constants.insert(id, constant);
+        }
         self.note_binding(id, true);
         self.declare_name(name.clone(), id, local);
         let scope = self.scopes.current();

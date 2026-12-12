@@ -609,6 +609,7 @@ pub(crate) fn order(files: &[(FileId, Vec<Stmt>)]) -> (Vec<(u32, u32)>, Vec<Arc<
             let def = match statement {
                 Stmt::FnDef(def) => Some(def.clone()),
                 Stmt::KindDef(def) => Some(def.definition()),
+                Stmt::Property(decl) => Some(decl.definition()),
                 _ => None,
             };
             if let Some(def) = def
@@ -1310,6 +1311,9 @@ impl Checker<'_> {
             let info = &mut self.scopes.bindings[new.0];
             info.call_only = info.call_only.map(binding);
         }
+        for (old, constant) in &answer.constants {
+            self.constants.insert(binding(*old), constant.clone());
+        }
         let scope = answer.scope.clone().mapped(&binding, &slot);
         let exports = answer.exports.iter().copied().map(binding);
         let unit_scope = self
@@ -1465,6 +1469,9 @@ impl Checker<'_> {
         for new in made.values() {
             let info = &mut self.scopes.bindings[new.0];
             info.call_only = info.call_only.map(binding);
+        }
+        for (old, constant) in &answer.constants {
+            self.constants.insert(binding(*old), constant.clone());
         }
         let slot = |at: SlotAt| slots.get(&at.slot).copied().unwrap_or(placeholder);
         let scope = answer.scope.clone().mapped(&binding, &slot);

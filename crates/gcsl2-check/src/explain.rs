@@ -322,7 +322,7 @@ impl Checker<'_> {
     }
 
     /// An object of `fields`, each named and held in a slot, in order.
-    fn object_of(&mut self, fields: &[(&str, SlotAt)], span: Span) -> NodeId {
+    pub(crate) fn object_of(&mut self, fields: &[(&str, SlotAt)], span: Span) -> NodeId {
         let names: Vec<gcsl2_runtime::FieldName> = fields
             .iter()
             .map(|(name, _)| crate::ty::field_name(&Arc::from(*name)))

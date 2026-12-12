@@ -1275,6 +1275,92 @@ let xs: { [Port]: String } = { [Port{123}] = "http" }; xs"#,
 }
 
 #[test]
+fn a_loaded_definition_has_the_properties_put_on_it() {
+    // Each converted to its parameters' types and given its defaults, as
+    // a call of a function of the same parameters converts them; a
+    // repeated one as a list, in the order written; none for one with
+    // none.
+    let text = "property timeout(seconds: Float)\nproperty repeated tag(name: String)\nproperty retries(count: Int = 3, meta: { a: Int } = { a = 1; b = 2 })\nlet limit = 30\n#[timeout(limit)] #[tag(\"vm\")] #[tag(\"slow\")] #[retries] fn f(): Int { 1 }\nfn g(): Int { 2 }\n[f, g]";
+    let program = program(Program::load_text(
+        load(Bindings::new()),
+        "/src/input.gcsls",
+        text,
+    ));
+    let handle = finished(&mut program.test_request(Want::Complete(program.root()))).unwrap();
+    let Some(View::List(items)) = handle.view() else {
+        panic!("expected a list")
+    };
+    let definitions: Vec<gcsl2::Definition> = items[..2]
+        .iter()
+        .map(|item| {
+            let Some(View::Callable(callable)) = item.view() else {
+                panic!("expected a callable")
+            };
+            callable.definition().expect("a named definition")
+        })
+        .collect();
+    let properties: Vec<Vec<(String, String)>> = definitions
+        .iter()
+        .map(|definition| {
+            definition
+                .properties()
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect()
+        })
+        .collect();
+    let pair = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+    assert_eq!(
+        properties,
+        [
+            vec![
+                pair("test:timeout", "{ seconds = 30.0 }"),
+                pair("test:tag", "[{ name = \"vm\" }, { name = \"slow\" }]"),
+                pair("test:retries", "{ count = 3; meta = { a = 1 } }"),
+            ],
+            Vec::new(),
+        ]
+    );
+    // What a call of a function of the same parameters gives.
+    let mut sources = SourceMap::new();
+    let called = run(
+        &mut sources,
+        "called",
+        "let limit = 30\nfn asCalled(seconds: Float, count: Int = 3, meta: { a: Int } = { a = 1; b = 2 }) { [{ seconds = seconds }, { count = count; meta = meta }] }\nasCalled(limit)",
+    );
+    assert_eq!(
+        called.value.expect("it runs").to_string(),
+        format!("[{}, {}]", properties[0][0].1, properties[0][2].1)
+    );
+}
+
+#[test]
+fn a_constant_named_inside_a_block_means_what_it_means_where_it_is_declared() {
+    // `x`, declared in a function's body, names `limit`, which a binding
+    // of the block where `x` is named shadows.
+    let text = "property tag(names: List<Int>)\nfn outer() {\n    let limit = 30\n    let x = [limit]\n    let suite = { let limit = \"s\"; size = 1; #[tag(x)] fn f(): String { limit } }\n    suite.f\n}\nouter()";
+    let program = program(Program::load_text(
+        load(Bindings::new()),
+        "/src/input.gcsls",
+        text,
+    ));
+    let handle = finished(&mut program.test_request(Want::Look(program.root()))).unwrap();
+    let Some(View::Callable(callable)) = handle.view() else {
+        panic!("expected a callable")
+    };
+    let definition = callable.definition().expect("a named definition");
+    let properties: Vec<(String, String)> = definition
+        .properties()
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    assert_eq!(
+        properties,
+        [("test:tag".to_owned(), "{ names = [30] }".to_owned())]
+    );
+}
+
+#[test]
 fn a_view_keeps_the_module_in_a_type_mark() {
     let text = "type Port = distinct Int\nPort{ 8 }";
     let program = program(Program::load_text(

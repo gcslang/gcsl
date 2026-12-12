@@ -148,6 +148,9 @@ impl Checker<'_> {
         let def = &mut self.defs[id.0];
         def.state = state;
         def.reads = answer.reads.clone();
+        if let Some(defaults) = &answer.defaults {
+            self.property_defaults.insert(id, defaults.clone());
+        }
         let binding = def.binding;
         self.scopes.bindings[binding.0].declared = ty.clone();
         self.scopes.bindings[binding.0].current.ty = ty;
