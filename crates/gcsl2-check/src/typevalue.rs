@@ -25,7 +25,7 @@ use gcsl2_runtime::types::{
 use gcsl2_syntax::ast::Expr;
 
 use crate::named::{TypeBinding, shown_name};
-use crate::ty::{DeclId, DefKind, NamedTy};
+use crate::ty::{Branch, DeclId, DefKind, NamedTy};
 use crate::{Checker, Ty, Typed};
 
 /// What a type parameter is, while a declaration's meaning is made: its
@@ -41,30 +41,6 @@ struct Lowering {
     pending: bool,
     visits: usize,
     done: HashMap<Branch, RtType>,
-}
-
-/// Inferred records and tuples can refer to the same child repeatedly.
-/// Follow their allocations so the runtime type shares those children too.
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum Branch {
-    Tuple(*const [Ty]),
-    Union(*const [Ty]),
-    Object(*const crate::ty::ObjectTy),
-    Function(*const crate::ty::FnTy),
-    Named(*const NamedTy),
-}
-
-impl Branch {
-    fn of(ty: &Ty) -> Option<Self> {
-        Some(match ty {
-            Ty::Tuple(items) => Self::Tuple(Arc::as_ptr(items)),
-            Ty::Union(items) => Self::Union(Arc::as_ptr(items)),
-            Ty::Object(object) => Self::Object(Arc::as_ptr(object)),
-            Ty::Function(function) => Self::Function(Arc::as_ptr(function)),
-            Ty::Named(named) => Self::Named(Arc::as_ptr(named)),
-            _ => return None,
-        })
-    }
 }
 
 /// Remember whether a declaration can be a value at the same time as

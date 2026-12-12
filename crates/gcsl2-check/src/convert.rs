@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use gcsl2_runtime::ir::Coercion;
 
-use crate::ty::AliasPair;
+use crate::ty::{AliasPair, Branch};
 use crate::{Checker, Ty, TypeDef};
 
 mod branches;
@@ -30,6 +30,9 @@ pub(crate) use branches::BranchSources;
 /// each declaration alive through its uses for the duration of the walk.
 #[derive(Default)]
 struct AliasPlans {
+    // An inferred type can have the same sharing without any alias.
+    // Grouping union members makes temporary types, so retain the keys.
+    inferred: HashMap<Branch, (Ty, Option<Arc<Coercion>>)>,
     declarations: HashMap<*const TypeDef, Option<Arc<Coercion>>>,
     // Two fields can share a whole group of aliases after grouping
     // projections by their keys. Cache that work just like a lone alias.
@@ -782,6 +785,18 @@ impl Checker<'_> {
     }
 
     fn full_plan(&mut self, ty: &Ty, aliases: &mut AliasPlans) -> Option<Arc<Coercion>> {
+        let Some(branch) = Branch::shared(ty) else {
+            return self.build_full_plan(ty, aliases);
+        };
+        if let Some((_, plan)) = aliases.inferred.get(&branch) {
+            return plan.clone();
+        }
+        let plan = self.build_full_plan(ty, aliases);
+        aliases.inferred.insert(branch, (ty.clone(), plan.clone()));
+        plan
+    }
+
+    fn build_full_plan(&mut self, ty: &Ty, aliases: &mut AliasPlans) -> Option<Arc<Coercion>> {
         let plan = match ty {
             // A type that refers to itself has a conversion that refers to
             // itself, through the program's table.
@@ -903,6 +918,35 @@ mod tests {
 
     fn alias(def: &Arc<TypeDef>) -> Ty {
         Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])))
+    }
+
+    #[test]
+    fn inferred_tuples_and_records_reuse_shared_conversions() {
+        let mut ty = Ty::Float;
+        for _ in 0..6 {
+            let pair = Ty::Tuple(Arc::new([ty.clone(), ty]));
+            ty = Ty::Object(Arc::new(ObjectTy::new(vec![
+                ("left".into(), pair.clone()),
+                ("right".into(), pair),
+            ])));
+        }
+        let plan = checker().full_coercion(&ty).unwrap();
+        let mut current = &plan;
+        for _ in 0..6 {
+            let Coercion::Object { fields, .. } = current else {
+                panic!("a record")
+            };
+            let left = fields[0].as_ref().unwrap();
+            assert!(Arc::ptr_eq(left, fields[1].as_ref().unwrap()));
+            let Coercion::Tuple(items) = left.as_ref() else {
+                panic!("a tuple")
+            };
+            current = items[0].as_deref().unwrap();
+            if !matches!(current, Coercion::Float) {
+                assert!(std::ptr::eq(current, items[1].as_deref().unwrap()));
+            }
+        }
+        assert!(plan.converts_to_float(None));
     }
 
     #[test]

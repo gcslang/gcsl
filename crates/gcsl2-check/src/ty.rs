@@ -1678,6 +1678,44 @@ fn has_lambda_in(ty: &Ty, seen: &mut Vec<Ty>, visits: &mut Visits) -> bool {
     }
 }
 
+/// Inferred records and tuples can refer to the same child repeatedly.
+/// The allocation identifies a branch only while it stays alive. Keep
+/// temporary types alongside their keys if the walk creates new ones.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(crate) enum Branch {
+    Tuple(*const [Ty]),
+    Union(*const [Ty]),
+    Object(*const ObjectTy),
+    Function(*const FnTy),
+    Named(*const NamedTy),
+}
+
+impl Branch {
+    /// Branches where a conversion can reuse child plans. Functions
+    /// convert as one value and fixed aliases have their own index.
+    pub(crate) fn shared(ty: &Ty) -> Option<Self> {
+        match ty {
+            Ty::Tuple(items) | Ty::Union(items) if Arc::strong_count(items) > 1 => Self::of(ty),
+            Ty::Object(object) if Arc::strong_count(object) > 1 => Self::of(ty),
+            Ty::Named(named) if !named.args.is_empty() && Arc::strong_count(named) > 1 => {
+                Self::of(ty)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn of(ty: &Ty) -> Option<Self> {
+        Some(match ty {
+            Ty::Tuple(items) => Self::Tuple(Arc::as_ptr(items)),
+            Ty::Union(items) => Self::Union(Arc::as_ptr(items)),
+            Ty::Object(object) => Self::Object(Arc::as_ptr(object)),
+            Ty::Function(function) => Self::Function(Arc::as_ptr(function)),
+            Ty::Named(named) => Self::Named(Arc::as_ptr(named)),
+            _ => return None,
+        })
+    }
+}
+
 /// Questions about the syntax of a type, without unfolding aliases.
 #[derive(Clone, Copy)]
 enum Part {
