@@ -3845,6 +3845,11 @@ impl<'p> Machine<'p> {
                 let value = self.pop();
                 Ok(self.inspect_type(*builtin, value))
             }
+            NodeKind::BuiltinMany(crate::Builtin::TomlRead, _) => {
+                let instant = self.pop();
+                let text = self.pop();
+                Ok(crate::builtin::toml::read(program, &text, &instant))
+            }
             NodeKind::BuiltinMany(crate::Builtin::InspectImplements, _) => {
                 let (trait_ty, ty) = (self.pop(), self.pop());
                 Ok(self.inspect_implements(ty, trait_ty))
