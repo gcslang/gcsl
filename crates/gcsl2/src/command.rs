@@ -9,20 +9,20 @@ use crate::{
     Sequential, SourceMap, Want,
 };
 
-fn load(files: Arc<dyn Files>, options: Options) -> Load<'static> {
+fn load(files: Arc<dyn Files>, options: Options, arguments: Vec<String>) -> Load<'static> {
     Load {
         files,
         options,
         module_name: None,
         jobs: &Sequential,
-        bindings: Bindings::standard(),
+        bindings: Bindings::system(arguments),
     }
 }
 
 /// Load the command's expression or standard input.
-pub fn load_text(name: &str, text: &str, options: Options) -> Loaded {
+pub fn load_text(name: &str, text: &str, options: Options, arguments: Vec<String>) -> Loaded {
     Program::text(
-        load(Arc::new(MemoryHost::new()), options),
+        load(Arc::new(MemoryHost::new()), options, arguments),
         &mut SourceMap::new(),
         name,
         text,
@@ -31,9 +31,14 @@ pub fn load_text(name: &str, text: &str, options: Options) -> Loaded {
 }
 
 /// Load a file with the standard bindings and a printable result.
-pub fn load_file(files: Arc<dyn Files>, path: &Path, options: Options) -> std::io::Result<Loaded> {
+pub fn load_file(
+    files: Arc<dyn Files>,
+    path: &Path,
+    options: Options,
+    arguments: Vec<String>,
+) -> std::io::Result<Loaded> {
     Program::file_then(
-        load(files, options),
+        load(files, options, arguments),
         &mut SourceMap::new(),
         path,
         RunMode::Command,

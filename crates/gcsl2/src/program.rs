@@ -103,8 +103,9 @@ impl Bindings {
     }
 
     /// Grants the same system access as the command. Use only with trusted code.
-    pub fn system() -> Self {
-        crate::standard::system()
+    /// Pass the script's arguments without the script name.
+    pub fn system(arguments: Vec<String>) -> Self {
+        crate::standard::system(arguments)
     }
 
     pub(crate) fn mark_standard(&mut self) {

@@ -1,0 +1,65 @@
+//! The command opts in to host access. Supply a controlled environment.
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+#[test]
+fn a_script_sees_its_own_arguments_and_environment() {
+    for arguments in [
+        &["first arg", "--second"][..],
+        &["--", "first arg", "--second"][..],
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+            .args(["run", "-"])
+            .args(arguments)
+            .env_clear()
+            .env("GCSL2_TEST", "value")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                br#"
+            import "env"
+            assert env.get("GCSL2_TEST") == "value"
+            assert env.get("MISSING") == none
+            assert env.all()["GCSL2_TEST"] == "value"
+            assert env.platform().arch != ""
+            assert env.platform().os != ""
+            assert env.args() == ["first arg", "--second"]
+            true
+        "#,
+            )
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"true\n");
+    }
+}
+
+#[test]
+fn expressions_can_read_standard_input() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+        .args(["run", "-e", "import \"io\"\nio.stdin.readLine()"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"hello\nworld\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"\"hello\"\n");
+}

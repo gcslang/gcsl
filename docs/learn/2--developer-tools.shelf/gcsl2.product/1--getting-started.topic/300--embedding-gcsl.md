@@ -115,6 +115,9 @@ needs direct control over handles and answer conversion.
 Start with `Bindings::standard()` to give the program the same `print`,
 `eprint` and `debug` behavior as `gcsl2 run`. To direct the streams to
 your own sinks, pass two Rust writers to `Bindings::standard_with_writers`.
+Both constructors give the program an empty input stream. Use
+`Bindings::standard_with_streams(input, output, errors)` with a Rust
+`BufRead` and two writers to supply all three streams.
 Writes flush before the callback returns.
 If formatting or writing throws an error, `print` and `eprint` abort with
 it. A host can call `Failure::is_abort()` to recognize the abort and
@@ -127,6 +130,12 @@ replacement against the bundled module's public declarations. Each
 keeps its type, and each operation stays ordered or unordered as the
 bundled one is, though it can throw fewer errors. The prelude and the
 rest of the program use the same replacement.
+
+Use `Bindings::system(arguments)` only when you trust the script and all
+of its imports with the same access as the command line. This gives the
+program the host's standard streams and environment. The argument vector
+contains strings after the program name, which the script can read
+through `env.args()`.
 
 ## Request a value
 

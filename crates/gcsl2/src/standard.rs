@@ -8,6 +8,7 @@ use crate::{
     Answer, Bindings, FromGcsl, IntoError, Mismatch, Need, Operation, OperationCall, Program, Value,
 };
 
+mod environment;
 mod streams;
 use streams::{Stream, Streams};
 
@@ -15,6 +16,7 @@ pub(crate) const DEBUG: &str = "prelude:debug";
 
 pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
+        "env" => Some(("env", include_str!("standard/env.gcsl"))),
         "io" => Some(("io", include_str!("standard/io.gcsl"))),
         "path" => Some(("path", include_str!("standard/path.gcsl"))),
         "builtins" => Some(("builtins", include_str!("standard/builtins.gcsl"))),
@@ -32,7 +34,7 @@ pub(crate) fn bindings(
     standard(streams)
 }
 
-pub(crate) fn system() -> Bindings {
+pub(crate) fn system(arguments: Vec<String>) -> Bindings {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let stderr = io::stderr();
@@ -42,7 +44,10 @@ pub(crate) fn system() -> Bindings {
         stderr.is_terminal(),
     ];
     let streams = Streams::new(io::BufReader::new(stdin), stdout, stderr, terminals);
-    standard(streams)
+    let mut bindings = standard(streams);
+    environment::bind(&mut bindings, arguments);
+    bindings.mark_standard();
+    bindings
 }
 
 fn standard(streams: Streams) -> Bindings {

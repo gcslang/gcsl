@@ -44,6 +44,10 @@ struct RunArgs {
     #[arg(group = "program")]
     file: Option<PathBuf>,
 
+    /// Script arguments. Use `--` before options belonging to the script.
+    #[arg(trailing_var_arg = true)]
+    arguments: Vec<String>,
+
     /// Run this text as the program instead of a file.
     #[arg(
         short = 'e',
@@ -88,8 +92,9 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let color = cli.color.resolve();
     match cli.command {
-        Command::Run(args) => {
+        Command::Run(mut args) => {
             let library_trace = args.library_trace;
+            let arguments = std::mem::take(&mut args.arguments);
             let program = match program(args) {
                 Ok(program) => program,
                 Err(message) => {
@@ -102,10 +107,10 @@ fn main() -> ExitCode {
                 ..Options::new()
             };
             let loaded = match program {
-                Input::Text { name, text } => command::load_text(&name, &text, options),
+                Input::Text { name, text } => command::load_text(&name, &text, options, arguments),
                 Input::File(path) => {
                     let host = Arc::new(DiskHost::new());
-                    match command::load_file(host.clone(), &path, options) {
+                    match command::load_file(host.clone(), &path, options, arguments) {
                         Ok(loaded) => loaded,
                         Err(error) => {
                             eprintln!("error: cannot read `{}`: {error}", host.display(&path));
