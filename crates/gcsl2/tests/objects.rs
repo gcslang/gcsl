@@ -850,6 +850,32 @@ let name: String = \"a\"";
     );
 }
 
+#[test]
+fn deep_replacements_fit_each_object_they_can_change() {
+    // The result as a whole fits the second arm. Replacing the first
+    // arm's integer is still a type error.
+    let source = r#"fn settings(local: Bool) {
+    let build = if local { { jobs = 2 } } else { { name = "ci" } }
+    { config = { build = build } }.mergeDeep({ config = { build = { jobs = false; name = "ci" } } })
+}
+settings(true)"#;
+    let error = failure(source);
+    assert!(error.contains("could replace `jobs`"), "{error}");
+    assert!(
+        error.contains("`build`") && error.contains("`config`"),
+        "{error}"
+    );
+    assert_eq!(error.matches("error:").count(), 1, "{error}");
+    assert_eq!(
+        value(&source.replace("false", "3")),
+        r#"{ config = { build = { jobs = 3; name = "ci" } } }"#
+    );
+
+    let direct = failure(r#"{ a = { [1] = 2 } }.mergeDeep({ a = { [1] = "no" } })"#);
+    assert!(direct.contains("replaces `[1]`"), "{direct}");
+    assert_eq!(direct.matches("error:").count(), 1, "{direct}");
+}
+
 /// `merge` is typed as a spread, with its checks.
 #[test]
 fn merge_is_a_spread() {

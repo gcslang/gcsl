@@ -394,6 +394,11 @@ defaults.mergeDeep({ build = { jobs = 4 } })
 # { build = { jobs = 4; cc = "gcc" }; name = "x" }
 ```
 
+The [replacement rule](~gcsl2/language/objects#spreads) applies at
+each level. Here `jobs` can change from `1` to `4` because both are
+integers. It can't change to a string. If `build` can have several
+shapes, the replacement must fit each shape that already has `jobs`.
+
 A field that a method hides is reached through `Object`: a configuration
 with a field called `keys` still reads it with a dot, and
 `Object.keys(config)` calls the method.

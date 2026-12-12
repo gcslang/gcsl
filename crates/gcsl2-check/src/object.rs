@@ -2,11 +2,11 @@
 //! see them. See `docs/design/object-methods.md`.
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::Ty;
-use crate::ty::{DeclId, Literal, ObjectTy, Scalar};
+use crate::ty::{AliasPair, DeclId, Literal, ObjectTy, Scalar};
 
 /// One of the fields an object type describes: a named field, a field with
 /// another key, or a type for other fields.
@@ -404,168 +404,190 @@ fn merge_members(ty: &Ty) -> Option<Vec<ObjectTy>> {
 /// added to `unfit`. `None` if either can be something other than an
 /// object.
 pub(crate) fn merged(base: &Ty, given: &Ty, unfit: &mut Vec<Unfit>) -> Option<Ty> {
+    merge(base, given, unfit, false)
+}
+
+/// As [`merged`], merging plain objects on both sides in turn. Check
+/// replacements at the field being changed. A merged object fitting a
+/// different arm of a union does not make a replacement valid.
+pub(crate) fn merged_deep(base: &Ty, given: &Ty, unfit: &mut Vec<Unfit>) -> Option<Ty> {
+    merge(base, given, unfit, true)
+}
+
+fn merge(base: &Ty, given: &Ty, unfit: &mut Vec<Unfit>, deep: bool) -> Option<Ty> {
     let bases = merge_members(base)?;
     let givens = merge_members(given)?;
+    let mut walk = Merge {
+        unfit,
+        deep,
+        active: Vec::new(),
+        complete: HashMap::new(),
+        cutoffs: 0,
+    };
     let mut made = Vec::new();
     for base in &bases {
         for given in &givens {
-            made.push(merge_objects(base, given, unfit, &mut |_, given| {
-                given.clone()
-            }));
+            made.push(walk.objects(base, given));
         }
     }
     Some(Ty::union(made))
 }
 
-/// `base` merged with `given`, where `both` gives the type of a field both
-/// list, from `base`'s and `given`'s.
-fn merge_objects(
-    base: &ObjectTy,
-    given: &ObjectTy,
-    unfit: &mut Vec<Unfit>,
-    both: &mut dyn FnMut(&Ty, &Ty) -> Ty,
-) -> Ty {
-    let mut spreads = base.spreads().to_vec();
-    spreads.extend(given.spreads().iter().cloned());
-    let mut rests = base.rests().to_vec();
-    rests.extend(given.rests().iter().cloned());
-    // A type parameter's value may replace any field with anything.
-    if !given.spreads().is_empty() {
-        return Ty::Object(Arc::new(ObjectTy::keyed(
-            spreads,
-            given.fields().to_vec(),
-            given.keyed_fields().to_vec(),
-            given.rests().to_vec(),
-        )));
-    }
-    let mut check = |shown: String, own: &Ty, value: &Ty, certain: bool| {
-        if !value.fits(&own.widen()) {
-            unfit.push(Unfit {
-                shown,
-                widened: own.widen(),
-                value: value.clone(),
-                certain,
-            });
-        }
-    };
-    let mut fields: Vec<(Arc<str>, Ty)> = Vec::new();
-    for (name, own) in base.fields() {
-        let shown = crate::expr::quoted(name);
-        // What a field both list becomes must fit the base's type widened,
-        // as a spread's replacement must.
-        let ty = match given.field(name) {
-            Some((_, value)) => {
-                let made = both(own, value);
-                check(shown, own, &made, true);
-                made
+/// Local to a single call, so that checking another call cannot reuse
+/// either its declarations or its diagnostics.
+struct Merge<'a> {
+    unfit: &'a mut Vec<Unfit>,
+    deep: bool,
+    active: Vec<(Ty, Ty)>,
+    complete: HashMap<AliasPair, Ty>,
+    cutoffs: usize,
+}
+
+impl Merge<'_> {
+    /// A field listed on both sides, or one the right side might replace
+    /// through a type for other fields.
+    fn field(&mut self, own: &Ty, value: &Ty, certain: bool, show: impl FnOnce() -> String) -> Ty {
+        let start = self.unfit.len();
+        let made = if self.deep && certain {
+            self.deep_field(own, value)
+        } else {
+            value.clone()
+        };
+        if self.unfit.len() != start {
+            // Report the offending fields, not another error for every
+            // object that holds them.
+            let container = show();
+            for error in &mut self.unfit[start..] {
+                error.shown.push_str(" in ");
+                error.shown.push_str(&container);
             }
-            None => {
-                let literal = Ty::Literal(Literal::String(name.clone()));
-                match crate::ty::replaced_by_rests(given.rests(), &literal) {
+        } else {
+            let widened = own.widen();
+            if !made.fits(&widened) {
+                self.unfit.push(Unfit {
+                    shown: show(),
+                    widened,
+                    value: made.clone(),
+                    certain,
+                });
+            }
+        }
+        made
+    }
+
+    fn objects(&mut self, base: &ObjectTy, given: &ObjectTy) -> Ty {
+        let mut spreads = base.spreads().to_vec();
+        spreads.extend(given.spreads().iter().cloned());
+        let mut rests = base.rests().to_vec();
+        rests.extend(given.rests().iter().cloned());
+        // A type parameter's value may replace any field with anything.
+        if !given.spreads().is_empty() {
+            return Ty::Object(Arc::new(ObjectTy::keyed(
+                spreads,
+                given.fields().to_vec(),
+                given.keyed_fields().to_vec(),
+                given.rests().to_vec(),
+            )));
+        }
+        let mut fields: Vec<(Arc<str>, Ty)> = Vec::new();
+        for (name, own) in base.fields() {
+            let show = || crate::expr::quoted(name);
+            // What a field both list becomes must fit the base's type widened,
+            // as a spread's replacement must.
+            let ty = match given.field(name) {
+                Some((_, value)) => self.field(own, value, true, show),
+                None => {
+                    let literal = Ty::Literal(Literal::String(name.clone()));
+                    match crate::ty::replaced_by_rests(given.rests(), &literal) {
+                        Some(value) => {
+                            self.field(own, &value, false, show);
+                            Ty::union([own.clone(), value])
+                        }
+                        None => own.clone(),
+                    }
+                }
+            };
+            fields.push((name.clone(), ty));
+        }
+        for (name, value) in given.fields() {
+            if base.field(name).is_none() {
+                fields.push((name.clone(), value.clone()));
+            }
+        }
+        let mut keyed: Vec<(Ty, Ty)> = Vec::new();
+        for (key, own) in base.keyed_fields() {
+            let show = || format!("`[{key}]`");
+            let ty = match given.keyed_field(key) {
+                Some(value) => self.field(own, value, true, show),
+                None => match crate::ty::replaced_by_rests(given.rests(), key) {
                     Some(value) => {
-                        check(shown, own, &value, false);
+                        self.field(own, &value, false, show);
                         Ty::union([own.clone(), value])
                     }
                     None => own.clone(),
+                },
+            };
+            keyed.push((key.clone(), ty));
+        }
+        for (key, value) in given.keyed_fields() {
+            if base.keyed_field(key).is_none() {
+                keyed.push((key.clone(), value.clone()));
+            }
+        }
+        Ty::Object(Arc::new(ObjectTy::keyed(
+            base.spreads().to_vec(),
+            fields,
+            keyed,
+            rests,
+        )))
+    }
+
+    /// One merge per pair of shared aliases. A repeated pair on the
+    /// current path gives Object. A result that relied on that cutoff
+    /// might differ on another path, so only remember independent answers.
+    fn deep_field(&mut self, own: &Ty, value: &Ty) -> Ty {
+        let key = AliasPair::of(own, value);
+        if let Some(result) = key.and_then(|key| self.complete.get(&key)) {
+            return result.clone();
+        }
+        let pair = (own.clone(), value.clone());
+        if self.active.contains(&pair) {
+            self.cutoffs += 1;
+            return crate::ty::every_object();
+        }
+        let before = self.cutoffs;
+        let start = self.unfit.len();
+        self.active.push(pair);
+        let mut made = Vec::new();
+        let mine = own.members();
+        let theirs = value.members();
+        for given in theirs.iter() {
+            let Ty::Object(given_object) = given.unfold() else {
+                made.push(given.clone());
+                continue;
+            };
+            for member in mine.iter() {
+                match member.unfold() {
+                    Ty::Object(mine_object) => made.push(self.objects(mine_object, given_object)),
+                    _ => made.push(given.clone()),
                 }
             }
-        };
-        fields.push((name.clone(), ty));
-    }
-    for (name, value) in given.fields() {
-        if base.field(name).is_none() {
-            fields.push((name.clone(), value.clone()));
         }
-    }
-    let mut keyed: Vec<(Ty, Ty)> = Vec::new();
-    for (key, own) in base.keyed_fields() {
-        let shown = format!("`[{key}]`");
-        let ty = match given.keyed_field(key) {
-            Some(value) => {
-                let made = both(own, value);
-                check(shown, own, &made, true);
-                made
-            }
-            None => match crate::ty::replaced_by_rests(given.rests(), key) {
-                Some(value) => {
-                    check(shown, own, &value, false);
-                    Ty::union([own.clone(), value])
-                }
-                None => own.clone(),
-            },
-        };
-        keyed.push((key.clone(), ty));
-    }
-    for (key, value) in given.keyed_fields() {
-        if base.keyed_field(key).is_none() {
-            keyed.push((key.clone(), value.clone()));
-        }
-    }
-    Ty::Object(Arc::new(ObjectTy::keyed(
-        base.spreads().to_vec(),
-        fields,
-        keyed,
-        rests,
-    )))
-}
-
-/// What `base.mergeDeep(given)` gives: as [`merged`], but where both list a
-/// field and both its values may be plain objects, those are merged in
-/// turn. A pair of types already being merged, as in a type that refers to
-/// itself, gives `Object` there.
-pub(crate) fn merged_deep(base: &Ty, given: &Ty, unfit: &mut Vec<Unfit>) -> Option<Ty> {
-    let bases = merge_members(base)?;
-    let givens = merge_members(given)?;
-    let mut active: Vec<(Ty, Ty)> = Vec::new();
-    let mut made = Vec::new();
-    for base in &bases {
-        for given in &givens {
-            made.push(merge_objects(base, given, unfit, &mut |own, value| {
-                deep_field(own, value, &mut active)
-            }));
-        }
-    }
-    Some(Ty::union(made))
-}
-
-/// Whether every value of `ty` is a plain object, which `mergeDeep` merges
-/// into: not a value of a distinct type or an enum's member.
-fn plain_object(ty: &Ty) -> Option<Arc<ObjectTy>> {
-    match ty.unfold() {
-        Ty::Object(object) => Some(object.clone()),
-        _ => None,
-    }
-}
-
-/// The type of a field both sides of a `mergeDeep` list, of type `own` and
-/// `value`: each member of `value` that is a plain object merged with each
-/// member of `own` that is one too, and otherwise `value`'s member.
-fn deep_field(own: &Ty, value: &Ty, active: &mut Vec<(Ty, Ty)>) -> Ty {
-    let pair = (own.clone(), value.clone());
-    if active.contains(&pair) {
-        return crate::ty::every_object();
-    }
-    active.push(pair);
-    let mut made = Vec::new();
-    for given in value.unfold().members().iter() {
-        let Some(given_object) = plain_object(given) else {
-            made.push(given.clone());
-            continue;
-        };
-        for mine in own.unfold().members().iter() {
-            match plain_object(mine) {
-                Some(mine_object) => made.push(merge_objects(
-                    &mine_object,
-                    &given_object,
-                    &mut Vec::new(),
-                    &mut |own, value| deep_field(own, value, active),
-                )),
-                None => made.push(given.clone()),
+        self.active.pop();
+        let result = Ty::union(made);
+        if mine.len() > 1 || theirs.len() > 1 {
+            for error in &mut self.unfit[start..] {
+                error.certain = false;
             }
         }
+        if let Some(key) = key
+            && before == self.cutoffs
+            && self.unfit.len() == start
+        {
+            self.complete.insert(key, result.clone());
+        }
+        result
     }
-    active.pop();
-    Ty::union(made)
 }
 
 fn entries_into(object: &ObjectTy, found: &mut Vec<Entry>, seen: &mut Vec<DeclId>) {
