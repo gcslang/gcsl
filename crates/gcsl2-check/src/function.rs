@@ -292,13 +292,21 @@ pub(crate) enum DefBody {
 /// A read, by a callable's body, of a binding from outside it.
 #[derive(Clone, Debug)]
 pub(crate) struct OuterRead {
-    /// A lexical read must still resolve to this binding. A field kept
-    /// for the default `this` only needs to retain its value, even if a
-    /// local declaration hides its name.
-    name: Option<Arc<str>>,
+    kind: ReadKind,
     binding: BindingId,
     seq: u64,
     span: Span,
+}
+
+#[derive(Clone, Debug)]
+enum ReadKind {
+    /// The name must still resolve to the same binding.
+    Name(Arc<str>),
+    /// The default object must capture the right version, even when a
+    /// local hides the name. Its fields need not all be used by the body.
+    Default,
+    /// The body explicitly observes this mutable field through `this`.
+    Receiver,
 }
 
 /// A callable whose body is being checked.
@@ -361,6 +369,8 @@ pub(crate) struct This {
     /// The object's type: the block's fields above the definition,
     /// widened, since a copy of the object may have replaced them.
     ty: Ty,
+    /// Whether a read can constrain a mutable field of this object.
+    mutable: bool,
 }
 
 /// What a callable's body is.
@@ -392,6 +402,7 @@ impl This {
             scope: usize::MAX,
             slot,
             ty,
+            mutable: false,
         }
     }
 }
@@ -992,18 +1003,22 @@ impl Checker<'_> {
         let def_name = self.defs[id.0].name.clone();
         let def_span = self.scopes.bindings[self.defs[id.0].binding.0].name_span;
         for read in &reads {
-            let same_binding = read.name.as_ref().is_none_or(|name| {
+            let name = match &read.kind {
+                ReadKind::Name(name) => Some(name),
+                ReadKind::Default | ReadKind::Receiver => None,
+            };
+            let same_binding = name.is_none_or(|name| {
                 self.scopes
                     .lookup(name)
                     .is_some_and(|(id, _)| id == read.binding)
             });
             if same_binding && self.scopes.bindings[read.binding.0].current.seq == read.seq {
+                if !matches!(read.kind, ReadKind::Default) && self.defs[id.0].in_object {
+                    self.require_receiver_field(self.defs[id.0].scope, read.binding, read.span);
+                }
                 continue;
             }
-            let name = read
-                .name
-                .as_ref()
-                .unwrap_or_else(|| &self.scopes.bindings[read.binding.0].name);
+            let name = name.unwrap_or_else(|| &self.scopes.bindings[read.binding.0].name);
             let shown = quoted(name);
             let what = if same_binding {
                 format!("{shown} changes between them")
@@ -1962,7 +1977,7 @@ impl Checker<'_> {
                 break;
             }
             callable.reads.push(OuterRead {
-                name: Some(name.into()),
+                kind: ReadKind::Name(name.into()),
                 binding: id,
                 seq,
                 span,
@@ -2851,11 +2866,13 @@ impl Checker<'_> {
             && self.scopes.bindings[def.binding.0].current.slot.is_some();
         let fields = self.this_fields(scope);
         let mut reads = Vec::new();
+        let mut mutable = false;
         let mut listed = Vec::with_capacity(fields.len());
         for (name, ty, place) in &fields {
             if !verified && let crate::block::ThisField::Slot(_, id) = place {
+                mutable |= self.scopes.bindings[id.0].mut_range.is_some();
                 reads.push(OuterRead {
-                    name: None,
+                    kind: ReadKind::Default,
                     binding: *id,
                     seq: self.scopes.bindings[id.0].current.seq,
                     span,
@@ -2873,6 +2890,7 @@ impl Checker<'_> {
         }
         let this = This {
             scope,
+            mutable,
             slot: SlotAt::at(&self.builder, depth, self.builder.input(0)),
             ty: Ty::Object(Arc::new(ty)),
         };
@@ -2928,7 +2946,8 @@ impl Checker<'_> {
     }
 
     /// `this`.
-    pub(crate) fn this_expr(&mut self, span: Span) -> Typed {
+    pub(crate) fn this_expr(&mut self, syntax: &gcsl2_syntax::SyntaxNode) -> Typed {
+        let span = self.span(syntax);
         let Some(this) = self.this().cloned() else {
             let in_static = self
                 .callables
@@ -2969,6 +2988,37 @@ impl Checker<'_> {
                 .and_then(|callable| callable.def_id)
         {
             self.note_this(span, def, &this.ty);
+        }
+        // A direct field read only depends on that field. Giving the
+        // object itself to another expression can expose all its fields.
+        if this.mutable
+            && let Some(callable) = self
+                .callables
+                .iter_mut()
+                .rev()
+                .find(|callable| callable.def)
+        {
+            let selected = syntax.parent().and_then(Expr::cast).and_then(|expr| {
+                let Expr::Field(field) = expr else {
+                    return None;
+                };
+                let name = field.field()?.text()?;
+                this.ty.field(&name).map(|_| name)
+            });
+            for read in &mut callable.reads {
+                if !matches!(read.kind, ReadKind::Default) {
+                    continue;
+                }
+                let binding = &self.scopes.bindings[read.binding.0];
+                if binding.mut_range.is_some()
+                    && selected
+                        .as_ref()
+                        .is_none_or(|name| name.as_str() == binding.name.as_ref())
+                {
+                    read.kind = ReadKind::Receiver;
+                    read.span = span;
+                }
+            }
         }
         Typed::new(self.load(this.slot, span), this.ty)
     }

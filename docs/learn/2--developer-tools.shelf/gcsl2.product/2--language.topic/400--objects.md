@@ -212,6 +212,12 @@ not `3`. A field computed from others, such as `perimeter = 2 * (width +
 height)`, is computed once, when the object is made, and keeps its value
 in a copy. A function computes its result each time it is called.
 
+If a function reads a mutable field, the field's final value must still
+fit the type the function saw. For example, after `mut width = 3` and
+`fn double() { width * 2 }`, the block can finish with `width := 4`.
+It can't finish with `width := "wide"`, because a call to `double` on
+the finished object would read a string.
+
 A function in an object read without being called stays bound to the
 object it was read from:
 

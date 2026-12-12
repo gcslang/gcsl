@@ -124,7 +124,7 @@ impl Checker<'_> {
             Expr::Call(call) => self.call(call),
             Expr::Lambda(lambda) => self.lambda(lambda, None),
             Expr::Return(expr) => self.return_expr(expr, control),
-            Expr::This(expr) => self.this_expr(self.span(expr.syntax())),
+            Expr::This(expr) => self.this_expr(expr.syntax()),
             Expr::Path(expr) => {
                 let span = self.span(expr.syntax());
                 match self.path_type(expr, true) {

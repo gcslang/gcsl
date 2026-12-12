@@ -188,6 +188,13 @@ struct SpreadEntry {
     origins: Option<crate::ty::IndexedOrigins>,
 }
 
+#[derive(Clone)]
+struct ReceiverField {
+    binding: BindingId,
+    expected: Ty,
+    at: Span,
+}
+
 /// A block's names and fields. A definition enters the enclosing scopes
 /// by moving them onto its own stack. Share their contents until a write
 /// so checking each function doesn't copy every declaration in the file.
@@ -239,6 +246,9 @@ pub(crate) struct ScopeData {
     /// fields, whose definitions are fields too.
     pub(crate) object: bool,
     fields: Vec<FieldEntry>,
+    /// A method can be called on the completed object. Mutable fields
+    /// it reads must still satisfy the types it was checked against.
+    receiver_fields: Vec<ReceiverField>,
     /// First visible position of each named field. Keep the vector as
     /// the source of field order. Short blocks need no index.
     field_index: std::sync::OnceLock<HashMap<Arc<str>, usize>>,
@@ -472,6 +482,7 @@ impl Scope {
         }
         added.declared = self.declared[before.declared.len()..].to_vec();
         added.fields = self.fields[before.fields.len()..].to_vec();
+        added.receiver_fields = self.receiver_fields[before.receiver_fields.len()..].to_vec();
         added.definitions = self.definitions[before.definitions.len()..].to_vec();
         added.warned = self.warned.difference(&before.warned).cloned().collect();
         Some(Scope(Arc::new(added)))
@@ -492,6 +503,7 @@ impl Scope {
             self.put_field(None, field);
         }
         self.definitions.extend(added.definitions);
+        self.receiver_fields.extend(added.receiver_fields);
         self.warned.extend(added.warned);
         self.object |= added.object;
     }
@@ -513,6 +525,9 @@ impl Scope {
         }
         for id in &mut self.declared {
             *id = binding(*id);
+        }
+        for field in &mut self.receiver_fields {
+            field.binding = binding(field.binding);
         }
         for field in &mut self.fields {
             field.binding = field.binding.map(binding);
@@ -1383,8 +1398,67 @@ impl Checker<'_> {
         typed
     }
 
+    /// Remember the mutable fields this method can observe when bound.
+    pub(crate) fn require_receiver_field(&mut self, scope: usize, id: BindingId, at: Span) {
+        let binding = &self.scopes.bindings[id.0];
+        if binding.local || binding.mut_range.is_none() {
+            return;
+        }
+        let block = &self.scopes.scopes[scope];
+        if block
+            .field(&binding.name)
+            .and_then(|i| block.fields[i].binding)
+            != Some(id)
+        {
+            return;
+        }
+        let expected = binding.current.ty.widen();
+        self.scopes.scopes[scope]
+            .receiver_fields
+            .push(ReceiverField {
+                binding: id,
+                expected,
+                at,
+            });
+    }
+
+    fn check_receiver_fields(&mut self) {
+        let scope = self.scopes.scopes.last().expect("a block");
+        if scope.receiver_fields.is_empty() {
+            return;
+        }
+        let mut reports = Vec::new();
+        let mut reported = HashSet::new();
+        for field in &scope.receiver_fields {
+            let binding = &self.scopes.bindings[field.binding.0];
+            let value = &binding.current;
+            if value.ty.fits(&field.expected) || !reported.insert(field.binding) {
+                continue;
+            }
+            reports.push(
+                Diagnostic::error(
+                    format!(
+                        "{} must still fit `{}` when the object is made, but its final value is {}",
+                        quoted(&binding.name),
+                        field.expected,
+                        value.ty.with_article()
+                    ),
+                    value.span,
+                )
+                .with_label(
+                    field.at,
+                    "a function can read this field from the finished object",
+                ),
+            );
+        }
+        for report in reports {
+            self.report(report);
+        }
+    }
+
     /// The object of the current block's fields, which may have none.
     fn object(&mut self, span: Span) -> Typed {
+        self.check_receiver_fields();
         let scope = self.scopes.scopes.last().expect("a block is being checked");
         // The fields known: those of spreads the checker cannot list, then
         // the block's own, which replace them.
