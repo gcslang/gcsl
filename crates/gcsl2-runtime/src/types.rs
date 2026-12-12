@@ -559,12 +559,17 @@ impl Program {
 
     /// A host can supply a callable behind a broader type. Its shape
     /// alone doesn't prove the body can take the advertised arguments.
-    pub(crate) fn host_callable_fits(&self, body: &crate::ir::Body, expected: &RtCallable) -> bool {
+    pub(crate) fn host_callable_fits(
+        &self,
+        body: &crate::ir::Body,
+        expected: &RtCallable,
+        checked: bool,
+    ) -> bool {
         let Some(shape) = body.shape() else {
             return false;
         };
         let mut fitting = Fitting::new(self);
-        if body.needs_instance() || body.host_params().len() != shape.params.len() {
+        if (body.needs_instance() && !checked) || body.host_params().len() != shape.params.len() {
             // Never -> Any can only observe the shape, even for a body
             // whose generic parameter and result types were erased.
             return shape.fits(&expected.shape)
@@ -574,10 +579,32 @@ impl Program {
                     .all(|p| fitting.fits(p, &RtType::Never))
                 && fitting.fits(&RtType::Any, &expected.result);
         }
+        // A checked handle retains a concrete signature which the
+        // shared body lacks. A value parameter T instantiated with a
+        // callback is escaping. Its state slots must still agree, and
+        // every type the body does describe must still fit.
+        let mut concrete = std::borrow::Cow::Borrowed(shape);
+        if body.needs_instance() {
+            for (i, (param, wanted)) in shape.params.iter().zip(&expected.shape.params).enumerate()
+            {
+                if wanted.escaping
+                    && !param.call_only
+                    && !param.escaping
+                    && matches!(body.host_params()[i], RtType::Any)
+                {
+                    concrete.to_mut().params[i].escaping = true;
+                }
+            }
+        }
+        let fallback = if checked {
+            &expected.result
+        } else {
+            &RtType::Any
+        };
         fitting.callable(
-            shape,
+            &concrete,
             body.host_params(),
-            body.host_result().unwrap_or(&RtType::Any),
+            body.host_result().unwrap_or(fallback),
             expected,
         )
     }

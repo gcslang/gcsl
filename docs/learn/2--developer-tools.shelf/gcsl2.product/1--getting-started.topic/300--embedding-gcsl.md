@@ -320,6 +320,17 @@ If the host needs that signature, the request fails. In the second
 field the lambda itself has a concrete signature, so the host can
 check it even through `Any`.
 
+A host that forwards a generic callback can return its original handle
+with `Answer::Handle` or `Fulfil::handle`. Keep the concrete type in
+both the argument and the result of the operation. For example, the
+host can return its argument unchanged in this call.
+
+```gcsl
+fn identity<T>(x: T): T { x }
+extern fn echo(escaping f: (Int): Int): (Int): Int
+echo(identity<Int>)(4)
+```
+
 Supply values of the selected type for generic parameters. A host can
 give `identity<Float>` an integer, which becomes a float. For
 `identity<[Float]>`, supply a list of floats. The generic body has no

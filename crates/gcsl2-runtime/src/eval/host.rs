@@ -233,7 +233,7 @@ impl Machine<'_> {
         };
         self.graph.calling(self.run, Some(calling));
         let (tasks, below) = (&self.tasks, &self.below);
-        let answer = issue.issue(&RawCall {
+        let (answer, handle_type) = issue.issue_typed(&RawCall {
             id: call,
             op,
             operation,
@@ -247,7 +247,7 @@ impl Machine<'_> {
         let answer = match answer {
             RawAnswer::Value(value) => Given::Value(value),
             RawAnswer::Handle(value) => {
-                self.test_handle_answer(op, place, &value.0);
+                self.test_handle_answer(op, place, &value.0, handle_type);
                 return;
             }
             RawAnswer::Error(error) => Given::Error(error),
@@ -296,7 +296,7 @@ impl Machine<'_> {
             Given::Failure(failure) if failure.argument_of == Some(call) => {
                 Err(self.failed(place, failure))
             }
-            answer => self.test_answer(op, place, answer),
+            answer => self.test_answer(op, place, answer, false),
         }
     }
 
@@ -334,16 +334,17 @@ impl Machine<'_> {
         op: OpId,
         place: Span,
         answer: Given,
+        checked: bool,
     ) -> Result<(), EvalError> {
         let operation = self.program.operation(op);
         let throws = || RtType::union(operation.throws.clone());
         let (value, ty, error, failure) = match answer {
             Given::Value(value) => (value, operation.result.clone(), false, None),
-            Given::Handle(value) => {
+            Given::Handle(value, handle_type) => {
                 let value = value
                     .take()
                     .ok_or_else(|| EvalError::new(ErrorKind::ForeignValue, place))?;
-                self.test_handle_answer(op, place, &value);
+                self.test_handle_answer(op, place, &value, handle_type);
                 return Ok(());
             }
             Given::Error(error) => (error, throws(), true, None),
@@ -362,12 +363,25 @@ impl Machine<'_> {
             failure,
         });
         self.values.push(value.clone());
-        self.test_type(Box::new(TypeTesting::host_answer(self.program, value, ty)));
+        self.test_type(Box::new(TypeTesting::host_answer(
+            self.program,
+            value,
+            ty,
+            checked,
+        )));
         Ok(())
     }
 
-    fn test_handle_answer(&mut self, op: OpId, place: Span, value: &Lazy) {
-        self.tasks.push(Task::TestHandleAnswer(op, place));
+    fn test_handle_answer(&mut self, op: OpId, place: Span, value: &Lazy, ty: Option<RtType>) {
+        // Only a handle checked against the whole declared result can
+        // vouch for a generic callback's missing type arguments. Still
+        // force and test the answer, including every nested part, in
+        // the same order as for a raw answer.
+        let checked = ty.is_some_and(|ty| {
+            self.program
+                .type_fits(&ty, &self.program.operation(op).result)
+        });
+        self.tasks.push(Task::TestHandleAnswer(op, place, checked));
         self.force_at(value, Some(place));
     }
 
@@ -449,7 +463,7 @@ impl Machine<'_> {
                 // failure on the line that issued the call. Whether a
                 // handle fails is known once its value is computed.
                 if let Some((line, number)) = order {
-                    if matches!(given, Given::Handle(_)) {
+                    if matches!(given, Given::Handle(..)) {
                         self.tasks.push(Task::Received(line, number));
                     } else if let Some(line) = line.upgrade() {
                         line.received(number, !matches!(given, Given::Value(_)));

@@ -853,6 +853,10 @@ impl Issue for Issuer {
     }
 
     fn issue(&self, raw: &RawCall<'_>) -> RawAnswer {
+        self.issue_typed(raw).0
+    }
+
+    fn issue_typed(&self, raw: &RawCall<'_>) -> (RawAnswer, Option<RtType>) {
         let program = Program(
             self.program
                 .upgrade()
@@ -866,7 +870,10 @@ impl Issue for Issuer {
         };
         let Some(operation) = &bound.implementation else {
             if bound.silent_debug {
-                return RawAnswer::Handle(raw.args()[0].clone());
+                return (
+                    RawAnswer::Handle(raw.args()[0].clone()),
+                    raw.operation().params.first().cloned(),
+                );
             }
             if self.record {
                 let (pending, fulfil) = Pending::at(&program, raw.place());
@@ -888,12 +895,17 @@ impl Issue for Issuer {
                     callables: callables.clone(),
                     scope,
                 }));
-                return RawAnswer::Pending(pending.raw);
+                return (RawAnswer::Pending(pending.raw), None);
             }
-            return RawAnswer::Pending(gcsl2_runtime::Pending::new().0);
+            return (RawAnswer::Pending(gcsl2_runtime::Pending::new().0), None);
         };
         let (callables, scope) = access();
         let call = Call::new(&program, raw, callables, scope);
-        operation.call(&call).into_raw(&program, raw.place())
+        let answer = operation.call(&call);
+        let ty = match &answer {
+            Answer::Handle(handle) => Some(handle.ty().clone()),
+            _ => None,
+        };
+        (answer.into_raw(&program, raw.place()), ty)
     }
 }

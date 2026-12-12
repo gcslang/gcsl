@@ -770,7 +770,7 @@ mod tests {
         let (pending, fulfil) = crate::Pending::new();
         fulfil.handle(&graph, crate::LazyValue::computed(Value::Bool(true)));
         assert_eq!(graph.retained.lock().unwrap().len(), 1);
-        let Some(crate::operation::Given::Handle(answer)) = pending.answer() else {
+        let Some(crate::operation::Given::Handle(answer, None)) = pending.answer() else {
             panic!("expected the given handle");
         };
         assert!(matches!(

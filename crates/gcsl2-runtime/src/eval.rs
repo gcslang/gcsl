@@ -347,7 +347,7 @@ enum Task {
     /// Run the arithmetic updates after computing the initial value.
     Fold(Arc<Fold>),
     /// Check an answer given as a handle after its own value is known.
-    TestHandleAnswer(OpId, Span),
+    TestHandleAnswer(OpId, Span, bool),
     /// Record on the line that issued it that the pending result of ordered
     /// call number `u64`, given as a handle, was received: failed if a
     /// failure unwinds past this, and not if this is reached.
@@ -744,7 +744,7 @@ impl Strand {
             match task {
                 Task::Receive { call, pending, .. } => match pending.answer() {
                     None => calls.push(*call),
-                    Some(Given::Handle(value)) => values.extend(value.upgrade()),
+                    Some(Given::Handle(value, _)) => values.extend(value.upgrade()),
                     _ => {}
                 },
                 Task::Force(value)
@@ -1744,9 +1744,9 @@ impl<'p> Machine<'p> {
             Task::RestoreEntry(entry) => self.entry = entry,
             // The step it is below did not fail.
             Task::Overtaking { .. } => {}
-            Task::TestHandleAnswer(op, place) => {
+            Task::TestHandleAnswer(op, place, checked) => {
                 let value = self.pop();
-                self.test_answer(op, place, Given::Value(value))?;
+                self.test_answer(op, place, Given::Value(value), checked)?;
             }
             Task::Received(line, number) => {
                 if let Some(line) = line.upgrade() {

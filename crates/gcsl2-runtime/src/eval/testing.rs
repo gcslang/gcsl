@@ -26,7 +26,9 @@ enum Purpose {
         place: gcsl2_diagnostics::Span,
         allow_ints: bool,
     },
-    HostAnswer,
+    HostAnswer {
+        checked: bool,
+    },
 }
 
 enum TestFrame {
@@ -127,8 +129,8 @@ impl TypeTesting {
         Self::value(program, value, ty, Purpose::Language)
     }
 
-    pub(super) fn host_answer(program: &Program, value: Value, ty: RtType) -> Self {
-        Self::value(program, value, ty, Purpose::HostAnswer)
+    pub(super) fn host_answer(program: &Program, value: Value, ty: RtType, checked: bool) -> Self {
+        Self::value(program, value, ty, Purpose::HostAnswer { checked })
     }
 
     fn value(program: &Program, value: Value, ty: RtType, purpose: Purpose) -> Self {
@@ -383,9 +385,10 @@ impl TypeTesting {
                 let body = program.body(function.body());
                 let fits = match self.purpose {
                     Purpose::Language => body.shape().is_some_and(|own| own.fits(&callable.shape)),
-                    Purpose::HostArgument { .. } | Purpose::HostAnswer => {
+                    Purpose::HostArgument { .. } | Purpose::HostAnswer { .. } => {
                         self.erased |= body.needs_instance();
-                        !body.is_stateful() && program.host_callable_fits(body, &callable)
+                        let checked = matches!(self.purpose, Purpose::HostAnswer { checked: true });
+                        !body.is_stateful() && program.host_callable_fits(body, &callable, checked)
                     }
                 };
                 answer(self, fits);

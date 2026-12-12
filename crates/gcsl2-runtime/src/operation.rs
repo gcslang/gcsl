@@ -66,6 +66,13 @@ pub trait Issue: Send + Sync {
     /// Answers `call` at once. Called on the thread running the strand that
     /// issued it.
     fn issue(&self, call: &RawCall<'_>) -> RawAnswer;
+
+    /// The embedding layer can preserve the checked type of a returned
+    /// handle. Raw answers have no such evidence by default.
+    #[doc(hidden)]
+    fn issue_typed(&self, call: &RawCall<'_>) -> (RawAnswer, Option<crate::types::RtType>) {
+        (self.issue(call), None)
+    }
 }
 
 /// How far an argument is computed before its call is issued.
@@ -177,7 +184,18 @@ impl Fulfil {
 
     /// Gives a lazy result of the same graph.
     pub fn handle(self, graph: &crate::Graph, value: LazyValue) {
-        self.give(|| Given::Handle(graph.retain_value(value.0)));
+        self.typed_handle(graph, value, None);
+    }
+
+    /// Like `handle`, preserving the checked handle type when known.
+    #[doc(hidden)]
+    pub fn typed_handle(
+        self,
+        graph: &crate::Graph,
+        value: LazyValue,
+        ty: Option<crate::types::RtType>,
+    ) {
+        self.give(|| Given::Handle(graph.retain_value(value.0), ty));
     }
     /// Gives the result: the call's value.
     pub fn value(self, value: Value) {
@@ -205,7 +223,10 @@ pub(crate) enum Given {
     /// The call's value.
     Value(Value),
     /// A lazy result already in the graph.
-    Handle(Arc<crate::graph::RetainedAnswer>),
+    Handle(
+        Arc<crate::graph::RetainedAnswer>,
+        Option<crate::types::RtType>,
+    ),
     /// A member of `Error`, which the call throws.
     Error(Value),
     /// A failure, which the call fails with.

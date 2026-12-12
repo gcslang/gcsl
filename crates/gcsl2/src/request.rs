@@ -723,7 +723,9 @@ impl Fulfil {
     pub fn handle(self, handle: Handle) {
         if handle.can_escape() && self.program.ptr_eq(&Arc::downgrade(&handle.program.0)) {
             let graph = handle.program.0.graph.clone();
-            self.raw.handle(&graph, handle.into_lazy(self.place));
+            let ty = handle.ty.clone();
+            self.raw
+                .typed_handle(&graph, handle.into_lazy(self.place), Some(ty));
         } else {
             self.raw
                 .failure(EvalError::new(ErrorKind::ForeignValue, self.place));

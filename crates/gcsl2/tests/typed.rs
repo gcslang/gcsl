@@ -528,8 +528,7 @@ fn a_host_can_supply_callbacks_with_defaults_aliases_and_erased_types() {
     }
 }
 
-#[test]
-fn a_host_cannot_answer_with_a_callback_of_the_wrong_type() {
+fn echo_handle(source: &str, deferred: bool) -> Result<gcsl2::Handle, gcsl2::Failure> {
     struct Echo;
     impl Operation for Echo {
         fn needs(&self) -> &[Need] {
@@ -539,29 +538,121 @@ fn a_host_cannot_answer_with_a_callback_of_the_wrong_type() {
             Answer::Handle(call.args()[0].clone())
         }
     }
+    let mut bindings = Bindings::new();
+    if deferred {
+        bindings.defer_all();
+    } else {
+        bindings.operation("test:echo", Echo);
+    }
+    let p = program(load(bindings, source));
+    let mut req = p.test_request(Want::Complete(p.root()));
+    if deferred {
+        let Stop::Waiting(calls) = req.run() else {
+            panic!("deferred call")
+        };
+        let arg = calls[0].deferred_call().unwrap().args()[0].clone();
+        calls[0].take_fulfil().unwrap().handle(arg);
+    }
+    drive(req)
+}
+
+#[test]
+fn forwarded_handles_keep_checked_generic_callbacks() {
     for deferred in [false, true] {
-        let mut bindings = Bindings::new();
-        if deferred {
-            bindings.defer_all();
-        } else {
-            bindings.operation("test:echo", Echo);
+        for source in [
+            "extern fn echo(escaping f: (Int): Int): (Int): Int
+             echo(id<Int>)(4)",
+            "type Callback = (): Int
+             type Wrapper<T> = (T): T
+             extern fn echo(escaping f: Wrapper<Callback>): Wrapper<Callback>
+             echo(id<Callback>)(() => 4)()",
+            "extern fn echo(v: { f: (Int): Int }): { f: (Int): Int }
+             echo({ f = id<Int> }).f(4)",
+        ] {
+            let source = format!("fn id<T>(x: T): T {{ x }}\n{source}");
+            let result = echo_handle(&source, deferred).unwrap();
+            assert_eq!(i64::from_gcsl(&result).unwrap(), 4);
         }
-        let p = program(load(
-            bindings,
+    }
+}
+
+#[test]
+fn checking_a_forwarded_generic_can_suspend_before_the_callable_is_ready() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let p = program(load(
+        bindings,
+        "fn id<T>(x: T): T { x }
+         extern fn select(): Bool
+         extern fn echo(escaping f: (Int): Int): (Int): Int
+         fn choose(): (Int): Int { if select() { id<Int> } else { (x: Int) => x + 1 } }
+         echo(choose())(4)",
+    ));
+    let mut req = p.test_request(Want::Complete(p.root()));
+    let Stop::Waiting(first) = req.run() else {
+        panic!("expected echo")
+    };
+    assert_eq!(first.len(), 1);
+    let call = first[0].deferred_call().unwrap();
+    assert_eq!(call.operation().name.as_ref(), "test:echo");
+    first[0]
+        .take_fulfil()
+        .unwrap()
+        .handle(call.args()[0].clone());
+    let Stop::Waiting(next) = req.run() else {
+        panic!("expected select")
+    };
+    assert_eq!(next.len(), 1);
+    assert_eq!(
+        next[0].deferred_call().unwrap().operation().name.as_ref(),
+        "test:select"
+    );
+    next[0].take_fulfil().unwrap().value(true);
+    assert_eq!(i64::from_gcsl(&drive(req).unwrap()).unwrap(), 4);
+}
+
+#[test]
+fn a_host_cannot_answer_with_a_callback_of_the_wrong_type() {
+    for deferred in [false, true] {
+        for source in [
             "extern fn echo(escaping f: (String): Int): (Int): Int
              fn length(s: String): Int { s.len() }
              echo(length)(1)",
-        ));
-        let mut req = p.test_request(Want::Complete(p.root()));
-        if deferred {
-            let Stop::Waiting(calls) = req.run() else {
-                panic!("deferred call")
-            };
-            let arg = calls[0].deferred_call().unwrap().args()[0].clone();
-            calls[0].take_fulfil().unwrap().handle(arg);
+            "extern fn echo(escaping f: (Int): Int): (Int): Float
+             fn id<T>(x: T): T { x }
+             echo(id<Int>)(1)",
+            "extern fn echo(v: { f: (String): String }): { f: (Int): Int }
+             fn id<T>(x: T): T { x }
+             echo({ f = id<String> }).f(1)",
+            "type Callback = (): Int
+             extern fn echo(escaping f: (escaping Callback): Callback): (Callback): Callback
+             fn id<T>(x: T): T { x }
+             echo(id<Callback>)(() => 4)()",
+            "extern fn echo(f: Any): (Int): Int
+             fn id<T>(x: T): T { x }
+             echo(id<Int>)(1)",
+        ] {
+            let failure = echo_handle(source, deferred).unwrap_err();
+            assert!(
+                failure.diagnostic.message.contains("echo"),
+                "{source}: {failure:?}"
+            );
         }
-        let failure = drive(req).unwrap_err();
-        assert!(failure.diagnostic.message.contains("echo"), "{failure:?}");
+    }
+}
+
+#[test]
+fn a_checked_callback_does_not_skip_or_reorder_other_answer_fields() {
+    for deferred in [false, true] {
+        let failure = echo_handle(
+            "fn id<T>(x: T): T { x }
+             type Packet = { f: (Int): Int; first: Int; later: Int }
+             extern fn echo(v: Packet): Packet
+             echo({ f = id<Int>; first = throw \"first\"; later = throw \"later\" }).f(4)",
+            deferred,
+        )
+        .unwrap_err();
+        assert_eq!(failure.diagnostic.message, "first");
     }
 }
 
