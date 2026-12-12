@@ -19,6 +19,8 @@ impl Reader for Handle {
 }
 
 impl Handle {
+    extern fn readBytes(count: Int) -> Bytes throws Error::InvalidArgument | Error::Io
+    extern fn writeBytes(bytes: Bytes) -> {} throws Error::Io
     extern fn flush() -> {} throws Error::Io
     extern fn close() -> {} throws Error::Io
     extern fn isTerminal(): Bool

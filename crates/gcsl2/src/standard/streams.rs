@@ -2,7 +2,7 @@
 //! streams returned by lines(). Closing it invalidates all aliases.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, IsTerminal, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -39,18 +39,23 @@ impl Stream {
         self.channel.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn read(&self, line: bool) -> Result<Option<String>, Error> {
+    fn with_input<T>(
+        &self,
+        read: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
+    ) -> Result<T, Error> {
         let mut channel = self.lock();
         let input = match channel.as_mut() {
             Some(Channel::Input(input)) => input,
             Some(_) => return Err(Error::io(&self.name, "handle is not readable")),
             None => return Err(Error::io(&self.name, "handle is closed")),
         };
+        read(input.as_mut()).map_err(|e| Error::io(&self.name, e))
+    }
+
+    fn read(&self, line: bool) -> Result<Option<String>, Error> {
         let mut bytes = Vec::new();
         if line {
-            let read = input
-                .read_until(b'\n', &mut bytes)
-                .map_err(|e| Error::io(&self.name, e))?;
+            let read = self.with_input(|input| input.read_until(b'\n', &mut bytes))?;
             if read == 0 {
                 return Ok(None);
             }
@@ -61,17 +66,33 @@ impl Stream {
                 }
             }
         } else {
-            input
-                .read_to_end(&mut bytes)
-                .map_err(|e| Error::io(&self.name, e))?;
+            self.with_input(|input| input.read_to_end(&mut bytes))?;
         }
         Error::decode(&self.name, bytes).map(Some)
     }
 
+    fn read_bytes(&self, count: Int) -> Result<Vec<u8>, Error> {
+        let Some(count) = count.to_i64().and_then(|n| u64::try_from(n).ok()) else {
+            return Err(Error::invalid(
+                "count",
+                "expected a non-negative count up to 2^63 - 1",
+            ));
+        };
+        // Keep the buffered reader's cursor. Bound the read, without
+        // reserving the requested size when the stream could be empty.
+        let mut bytes = Vec::new();
+        self.with_input(|input| input.take(count).read_to_end(&mut bytes))?;
+        Ok(bytes)
+    }
+
     pub(super) fn write(&self, text: &str) -> io::Result<()> {
+        self.write_bytes(text.as_bytes())
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
         match self.lock().as_mut() {
             Some(Channel::Output(output)) => {
-                output.write_all(text.as_bytes())?;
+                output.write_all(bytes)?;
                 output.flush()
             }
             Some(_) => Err(io::Error::other("handle is not writable")),
@@ -208,6 +229,17 @@ impl Streams {
         });
         bindings.function("io:Handle.write", |stream: Arc<Stream>, text: Arc<str>| {
             stream.write(&text).map_err(|e| Error::io(&stream.name, e))
+        });
+        bindings.function(
+            "io:Handle.writeBytes",
+            |stream: Arc<Stream>, bytes: Arc<[u8]>| {
+                stream
+                    .write_bytes(&bytes)
+                    .map_err(|e| Error::io(&stream.name, e))
+            },
+        );
+        bindings.function("io:Handle.readBytes", |stream: Arc<Stream>, count: Int| {
+            stream.read_bytes(count)
         });
         bindings.function("io:Handle.read", |stream: Arc<Stream>| {
             stream.read(false).map(Option::unwrap_or_default)

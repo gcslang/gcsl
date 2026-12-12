@@ -1,8 +1,10 @@
 ---
-title: Reading and Writing Text
+title: Reading and Writing Streams
 type: concept
-description: How to read a line, consume a stream, and choose where to write.
+description: How to read text and bytes, consume a stream, and choose where
+  to write.
 related:
+  - gcsl2/language/bytes
   - gcsl2/language/extern-declarations
   - gcsl2/language/when-values-are-computed
 ---
@@ -36,6 +38,27 @@ can be open for only one direction. Reading from `io.stdout`, for
 example, throws `Error::Io`. Invalid UTF-8 throws `Error::NotText` with
 the input name in `path` and the first invalid byte's offset in
 `position`.
+
+## Binary data
+
+Use `handle.readBytes(count)` to read up to `count` bytes without decoding
+text. It waits for that many bytes or the end of input. It gives the
+remaining bytes on a short final read and empty `Bytes` at the end.
+A count of zero consumes nothing. A negative count or a count above
+`2^63 - 1` throws `Error::InvalidArgument`.
+
+```gcsl
+import "io"
+
+let header = io.stdin.readBytes(4)
+io.stdout.writeBytes(header)
+```
+
+Text and byte reads use the same position. A byte read can stop inside a
+UTF-8 character. Finish reading its bytes before switching back to text.
+`writeBytes(bytes)` writes the bytes unchanged, including any zeros.
+
+## Handle lifetime
 
 Use `handle.isTerminal()` to check whether the handle refers to a
 terminal. `handle.flush()` flushes pending output. `handle.close()` closes

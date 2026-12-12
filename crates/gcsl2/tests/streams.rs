@@ -29,6 +29,47 @@ fn handles_and_streams_share_one_cursor() {
 }
 
 #[test]
+fn bounded_reads_share_the_cursor_and_never_decode_input() {
+    check(
+        b"\xff\0alpha\r\n\xe2\x98\x83",
+        r#"
+        let lines = io.stdin.lines()
+        let bad = try io.stdin.readBytes(-1)
+        assert bad is Error::InvalidArgument
+        assert bad.parameter == "count"
+        assert (try io.stdin.readBytes(9223372036854775808)) is Error::InvalidArgument
+        assert io.stdin.readBytes(0).isEmpty()
+        assert io.stdin.readBytes(2).hex() == "ff00"
+        assert lines.next() == "alpha"
+        assert io.stdin.readBytes(1).hex() == "e2"
+        assert io.stdin.readBytes(9223372036854775807).hex() == "9883"
+        assert io.stdin.readBytes(4).isEmpty()
+        assert lines.next() == none
+        assert (try io.stdout.readBytes(0)) is Error::Io
+        assert (try io.stdin.writeBytes(Bytes.of([]))) is Error::Io
+        io.stdin.close()
+        assert (try io.stdin.readBytes(1)) is Error::Io
+        io.stdout.close()
+        assert (try io.stdout.writeBytes(Bytes.of([0]))) is Error::Io
+    "#,
+    )
+}
+
+#[test]
+fn bounded_reads_continue_across_short_buffers() {
+    let input = io::BufReader::with_capacity(1, io::Cursor::new(b"abcdef"));
+    let bindings = Bindings::standard_with_streams(input, io::sink(), io::sink());
+    system::check(
+        bindings,
+        r#"
+        import "io"
+        assert io.stdin.readBytes(4).toText() == "abcd"
+        assert io.stdin.read() == "ef"
+    "#,
+    )
+}
+
+#[test]
 fn breaking_and_taking_consume_only_the_requested_lines() {
     check(
         b"a\nb\nc\nd\n",
