@@ -1369,13 +1369,21 @@ impl Declared {
                 .flat_map(|(_, line)| line.slots.iter().copied()),
         );
         let mut slots: Vec<(Slot, bool, bool)> = Vec::new();
+        // A binding, a guard and a file line can all hold the same slot.
+        // Keep first-use order without scanning every earlier slot for
+        // each field of a large unit.
+        let mut seen = (held.len() > 32).then(|| HashSet::with_capacity(held.len()));
         for slot in held {
             debug_assert_eq!(
                 slot.body,
                 gcsl2_runtime::ir::BodyId::ROOT,
                 "what a unit's statements leave is of its root"
             );
-            if !slots.iter().any(|(other, ..)| *other == slot.slot) {
+            let first = match &mut seen {
+                Some(seen) => seen.insert(slot.slot),
+                None => !slots.iter().any(|(other, ..)| *other == slot.slot),
+            };
+            if first {
                 let fails = checker.builder.slot_fails(slot.body, slot.slot);
                 let step = checker.builder.slot_is_step(slot.body, slot.slot);
                 slots.push((slot.slot, fails, step));
