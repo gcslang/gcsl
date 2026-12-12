@@ -74,7 +74,7 @@
 //! result that can fail before it chooses a side, and leaves the rest
 //! lazy.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gcsl2_diagnostics::Span;
@@ -1790,6 +1790,48 @@ fn retabled_filter(filter: &KeyFilter, types: &[u32]) -> KeyFilter {
 }
 
 impl Coercion {
+    /// Whether an integer may be converted to a float, which can fail
+    /// for a large integer. The checker examines the plan itself. Given
+    /// a program, also follow its table of recursive conversions.
+    pub fn converts_to_float(&self, program: Option<&Program>) -> bool {
+        fn visit(
+            plan: &Coercion,
+            program: Option<&Program>,
+            seen: &mut HashSet<*const Coercion>,
+        ) -> bool {
+            // An alias can share a whole plan below each of its fields.
+            // Only track shared branches and table entries, so an ordinary
+            // conversion tree needs no allocation.
+            let mut child = |item: &Arc<Coercion>| {
+                (Arc::strong_count(item) == 1 || seen.insert(Arc::as_ptr(item)))
+                    && visit(item, program, seen)
+            };
+            match plan {
+                Coercion::Float => true,
+                Coercion::Method => false,
+                Coercion::Object { fields, rests, .. } => {
+                    fields.iter().flatten().any(&mut child)
+                        || rests
+                            .iter()
+                            .filter_map(|rest| rest.coercion.as_ref())
+                            .any(child)
+                }
+                Coercion::List(item) => child(item),
+                Coercion::Tuple(items) => items.iter().flatten().any(child),
+                Coercion::Union(members) => {
+                    members.iter().any(|member| visit(member, program, seen))
+                }
+                Coercion::Recursive(index) => program.is_some_and(|table| {
+                    let entry = table.coercion(*index);
+                    seen.insert(entry) && visit(entry, program, seen)
+                }),
+                Coercion::Keep(fields) => fields.iter().any(|(_, field)| child(field)),
+                Coercion::Plain(inner) => inner.as_ref().is_some_and(child),
+            }
+        }
+        visit(self, program, &mut HashSet::new())
+    }
+
     /// The conversion, referring to the conversions and type declarations
     /// `coercions` and `types` give: see [`Fragment::retabled`].
     fn retabled(&self, types: &[u32], coercions: &[u32]) -> Coercion {
@@ -3506,6 +3548,26 @@ impl ProgramBuilder {
 mod tests {
     use super::*;
     use gcsl2_diagnostics::{SourceMap, TextRange};
+
+    #[test]
+    fn float_detection_visits_shared_branches_and_only_follows_a_given_table() {
+        let mut builder = ProgramBuilder::new();
+        let index = builder.reserve_coercion();
+        let recursive = Coercion::Recursive(index);
+        builder.set_coercion(
+            index,
+            Coercion::Union(vec![recursive.clone(), Coercion::Float]),
+        );
+        let span = Span::new(SourceMap::new().add("test", ""), TextRange::default());
+        let root = builder.add(NodeKind::Unreachable, span);
+        let program = builder.finish(root);
+        let mut plan = Arc::new(recursive);
+        for _ in 0..24 {
+            plan = Arc::new(Coercion::Tuple(vec![Some(plan.clone()), Some(plan)]));
+        }
+        assert!(!plan.converts_to_float(None));
+        assert!(plan.converts_to_float(Some(&program)));
+    }
 
     #[test]
     fn retabling_preserves_shared_conversions_and_uses_the_current_table() {

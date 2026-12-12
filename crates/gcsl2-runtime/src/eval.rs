@@ -4880,49 +4880,8 @@ fn coerce(
     span: Span,
     context: &Context,
 ) -> Lazy {
-    let fails = coercion_fails(program, coercion, &mut Vec::new());
+    let fails = coercion.converts_to_float(Some(program));
     Lazy::coerce(source, coercion.clone(), span, context.clone(), fails)
-}
-
-/// Whether converting a value with `coercion` can fail: whether it can
-/// convert an integer to a float, which fails for one too large. `seen`
-/// holds the conversions of the table already looked at.
-fn coercion_fails(program: &Program, coercion: &Coercion, seen: &mut Vec<u32>) -> bool {
-    match coercion {
-        Coercion::Float => true,
-        Coercion::Method => false,
-        Coercion::Object { fields, rests, .. } => {
-            fields
-                .iter()
-                .flatten()
-                .any(|field| coercion_fails(program, field, seen))
-                || rests
-                    .iter()
-                    .filter_map(|rest| rest.coercion.as_ref())
-                    .any(|rest| coercion_fails(program, rest, seen))
-        }
-        Coercion::List(item) => coercion_fails(program, item, seen),
-        Coercion::Tuple(items) => items
-            .iter()
-            .flatten()
-            .any(|item| coercion_fails(program, item, seen)),
-        Coercion::Union(members) => members
-            .iter()
-            .any(|member| coercion_fails(program, member, seen)),
-        Coercion::Recursive(index) => {
-            if seen.contains(index) {
-                return false;
-            }
-            seen.push(*index);
-            coercion_fails(program, program.coercion(*index), seen)
-        }
-        Coercion::Keep(converted) => converted
-            .iter()
-            .any(|(_, coercion)| coercion_fails(program, coercion, seen)),
-        Coercion::Plain(inner) => inner
-            .as_ref()
-            .is_some_and(|inner| coercion_fails(program, inner, seen)),
-    }
 }
 
 /// The failure of throwing `error`, a member of `Error`, at `span`: the

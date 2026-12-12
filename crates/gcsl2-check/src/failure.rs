@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::ir::{
-    ArithOp, BodyId, Coercion, Dynamic, ListSource, NodeKind, NumKind, SlotRef, TryNode,
+    ArithOp, BodyId, Dynamic, ListSource, NodeKind, NumKind, SlotRef, TryNode,
 };
 use gcsl2_runtime::{ErrorKind, Value};
 use gcsl2_syntax::ast::{AbortExpr, ThrowExpr, ThrowsClause, TryExpr};
@@ -565,7 +565,7 @@ impl Checker<'_> {
             },
             &NodeKind::IntToFloat(value) if !self.is_const(value, |_| true) => vec!["NotFinite"],
             &NodeKind::Coerce(value, ref coercion)
-                if converts_to_float(coercion) && !self.is_const(value, |_| true) =>
+                if coercion.converts_to_float(None) && !self.is_const(value, |_| true) =>
             {
                 vec!["NotFinite"]
             }
@@ -1187,31 +1187,6 @@ pub(crate) fn throws_claim_broken(
                 "add `{outside}` to what it is written to throw, or catch it in the body"
             )),
     )
-}
-
-/// Whether `coercion` converts an integer to a float anywhere.
-fn converts_to_float(coercion: &Coercion) -> bool {
-    match coercion {
-        Coercion::Float => true,
-        Coercion::Method | Coercion::Recursive(_) => false,
-        Coercion::Object { fields, rests, .. } => {
-            fields
-                .iter()
-                .flatten()
-                .any(|field| converts_to_float(field))
-                || rests
-                    .iter()
-                    .filter_map(|rest| rest.coercion.as_ref())
-                    .any(|rest| converts_to_float(rest))
-        }
-        Coercion::List(item) => converts_to_float(item),
-        Coercion::Tuple(items) => items.iter().flatten().any(|item| converts_to_float(item)),
-        Coercion::Union(members) => members.iter().any(converts_to_float),
-        Coercion::Keep(converted) => converted
-            .iter()
-            .any(|(_, coercion)| converts_to_float(coercion)),
-        Coercion::Plain(inner) => inner.as_deref().is_some_and(converts_to_float),
-    }
 }
 
 /// The names of the members of `Error` for the language's own failures,
