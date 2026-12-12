@@ -111,6 +111,7 @@ python3 tools/bench.py --suite effects target/release/gcsl2
 python3 tools/bench.py --suite definitions target/release/gcsl2
 python3 tools/bench.py --suite imports target/release/gcsl2
 python3 tools/bench.py --suite strings target/release/gcsl2
+python3 tools/bench.py --suite arguments target/release/gcsl2
 python3 tools/bench.py --catalogue ../pkgs target/release/gcsl2
 RUSTFLAGS="--cfg gcsl2_uncounted" cargo build --release --locked -p gcsl2 --examples
 target/release/examples/scale gen "$PWD/target/m1000" 1000
@@ -120,6 +121,8 @@ python3 tools/bench_lsp.py --grid 1000 target/release/gcsl2
 python3 tools/bench_lsp.py --packages 250 target/release/gcsl2
 python3 tools/bench_lsp.py --packages 250 --shared target/release/gcsl2
 python3 tools/bench_lsp.py --wide-fields 3200 target/release/gcsl2
+python3 tools/bench_lsp.py --references 6000 target/release/gcsl2
+python3 tools/bench_lsp.py --diagnostics 300 target/release/gcsl2
 target/release/examples/diagnostics
 target/release/examples/host 8000 1600 3
 target/release/examples/churn same
@@ -130,8 +133,12 @@ Both Python scripts take a second executable for alternating comparisons
 and check their results. The default suites cover records and lists.
 The unions suite includes records that repeat values in every column,
 with both literal and wider fields. The definitions suite compares
-independent definitions with call chains in both declaration orders
-and with a second file in the same directory declaring a field.
+independent functions, call chains in both declaration orders and a
+shallow recursive group. The merged case adds a field in another file.
+The captured case reads a directory field at the bottom of the chain,
+so the checker needs the directory's statements to check those functions.
+The arguments suite keeps the total number of arguments roughly constant
+while varying the number of parameters in positional and named calls.
 The imports suite compares files sharing one private import name with
 files that each give the same library a distinct name.
 The strings suite builds individual paths, accumulates the same text
@@ -143,8 +150,9 @@ With a Peios package catalogue checkout, `--catalogue` samples package
 names, literal versions (or `local`) and quoted keys as stand-ins for
 dependencies. It generates GCSL 2 data, both in one script and spread
 across imported directories. It checks the entire result with inferred
-and annotated types. It never executes a recipe. Use the same catalogue
-revision for comparisons.
+and annotated types. It also checks field order, projections, membership,
+lookups and every version in an object keyed by package and ordinal.
+It never executes a recipe. Use the same catalogue revision for comparisons.
 
 The editor benchmark uses JSON-RPC over stdio. Add `--watched` to exercise
 file watcher registration. The grid workload times opening a file through
@@ -157,6 +165,11 @@ to compute releases with a function visible to every package.
 Add `--open-all` to open every recipe as an editor buffer before querying.
 The wide-fields workload checks hover, definitions and completion for
 inferred and annotated objects.
+The references workload verifies UTF-16 positions in the first and
+repeated semantic token responses for a long line of Unicode text.
+The diagnostics workload opens unsaved scripts, separate modules and
+members of a single module in turn. It measures time through the last
+diagnostic notification, including the server's pause after edits.
 
 The two churn processes report resident memory on Linux. Run the session
 example separately with `--features count-computations` to see how many
