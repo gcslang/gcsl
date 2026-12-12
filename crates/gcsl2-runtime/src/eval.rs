@@ -353,7 +353,11 @@ enum Task {
     /// failure unwinds past this, and not if this is reached.
     Received(Weak<Line>, u64),
     /// Calls the callable on the value stack with arguments from a host.
-    CallFromHost(Vec<(Lazy, RtType)>, Span),
+    CallFromHost(
+        Box<[(Lazy, RtType)]>,
+        Option<Arc<crate::types::RtCallable>>,
+        Span,
+    ),
     /// Starts a host call after checking its argument types.
     StartHostCall(Box<HostCall>),
     /// Push a lazy value whose work was set aside, after taking the work
@@ -752,7 +756,7 @@ impl Strand {
                 Task::EndEntry(steps) => steps.dependencies(values),
                 Task::TryEnd(frame) => frame.dependencies(values),
                 Task::Unwinding(unwinding) => unwinding.frame.dependencies(values),
-                Task::CallFromHost(args, _) => {
+                Task::CallFromHost(args, ..) => {
                     values.extend(args.iter().map(|(arg, _)| arg.clone()))
                 }
                 Task::StartHostCall(call) => values.extend(call.inputs.iter().flatten().cloned()),
@@ -1749,7 +1753,9 @@ impl<'p> Machine<'p> {
                     line.received(number, false);
                 }
             }
-            Task::CallFromHost(args, place) => self.call_from_host(args, place)?,
+            Task::CallFromHost(args, instance, place) => {
+                self.call_from_host(args, instance, place)?
+            }
             Task::StartHostCall(call) => self.start_host_call(*call)?,
             Task::Discard => {
                 self.pop();
@@ -2446,17 +2452,19 @@ impl<'p> Machine<'p> {
             State::HostCall {
                 callable,
                 args,
+                instance,
                 span,
             } => {
-                let (callable, args, span) = (
+                let (callable, args, instance, span) = (
                     callable.take().expect("the call has a target"),
                     std::mem::take(args),
+                    instance.take(),
                     *span,
                 );
                 *state = State::running(span, self.run);
                 drop(state);
                 self.begin_computing(lazy, need);
-                self.tasks.push(Task::CallFromHost(args, span));
+                self.tasks.push(Task::CallFromHost(args, instance, span));
                 self.force(&callable);
             }
             State::Rest { step, span } => {

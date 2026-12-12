@@ -321,10 +321,12 @@ impl ValueIdentities {
             State::HostCall {
                 callable: Some(callable),
                 args,
+                instance,
                 span,
             } => Kept::Other(Box::new(State::HostCall {
                 callable: Some(callable.clone()),
                 args: args.clone(),
+                instance: instance.clone(),
                 span: *span,
             })),
             State::Bind {
@@ -593,9 +595,18 @@ impl ValueIdentities {
             State::Call {
                 function, inputs, ..
             } => self.call_recipe(function, inputs.as_slice()),
-            State::HostCall { callable, args, .. } => {
+            State::HostCall {
+                callable,
+                args,
+                instance,
+                ..
+            } => {
                 let mut recipe = Recipe::new(b'H');
                 recipe.input(callable.as_ref().expect("a host call has its callable"));
+                if let Some(instance) = instance {
+                    let ty = crate::types::RtType::Callable(instance.clone());
+                    recipe.hash.write_hash(&self.code().type_hash(&ty));
+                }
                 recipe.count(args.len());
                 for (arg, ty) in args {
                     recipe.hash.write_hash(&self.code().type_hash(ty));

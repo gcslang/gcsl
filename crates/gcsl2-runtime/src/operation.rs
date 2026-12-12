@@ -478,9 +478,22 @@ impl LazyValue {
 
     /// Makes a requestable call of a callable and arguments of the same graph.
     pub fn call(self, args: Vec<(Self, crate::types::RtType)>, span: Span) -> Self {
+        self.call_as(args, None, span)
+    }
+
+    /// A host call through a checked signature, which can retain a
+    /// generic function's specific parameter types.
+    #[doc(hidden)]
+    pub fn call_as(
+        self,
+        args: Vec<(Self, crate::types::RtType)>,
+        instance: Option<Arc<crate::types::RtCallable>>,
+        span: Span,
+    ) -> Self {
         Self(Lazy::host_call(
             self.0,
             args.into_iter().map(|(arg, ty)| (arg.0, ty)).collect(),
+            instance,
             span,
         ))
     }

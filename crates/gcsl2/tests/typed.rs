@@ -566,6 +566,145 @@ fn a_host_cannot_answer_with_a_callback_of_the_wrong_type() {
 }
 
 #[test]
+fn host_calls_check_the_selected_instance_and_return_its_value() {
+    for (source, expected) in [
+        (
+            "fn length(s: String): Int { s.len() }
+          { run = length; arg = \"abc\" }",
+            "3",
+        ),
+        (
+            "type Name = String
+          fn length<T: Name>(s: T): Int { s.len() }
+          { run = length<Name>; arg = \"abcd\" }",
+            "4",
+        ),
+        (
+            "type Callback<T> = (): T
+          fn apply<T>(f: Callback<T>): T { f() }
+          let action: Any = () => 7
+          { run = apply<Int>; arg = action }",
+            "7",
+        ),
+        (
+            "fn identity<T>(x: T): T { x }
+          { run = identity<Float>; arg = 1 }",
+            "1.0",
+        ),
+        (
+            "fn identity<T>(x: T): T { x }
+          { run = identity<[Float]>; arg = [1.0] }",
+            "[1.0]",
+        ),
+        (
+            "type Rec = (Rec): Int
+          fn take(_g: Rec): Int { 2 }
+          fn apply(_f: Rec): Int { 1 }
+          let t: Any = take
+          { run = apply; arg = t }",
+            "1",
+        ),
+    ] {
+        let (p, callable, arg) = callback_pair(source);
+        let value = drive(p.test_request(Want::Call {
+            callable,
+            args: vec![arg],
+        }))
+        .unwrap();
+        let value = drive(p.test_request(Want::Complete(value))).unwrap();
+        assert_eq!(show(&value), expected, "{source}");
+    }
+}
+
+#[test]
+fn a_generic_host_call_can_return_a_callable_as_a_value() {
+    let (p, callable, arg) = callback_pair(
+        "type Callback = (): Int
+         fn identity<T>(x: T): T { x }
+         { run = identity<Callback>; arg = () => 9 }",
+    );
+    let result = drive(p.test_request(Want::Call {
+        callable,
+        args: vec![arg],
+    }))
+    .unwrap();
+    let Some(View::Callable(callable)) = result.view() else {
+        panic!("expected a callable")
+    };
+    let result = drive(p.test_request(Want::Call {
+        callable,
+        args: vec![],
+    }))
+    .unwrap();
+    assert_eq!(i64::from_gcsl(&result).unwrap(), 9);
+}
+
+#[test]
+fn the_host_cannot_invoke_a_generic_function_with_the_wrong_instance_arguments() {
+    for source in [
+        "type Name = String
+         fn length<T: Name>(s: T): Int { s.len() }
+         { run = length<Name>; arg = 1 }",
+        "fn identity<T>(x: T): T { x }
+         { run = identity<String>; arg = 1 }",
+        "type Callback<T> = (): T
+         fn apply<T>(f: Callback<T>): T { f() }
+         { run = apply<Int>; arg = () => \"wrong\" }",
+        "fn identity<T>(x: T): T { x }
+         { run = identity<[Float]>; arg = [1] }",
+    ] {
+        let (p, callable, arg) = callback_pair(source);
+        let failure = drive(p.test_request(Want::Call {
+            callable,
+            args: vec![arg],
+        }))
+        .unwrap_err();
+        assert!(
+            failure.diagnostic.primary.message.contains("does not fit"),
+            "{source}: {failure:?}"
+        );
+    }
+}
+
+#[test]
+fn erased_generic_callbacks_explain_how_to_keep_the_signature() {
+    for source in [
+        "fn length<T: String>(s: T): Int { s.len() }
+         let erased: Any = length<String>
+         { run = erased; arg = \"abc\" }",
+        "fn identity<T>(x: T): T { x }
+         fn apply(f: (Int): Int): Int { f(1) }
+         let erased: Any = identity<Int>
+         { run = apply; arg = erased }",
+    ] {
+        let (p, callable, arg) = callback_pair(source);
+        let failure = drive(p.test_request(Want::Call {
+            callable,
+            args: vec![arg],
+        }))
+        .unwrap_err();
+        let detail = &failure.diagnostic.primary.message;
+        assert!(
+            detail.contains("concrete callback signature"),
+            "{source}: {failure:?}"
+        );
+        assert!(detail.contains("typed lambda"));
+    }
+    let (p, callable, arg) = callback_pair(
+        "fn identity<T>(x: T): T { x }
+         fn apply(f: (Int): Int): Int { f(1) }
+         let erased: Any = (x: Int) => identity<Int>(x)
+         { run = apply; arg = erased }",
+    );
+    let result = drive(p.test_request(Want::Call {
+        callable,
+        args: vec![arg],
+    }))
+    .unwrap();
+    assert_eq!(i64::from_gcsl(&result).unwrap(), 1);
+}
+
+#[test]
 fn host_calls_see_the_result_without_hidden_callback_state() {
     let (p, callable, arg) = callback_pair(
         "type Callback<T> = (): T

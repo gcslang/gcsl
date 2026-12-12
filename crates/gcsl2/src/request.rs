@@ -72,9 +72,9 @@ impl Request {
                 let place = access
                     .as_ref()
                     .map_or_else(|| program.entry_place(), |access| access.place);
-                let ty = match callable.handle.view_type() {
-                    RtType::Callable(callable) => callable.result.clone(),
-                    _ => RtType::Any,
+                let (ty, instance) = match callable.handle.view_type() {
+                    RtType::Callable(signature) => (signature.result.clone(), Some(signature)),
+                    _ => (RtType::Any, None),
                 };
                 let args = args
                     .into_iter()
@@ -85,7 +85,10 @@ impl Request {
                     .collect();
                 let target = Handle::new(
                     program,
-                    callable.handle.into_lazy(place).call(args, place),
+                    callable
+                        .handle
+                        .into_lazy(place)
+                        .call_as(args, instance, place),
                     ty,
                 );
                 (target, false, access, valid)

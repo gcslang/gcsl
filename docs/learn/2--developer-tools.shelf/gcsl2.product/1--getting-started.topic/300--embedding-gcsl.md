@@ -298,6 +298,33 @@ to its parameter's type, as a call written in GCSL converts it: an `Int`
 given for a `Float` becomes a `Float`, and an object loses the fields its
 parameter doesn't have.
 
+When a host calls a function that takes a callback, it receives the
+function's declared result. The runtime handles any binding updates
+separately. If the host supplies a callback as an argument or an
+operation's answer, its parameters and result must fit the expected
+callable type.
+
+Keep the concrete type of a generic function you want the host to call.
+For example, either of these fields can supply a callback that takes
+and returns an `Int`.
+
+```gcsl
+fn identity<T>(x: T): T { x }
+let typed: (Int): Int = identity<Int>
+let wrapped: Any = (x: Int) => identity<Int>(x)
+{ typed = typed; wrapped = wrapped }
+```
+
+Storing `identity<Int>` directly in an `Any` loses the type argument.
+If the host needs that signature, the request fails. In the second
+field the lambda itself has a concrete signature, so the host can
+check it even through `Any`.
+
+Supply values of the selected type for generic parameters. A host can
+give `identity<Float>` an integer, which becomes a float. For
+`identity<[Float]>`, supply a list of floats. The generic body has no
+conversion for the individual elements of a list supplied as `T`.
+
 Use a raw `Value` for fully computed data. The receiving program checks
 object keys as well as fields, including the types of any marked values.
 An object that declares a test or another definition of a kind carries

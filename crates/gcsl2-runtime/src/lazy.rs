@@ -542,7 +542,8 @@ pub(crate) enum State {
     /// A call a host requests, with arguments still lazy.
     HostCall {
         callable: Option<Lazy>,
-        args: Vec<(Lazy, crate::types::RtType)>,
+        args: Box<[(Lazy, crate::types::RtType)]>,
+        instance: Option<Arc<crate::types::RtCallable>>,
         span: Span,
     },
     /// Not computed: `source`, and if that is a function in an object that
@@ -686,13 +687,15 @@ impl RunId {
 impl Lazy {
     pub(crate) fn host_call(
         callable: Lazy,
-        args: Vec<(Lazy, crate::types::RtType)>,
+        args: Box<[(Lazy, crate::types::RtType)]>,
+        instance: Option<Arc<crate::types::RtCallable>>,
         span: Span,
     ) -> Self {
         Self::new(
             State::HostCall {
                 callable: Some(callable),
                 args,
+                instance,
                 span,
             },
             None,

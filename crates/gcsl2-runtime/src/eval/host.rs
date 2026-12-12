@@ -28,6 +28,13 @@ fn host_call_error(place: Span, detail: &str) -> EvalError {
     EvalError::new(ErrorKind::HostCall(detail.into()), place)
 }
 
+pub(super) fn erased_callback(place: Span) -> EvalError {
+    host_call_error(
+        place,
+        "the host needs a concrete callback signature. Keep the declared type or wrap the generic function in a typed lambda",
+    )
+}
+
 impl Machine<'_> {
     pub(super) fn start_host_call(&mut self, call: HostCall) -> Result<(), EvalError> {
         if !boolean(self.pop()) {
@@ -41,7 +48,8 @@ impl Machine<'_> {
 
     pub(super) fn call_from_host(
         &mut self,
-        args: Vec<(Lazy, RtType)>,
+        args: Box<[(Lazy, RtType)]>,
+        instance: Option<Arc<crate::types::RtCallable>>,
         place: Span,
     ) -> Result<(), EvalError> {
         let Value::Function(function) = self.pop().plain() else {
@@ -87,14 +95,36 @@ impl Machine<'_> {
         let mut tail = Vec::new();
         for (index, (value, ty)) in args.into_iter().enumerate() {
             let param = index.min(fixed);
-            if let Some(expected) = body.host_params().get(param)
-                && !self.program.type_fits(&ty, expected)
-            {
-                goals.push(Goal::Is(value.clone(), expected.clone()));
+            let expected = if body.needs_instance() {
+                let Some(expected) = instance.as_ref().and_then(|sig| sig.params.get(param)) else {
+                    return Err(erased_callback(place));
+                };
+                expected
+            } else if let Some(expected) = body.host_params().get(param) {
+                expected
+            } else {
+                return Err(host_call_error(place, "this callable needs a signature"));
+            };
+            let mut conversion = body.host_coercions().get(param).cloned().flatten();
+            if !self.program.type_fits(&ty, expected) {
+                // A definition whose parameter was T did not know an
+                // instance would take Float. Other dynamic arguments
+                // must already fit wherever the definition supplied no
+                // conversion for an integer inside them.
+                let mut allow_ints = !body.needs_instance()
+                    || body
+                        .host_params()
+                        .get(param)
+                        .is_some_and(|given| self.program.same_type(given, expected));
+                if !allow_ints && self.program.same_type(expected, &RtType::Float) {
+                    conversion = Some(Arc::new(crate::ir::Coercion::Float));
+                    allow_ints = true;
+                }
+                goals.push(Goal::Argument(value.clone(), expected.clone(), allow_ints));
             }
             // Converted as a call written in GCSL converts it, once the
             // test has found that it fits.
-            let value = match body.host_coercions().get(param).cloned().flatten() {
+            let value = match conversion {
                 Some(coercion) => coerce(self.program, value, &coercion, place, &self.context),
                 None => value,
             };
@@ -135,7 +165,7 @@ impl Machine<'_> {
             inputs,
             place,
         })));
-        self.test_type(Box::new(TypeTesting::arguments(goals)));
+        self.test_type(Box::new(TypeTesting::arguments(goals, place)));
         Ok(())
     }
 

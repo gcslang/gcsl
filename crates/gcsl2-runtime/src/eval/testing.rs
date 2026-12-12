@@ -16,12 +16,16 @@ pub(super) struct TypeTesting {
     /// The answer to the last test made, if one was.
     answer: Option<bool>,
     purpose: Purpose,
+    erased: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Language,
-    HostArgument,
+    HostArgument {
+        place: gcsl2_diagnostics::Span,
+        allow_ints: bool,
+    },
     HostAnswer,
 }
 
@@ -82,6 +86,9 @@ impl Alternatives {
 
 /// What a test of a value's type must find.
 pub(super) enum Goal {
+    /// A host's positional argument and whether the body converts its
+    /// integers to floats. Nested tests inherit this rule.
+    Argument(Lazy, RtType, bool),
     /// That a value is of a type.
     Is(Lazy, RtType),
     /// That if a key is of a type, a value is of another: a field a type
@@ -98,6 +105,14 @@ impl Machine<'_> {
     /// Push the result of a test, or request its next uncomputed part.
     pub(super) fn test_type(&mut self, mut testing: Box<TypeTesting>) {
         match testing.advance(self.program) {
+            Ok(false) if testing.erased => {
+                if let Purpose::HostArgument { place, .. } = testing.purpose {
+                    self.tasks
+                        .push(Task::Fail(Box::new(super::host::erased_callback(place))));
+                } else {
+                    self.values.push(Value::Bool(false));
+                }
+            }
             Ok(answer) => self.values.push(Value::Bool(answer)),
             Err((lazy, ty)) => {
                 self.tasks.push(Task::TestValue(testing, ty));
@@ -121,16 +136,21 @@ impl TypeTesting {
             frames: Vec::new(),
             answer: None,
             purpose,
+            erased: false,
         };
         testing.step(program, value, ty);
         testing
     }
 
-    pub(super) fn arguments(goals: Vec<Goal>) -> Self {
+    pub(super) fn arguments(goals: Vec<Goal>, place: gcsl2_diagnostics::Span) -> Self {
         Self {
             frames: vec![TestFrame::All(goals)],
             answer: Some(true),
-            purpose: Purpose::HostArgument,
+            purpose: Purpose::HostArgument {
+                place,
+                allow_ints: false,
+            },
+            erased: false,
         }
     }
 
@@ -142,6 +162,15 @@ impl TypeTesting {
                 match self.frames.pop() {
                     None => return Ok(answer),
                     Some(TestFrame::All(mut rest)) => match (answer, rest.pop()) {
+                        (true, Some(Goal::Argument(lazy, ty, allow))) => {
+                            let Purpose::HostArgument { allow_ints, .. } = &mut self.purpose else {
+                                unreachable!("only host arguments have conversions")
+                            };
+                            *allow_ints = allow;
+                            self.erased = false;
+                            self.frames.push(TestFrame::All(rest));
+                            self.frames.push(TestFrame::Test(lazy, ty));
+                        }
                         (true, Some(Goal::Is(lazy, ty))) => {
                             self.frames.push(TestFrame::All(rest));
                             self.frames.push(TestFrame::Test(lazy, ty));
@@ -226,7 +255,13 @@ impl TypeTesting {
             RtType::Float => {
                 let fits = match value.plain_ref() {
                     Value::Float(_) => true,
-                    Value::Int(_) => self.purpose == Purpose::HostArgument,
+                    Value::Int(_) => matches!(
+                        self.purpose,
+                        Purpose::HostArgument {
+                            allow_ints: true,
+                            ..
+                        }
+                    ),
                     _ => false,
                 };
                 answer(self, fits);
@@ -348,7 +383,8 @@ impl TypeTesting {
                 let body = program.body(function.body());
                 let fits = match self.purpose {
                     Purpose::Language => body.shape().is_some_and(|own| own.fits(&callable.shape)),
-                    Purpose::HostArgument | Purpose::HostAnswer => {
+                    Purpose::HostArgument { .. } | Purpose::HostAnswer => {
+                        self.erased |= body.needs_instance();
                         !body.is_stateful() && program.host_callable_fits(body, &callable)
                     }
                 };
