@@ -1435,6 +1435,49 @@ v = o.‸",
 }
 
 #[test]
+fn wide_this_keeps_each_methods_fields_and_hidden_methods() {
+    for width in [63, 64, 65, 96] {
+        let fields = (0..width)
+            .map(|i| format!("v{i} = {i}\n"))
+            .collect::<String>();
+        let source = format!(
+            "impl {{ enabled: Bool }} {{ fn v0(): Int {{ 7 }} }}
+             {fields}
+             fn early(): Int {{ this.v0 }}
+             enabled = true
+             fn late(): Int {{ this.v0 }}
+             fn last(): Int {{ this.v0 }}"
+        );
+        for (method, additional) in [("early", 0), ("late", 2), ("last", 3)] {
+            let marked = source.replace(
+                &format!("fn {method}(): Int {{ this.v0"),
+                &format!("fn {method}(): Int {{ this.‸v0"),
+            );
+            let found = one(&marked).completions();
+            let fields = found
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.role == Some(Role::Field))
+                .count();
+            assert_eq!(
+                fields,
+                width + additional,
+                "{method}: {:?}",
+                names(&found.candidates)
+            );
+            let first = named(&found, "v0");
+            assert!(first.symbol.is_some());
+            assert_eq!(first.hides.is_some(), method != "early");
+            assert!(!offers(&found, method));
+            if method != "early" {
+                assert!(named(&found, "early").signature.is_some());
+                assert!(offers(&found, "enabled"));
+            }
+        }
+    }
+}
+
+#[test]
 fn optional_records_keep_the_first_listing_per_object_and_join_across_objects() {
     let fields = (0..48).map(|i| format!("v{i}?: Int; ")).collect::<String>();
     let found = one(&format!(

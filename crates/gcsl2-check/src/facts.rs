@@ -766,6 +766,9 @@ pub enum Receiver {
     /// The members of its type there: fields, methods and, for a type,
     /// its `static fn`s.
     Members(Arc<[MemberFact]>),
+    /// The same list in order, split into shared runs. Successive
+    /// definitions in a wide object often see nearly the same fields.
+    Groups(MemberGroups),
     /// It is an imported directory, by its unit's number, whose names it
     /// shares are read through it.
     Unit(u32),
@@ -1048,6 +1051,9 @@ pub(crate) struct Recorder {
     /// file, and which type it is and where its parts are, with the type,
     /// which keeps its parts there. See [`crate::complete`].
     pub(crate) members: HashMap<(FileId, u8, usize), MembersOf>,
+    /// The last wide `this` receiver. Older definitions need their
+    /// member facts, but the checker can release their full object types.
+    pub(crate) last_this: Option<(FileId, Arc<crate::ty::ObjectTy>, MemberGroups)>,
     /// What lists of members are shown with.
     pub(crate) texts: Texts,
     /// The fields each object block given where a value of a known type is
@@ -1061,6 +1067,9 @@ pub(crate) struct Recorder {
 /// The members of values of a type, with the type, which keeps its parts
 /// where they are: see [`Recorder::members`].
 pub(crate) type MembersOf = (Ty, Arc<[MemberFact]>);
+
+/// The ordered groups of members in [`Receiver::Groups`].
+pub type MemberGroups = Arc<[Arc<[MemberFact]>]>;
 
 /// A name declared in a scope, the binding it names, and where it can be
 /// used from: see [`ScopeName`].

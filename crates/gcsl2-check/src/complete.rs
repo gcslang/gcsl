@@ -28,7 +28,8 @@ use gcsl2_syntax::ast::Expr;
 use gcsl2_syntax::name;
 
 use crate::facts::{
-    CaseFact, CasesFact, MemberFact, MemberFrom, Receiver, Role, SpanKey, SymbolKey, Texts,
+    CaseFact, CasesFact, MemberFact, MemberFrom, MemberGroups, Receiver, Role, SpanKey, SymbolKey,
+    Texts,
 };
 use crate::function::{DefId, Owner};
 use crate::traits::{Lookup, MemberKind, MethodReceiver};
@@ -140,7 +141,22 @@ impl Checker<'_> {
         } else {
             ty.clone()
         };
-        let key = memo_key(&ty).map(|(kind, at)| (self.file, kind, at));
+        let receiver = match &ty {
+            Ty::Object(fields)
+                if matches!(object, Expr::This(_)) && fields.fields().len() >= 64 =>
+            {
+                Receiver::Groups(self.this_members(fields, span))
+            }
+            _ => Receiver::Members(self.receiver_members(&ty, span)),
+        };
+        let of_type = matches!(ty, Ty::Exact(_));
+        if let Some((recorder, owner)) = self.recording() {
+            recorder.receivers.insert(span, (receiver, of_type, owner));
+        }
+    }
+
+    fn receiver_members(&mut self, ty: &Ty, span: Span) -> Arc<[MemberFact]> {
+        let key = memo_key(ty).map(|(kind, at)| (self.file, kind, at));
         let known = key.and_then(|key| {
             let recorder = self.recorder.as_deref()?;
             recorder
@@ -148,22 +164,50 @@ impl Checker<'_> {
                 .get(&key)
                 .map(|(_, members)| members.clone())
         });
-        let members = match known {
+        match known {
             Some(members) => members,
             None => {
-                let members: Arc<[MemberFact]> = self.members_of(&ty, span).into();
+                let members: Arc<[MemberFact]> = self.members_of(ty, span).into();
                 if let (Some(key), Some(recorder)) = (key, self.recorder.as_deref_mut()) {
                     recorder.members.insert(key, (ty.clone(), members.clone()));
                 }
                 members
             }
-        };
-        let of_type = matches!(ty, Ty::Exact(_));
-        if let Some((recorder, owner)) = self.recording() {
-            recorder
-                .receivers
-                .insert(span, (Receiver::Members(members), of_type, owner));
         }
+    }
+
+    /// Each definition sees a different prefix. Keep one whole type for
+    /// repeated reads in the same body, then share only identical groups
+    /// of facts. A later field can change method lookup on an earlier one.
+    fn this_members(&mut self, fields: &Arc<crate::ty::ObjectTy>, span: Span) -> MemberGroups {
+        const GROUP: usize = 32;
+        let previous = self.recorder.as_deref().and_then(|r| r.last_this.as_ref());
+        if let Some((file, known, groups)) = previous
+            && *file == self.file
+            && Arc::ptr_eq(known, fields)
+        {
+            return groups.clone();
+        }
+        let mut members = self
+            .members_of(&Ty::Object(fields.clone()), span)
+            .into_iter();
+        let recorder = self.recorder.as_deref_mut().expect("recording a receiver");
+        let previous = recorder.last_this.as_ref().map(|(_, _, groups)| groups);
+        let mut groups = Vec::with_capacity(members.len().div_ceil(GROUP));
+        while members.len() > 0 {
+            let count = members.len().min(GROUP);
+            if let Some(known) = previous.and_then(|groups_| groups_.get(groups.len()))
+                && **known == members.as_slice()[..count]
+            {
+                groups.push(known.clone());
+                members.nth(count - 1);
+            } else {
+                groups.push(members.by_ref().take(count).collect());
+            }
+        }
+        let groups: MemberGroups = groups.into();
+        recorder.last_this = Some((self.file, fields.clone(), groups.clone()));
+        groups
     }
 
     /// Notes that `value` is given where a value of type `expected` is

@@ -295,13 +295,13 @@ struct Case {
 /// Only symbol numbers depend on this analysis. Most members have one
 /// symbol or none, so store all the numbers in one flat list.
 #[derive(PartialEq, Eq)]
-struct Members {
+struct MemberGroup {
     facts: Arc<[MemberFact]>,
     symbols: Vec<SymbolId>,
     ends: Vec<usize>,
 }
 
-impl Members {
+impl MemberGroup {
     fn new(facts: Arc<[MemberFact]>, id: &dyn Fn(&SymbolKey) -> Option<SymbolId>) -> Self {
         let mut symbols = Vec::with_capacity(facts.len());
         let mut ends = Vec::with_capacity(facts.len());
@@ -326,6 +326,24 @@ impl Members {
             start = end;
             (fact, symbols)
         })
+    }
+}
+
+/// A single list in the usual case. Wide receivers can share unchanged
+/// groups, including the symbol numbers resolved for this analysis.
+#[derive(Clone, PartialEq, Eq)]
+enum Members {
+    One(Arc<MemberGroup>),
+    Groups(Arc<[Arc<MemberGroup>]>),
+}
+
+impl Members {
+    fn iter(&self) -> impl Iterator<Item = (&MemberFact, &[SymbolId])> {
+        let groups = match self {
+            Members::One(group) => std::slice::from_ref(group),
+            Members::Groups(groups) => &**groups,
+        };
+        groups.iter().flat_map(|group| group.iter())
     }
 }
 
@@ -363,12 +381,12 @@ fn member_origin(from: MemberFrom) -> Origin {
     }
 }
 
-type Fields = Arc<Members>;
+type Fields = Members;
 
 /// What a value read with a dot has.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Has {
-    Members(Arc<Members>),
+    Members(Members),
     Unit(u32),
 }
 
@@ -454,7 +472,7 @@ impl Tables {
         let mut list = |facts: &Arc<[MemberFact]>| {
             shared
                 .entry(Arc::as_ptr(facts))
-                .or_insert_with(|| Arc::new(Members::new(facts.clone(), id)))
+                .or_insert_with(|| Arc::new(MemberGroup::new(facts.clone(), id)))
                 .clone()
         };
         for fact in all.iter().flat_map(|facts| &facts.expected) {
@@ -462,7 +480,7 @@ impl Tables {
                 .expected
                 .entry(fact.block.file)
                 .or_default()
-                .push((fact.block.range, list(&fact.fields)));
+                .push((fact.block.range, Members::One(list(&fact.fields))));
         }
         for fact in all.iter().flat_map(|facts| &facts.cases) {
             let cases = fact
@@ -506,7 +524,10 @@ impl Tables {
         for fact in all.iter().flat_map(|facts| &facts.receivers) {
             let has = match &fact.receiver {
                 Receiver::Unit(unit) => Has::Unit(*unit),
-                Receiver::Members(members) => Has::Members(list(members)),
+                Receiver::Members(members) => Has::Members(Members::One(list(members))),
+                Receiver::Groups(groups) => {
+                    Has::Members(Members::Groups(groups.iter().map(&mut list).collect()))
+                }
             };
             tables
                 .receivers
