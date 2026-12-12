@@ -2,7 +2,9 @@
 //! Keep the usual stack of assumed pairs while specializing each generic
 //! trait use, since a receiver can refer back to its trait.
 
-use super::{Fitting, InspectedImpl, Program, RtNamed, RtType, TypeDefKind};
+use std::collections::HashMap;
+
+use super::{Branch, Fitting, InspectedImpl, Program, RtNamed, RtType, TypeDefKind};
 
 impl Program {
     /// Follow aliases, stopping at a trait. A trait's implementation types
@@ -26,7 +28,7 @@ impl Program {
     }
 }
 
-impl Fitting<'_> {
+impl<'p> Fitting<'p> {
     pub(super) fn alias_payload(&mut self, named: &RtNamed) -> RtType {
         if !named.args.is_empty()
             && let Some(info) = self.program.inspected_trait(named.def)
@@ -91,6 +93,38 @@ impl Fitting<'_> {
     /// trait arguments before testing those arguments in their variance.
     fn receiver_for(
         &mut self,
+        head: &'p InspectedImpl,
+        args: &[RtType],
+        variance: &[(bool, bool)],
+    ) -> Option<RtType> {
+        if head.bounds.iter().all(|ty| matches!(ty, RtType::Any)) {
+            return self.instantiate(head, args, variance);
+        }
+        // Checking T: Source<List<T>> can ask for this impl with an
+        // ever larger T. Reject growth or a return to the same proof.
+        // Equal depth alone does not imply a cycle: a second, deeper
+        // argument can stay fixed as the first one gets smaller.
+        // Other impls remain available to supply the base case.
+        let mut previous =
+            self.active_impls.iter().rev().filter_map(|(other, prior)| {
+                std::ptr::eq(*other, head).then_some(prior.as_slice())
+            });
+        let same = |prior: &[RtType]| prior.iter().zip(args).all(|(a, b)| a.same(b));
+        if let Some(prior) = previous.next()
+            && (same(prior) || size(args)? > size(prior)? || previous.any(same))
+        {
+            return None;
+        }
+        let outer = std::mem::take(&mut self.complete);
+        self.active_impls.push((head, args.to_vec()));
+        let result = self.instantiate(head, args, variance);
+        self.active_impls.pop();
+        self.complete = outer;
+        result
+    }
+
+    fn instantiate(
+        &mut self,
         head: &InspectedImpl,
         args: &[RtType],
         variance: &[(bool, bool)],
@@ -124,6 +158,64 @@ impl Fitting<'_> {
         self.arguments_fit(&mine, args, variance)
             .then(|| head.receiver.substitute(&types))
     }
+}
+
+/// Nesting and widest union as written, without expanding declarations.
+/// Apart from substitution, the only construction in bind() that can
+/// grow a type is flattening tuple items into a union. Bounding both
+/// measures leaves finitely many arguments for a given program. An
+/// unresolved parameter from a recursive bound cannot prove that bound.
+fn size(args: &[RtType]) -> Option<(usize, usize)> {
+    fn measure(
+        ty: &RtType,
+        seen: &mut HashMap<Branch, usize>,
+        width: &mut usize,
+        closed: &mut bool,
+    ) -> usize {
+        if let Some(key) = ty.branch()
+            && let Some(depth) = seen.get(&key)
+        {
+            return *depth;
+        }
+        if let RtType::Union(items) = ty {
+            *width = (*width).max(items.len());
+        }
+        if matches!(ty, RtType::Param(_)) {
+            *closed = false;
+        }
+        let mut visit = |ty: &RtType| measure(ty, seen, width, closed);
+        let depth = 1 + match ty {
+            RtType::Named(n) => n.args.iter().map(visit).max(),
+            RtType::Implicit(m) => Some(visit(&m.payload)),
+            RtType::List(t) | RtType::StringMap(t) | RtType::Type(t) | RtType::Exact(t) => {
+                Some(visit(t))
+            }
+            RtType::Tuple(items) | RtType::Union(items) => items.iter().map(visit).max(),
+            RtType::Object(o) => o
+                .fields
+                .iter()
+                .map(|(_, _, t)| t)
+                .chain(o.rests.iter().flat_map(|(k, v)| [k, v]))
+                .map(visit)
+                .max(),
+            RtType::Callable(f) => f.params.iter().chain([&f.result]).map(visit).max(),
+            _ => None,
+        }
+        .unwrap_or(0);
+        if let Some(key) = ty.branch() {
+            seen.insert(key, depth);
+        }
+        depth
+    }
+    let mut seen = HashMap::new();
+    let mut width = 0;
+    let mut closed = true;
+    let height = args
+        .iter()
+        .map(|arg| measure(arg, &mut seen, &mut width, &mut closed))
+        .max()
+        .unwrap_or(0);
+    closed.then_some((height, width))
 }
 
 fn bind(pattern: &RtType, arg: &RtType, bound: &mut [Option<RtType>]) {

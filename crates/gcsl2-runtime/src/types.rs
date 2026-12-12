@@ -697,6 +697,9 @@ struct Fitting<'p> {
     /// being worked out, so that types that refer to themselves can be
     /// compared: they fit if nothing tells them apart.
     assumed: Vec<(RtType, RtType)>,
+    /// Bound checks can return to the same impl with a newly
+    /// constructed argument on every step, unlike ordinary aliases.
+    active_impls: Vec<(&'p InspectedImpl, Vec<RtType>)>,
     acyclic: Option<Box<Acyclic>>,
     visits: usize,
     /// Results for this exact set of assumptions. Hold both types alive
@@ -709,6 +712,7 @@ impl<'p> Fitting<'p> {
         Self {
             program,
             assumed: Vec::new(),
+            active_impls: Vec::new(),
             acyclic: None,
             visits: 0,
             complete: HashMap::new(),

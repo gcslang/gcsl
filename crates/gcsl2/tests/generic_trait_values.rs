@@ -176,6 +176,71 @@ let bad = Trio<Int, Int, List<String>>{ a = 1; b = 2; c = ["x"] }
 }
 
 #[test]
+fn a_recursive_impl_bound_must_reach_a_base_case() {
+    for bounds in [
+        "T: Source<U>, U: Source<T>",
+        "T: Source<List<T>>, U",
+        "T: Source<T>, U",
+    ] {
+        check(
+            &format!(
+                r#"import "inspect"
+type Source<T> = trait {{ fn first(): T }}
+type Duo<T, U> = distinct {{ left: T; right: U }}
+impl<{bounds}> Source<T> for Duo<T, U> {{ fn first(): T {{ this.left }} }}
+fn accepts(x: Any, t: Type) {{ x is t }}
+let d = Duo<Int, Int>{{ left = 2; right = 3 }}
+[accepts(d, Source<Int>), inspect.implements(Duo<Int, Int>, Source<Int>), Source<Int> == Duo<Int, Int>]"#
+            ),
+            "[false, false, false]",
+        );
+    }
+    check(
+        r#"import "inspect"
+type Source<T> = trait { fn first(): T }
+impl Source<Int> for Int { fn first(): Int { this } }
+impl<T: Source<T>> Source<List<T>> for List<T> { fn first(): List<T> { this } }
+fn accepts(x: Any, t: Type) { x is t }
+[inspect.implements(List<List<Int>>, Source<List<List<Int>>>),
+ accepts([[1]], Source<List<List<Int>>>), accepts([["bad"]], Source<List<List<Int>>>)]"#,
+        "[true, true, false]",
+    );
+}
+
+#[test]
+fn an_equal_depth_bound_can_still_reach_a_different_impl() {
+    check(
+        r#"import "inspect"
+type Source<T, U> = trait { fn first(): T; fn put(x: U): Bool }
+impl Source<Int, List<List<List<String>>>> for Int {
+    fn first(): Int { this }
+    fn put(_x: List<List<List<String>>>): Bool { true }
+}
+impl<T: Source<T, U>, U> Source<List<T>, U> for List<T> {
+    fn first(): List<T> { this }
+    fn put(_x: U): Bool { true }
+}
+let x: Source<List<List<Int>>, List<List<List<String>>>> = [[1]]
+[x.first(), inspect.implements(List<List<Int>>, Source<List<List<Int>>, List<List<List<String>>>>)]"#,
+        "[[[1]], true]",
+    );
+}
+
+#[test]
+fn a_growing_bound_still_checks_other_impls_for_a_base() {
+    check(
+        r#"import "inspect"
+type Source<T> = trait { fn first(): T }
+impl Source<List<Int>> for Int { fn first(): List<Int> { [this] } }
+type Duo<T, U> = distinct { left: T; right: U }
+impl<T: Source<List<T>>, U> Source<T> for Duo<T, U> { fn first(): T { this.left } }
+[inspect.implements(Duo<Int, Int>, Source<Int>),
+ inspect.implements(Duo<String, Int>, Source<String>)]"#,
+        "[true, false]",
+    );
+}
+
+#[test]
 fn argument_errors_remain_checker_errors() {
     for text in [
         "Source<Missing>",
