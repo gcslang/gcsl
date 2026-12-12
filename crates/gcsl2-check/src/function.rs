@@ -1347,7 +1347,15 @@ impl Checker<'_> {
             self.def_calls.push(call);
             for end in [caller, callee] {
                 self.calls_of.entry(end).or_default().push(call);
-                self.changed_defs.push(end);
+            }
+            // Propagation needs two checked signatures. Finishing either
+            // definition already schedules its calls via log_def. While a
+            // caller is being checked, scheduling it on every new edge
+            // would keep revisiting all of its earlier calls.
+            if matches!(self.defs[caller.0].state, DefState::Checked { .. })
+                && matches!(self.defs[callee.0].state, DefState::Checked { .. })
+            {
+                self.changed_defs.push(caller);
             }
         }
     }

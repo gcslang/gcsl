@@ -628,6 +628,28 @@ check()"
 }
 
 #[test]
+fn every_recursive_caller_learns_the_finished_callees_errors_once() {
+    // Both claims are checked before root finishes. A new call by root
+    // must not displace the earlier edge or report either claim twice.
+    let rendered = failure(
+        r#"fn root(n: Int): Int { if n == 0 { throw "deep" } else { b(n - 1) + a(n - 1) } }
+fn a(n: Int): Int throws Never { root(n) }
+fn b(n: Int): Int throws Never { root(n) }
+root(1)"#,
+    );
+    assert_eq!(
+        rendered
+            .matches("this definition can also throw `Error::Message`")
+            .count(),
+        2,
+        "{rendered}"
+    );
+    for line in [2, 3] {
+        assert!(rendered.contains(&format!("input:{line}:")), "{rendered}");
+    }
+}
+
+#[test]
 fn a_try_cannot_change_or_leave_the_code_around_it() {
     insta::assert_snapshot!(failure(
         "mut x = 1\ny = try { x := 2 } catch {}\nfn f(): Int { try { return 1 } catch 2 }"
