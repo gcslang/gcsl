@@ -347,6 +347,16 @@ fn unguarded_parameter_bounds_stop_before_the_function_body() {
 }
 
 #[test]
+fn comparing_recursive_parameter_bounds_still_checks_the_other_fields() {
+    let equal = "fn same<T: { next: T }, U: { next: U }>(x: T, y: U) { x == y }\n1";
+    assert_eq!(value(equal), "1");
+    let different =
+        "fn same<T: { next: T; tag: String }, U: { next: U; tag: Int }>(x: T, y: U) { x == y }\n1";
+    let message = failure(different);
+    assert!(message.contains("cannot compare `T` with `U`"), "{message}");
+}
+
+#[test]
 fn self_bounds_through_a_blanket_impl_keep_the_parameter_and_stop_unfolding() {
     let source = "type Source<Item> = trait { fn identity(): Item }
                   impl<X> Source<X> for X { fn identity(): X { this } }";

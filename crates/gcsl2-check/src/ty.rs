@@ -2959,7 +2959,9 @@ impl Ty {
     /// without end, so a pair that may hold one is taken to hold while it
     /// is being worked out, and the comparison stops where it comes round.
     fn may_equal_in(&self, other: &Ty, assumed: &mut Equality) -> bool {
-        let unfolds = |ty: &Ty| matches!(ty, Ty::Named(_) | Ty::Union(_));
+        // A parameter can recur through a field of its bound, just
+        // as a named type can recur through a field of its payload.
+        let unfolds = |ty: &Ty| matches!(ty, Ty::Named(_) | Ty::Union(_) | Ty::Var(_));
         let tracked = unfolds(self) || unfolds(other);
         if tracked {
             let pair = (self.clone(), other.clone());
