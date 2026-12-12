@@ -1368,7 +1368,8 @@ pub(crate) fn capture(
 /// can be freed on another, as when threads share a graph: the counts then
 /// tell how many are alive only summed over every thread that made or
 /// freed one, with wrapping arithmetic, since one thread's count can fall
-/// below zero. [`peak`] means nothing on a thread whose count has.
+/// below zero. [`peak`](crate::count::peak) is meaningful only on a thread
+/// whose count has never fallen below zero.
 #[cfg(any(test, feature = "count-cells"))]
 pub mod count {
     use std::cell::Cell;

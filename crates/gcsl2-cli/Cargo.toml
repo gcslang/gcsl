@@ -10,6 +10,8 @@ license.workspace = true
 [[bin]]
 name = "gcsl2"
 path = "src/main.rs"
+# The library owns the gcsl2 rustdoc output directory.
+doc = false
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
