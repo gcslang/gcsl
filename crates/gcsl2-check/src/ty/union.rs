@@ -22,15 +22,32 @@ impl Ty {
     /// Literal types are told apart by hashing, so a union of thousands of
     /// literals, as a long list literal's items make, is quick to build.
     pub fn union(members: impl IntoIterator<Item = Ty>) -> Ty {
-        let mut flat: Vec<Ty> = Vec::new();
+        // A field read or conversion often has just one possible source.
+        // A single written union still needs simplification (for example
+        // `"debug" | String`), but any other lone member is the answer.
+        let mut members = members
+            .into_iter()
+            .filter(|ty| !matches!(ty, Ty::Never))
+            .peekable();
+        let mut flat = Vec::new();
+        match members.next() {
+            None => return Ty::Never,
+            Some(Ty::Error) => return Ty::Error,
+            Some(Ty::Union(items)) => flat.extend(items.iter().cloned()),
+            Some(only) if members.peek().is_none() => return only,
+            Some(first) => flat.push(first),
+        }
         for member in members {
             match member {
                 Ty::Union(inner) => flat.extend(inner.iter().cloned()),
                 Ty::Error => return Ty::Error,
-                Ty::Never => {}
                 other => flat.push(other),
             }
         }
+        Self::simplified(flat)
+    }
+
+    fn simplified(flat: Vec<Ty>) -> Ty {
         let flat = join_implicit(flat);
         if flat.len() >= INDEX_THRESHOLD && (disjoint_records(&flat) || disjoint_tuples(&flat)) {
             return Ty::Union(flat.into());
@@ -478,6 +495,17 @@ fn join_payloads(a: &Ty, b: &Ty) -> Ty {
 mod tests {
     use super::*;
     use crate::ty::tests::{int, object, string};
+
+    #[test]
+    fn a_single_source_keeps_its_type_but_simplifies_written_alternatives() {
+        let written = Ty::written_union([string("debug"), Ty::String]);
+        assert_eq!(Ty::union([Ty::Never, written, Ty::Never]), Ty::String);
+        assert_eq!(Ty::union([Ty::Never, int(7), Ty::Never]), int(7));
+        assert_eq!(Ty::union([Ty::Never, Ty::Never]), Ty::Never);
+        let error = std::iter::once(Ty::Error)
+            .chain(std::iter::once_with(|| panic!("evaluated past an error")));
+        assert_eq!(Ty::union(error), Ty::Error);
+    }
 
     #[test]
     fn record_union_preserves_discriminants_and_absorbs_covered_rows() {
