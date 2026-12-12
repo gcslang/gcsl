@@ -719,6 +719,82 @@ fn workspace_symbols_find_unopened_members_and_follow_unsaved_and_saved_edits() 
 }
 
 #[test]
+fn removing_a_workspace_retires_its_programs_when_their_last_buffer_closes() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let parent = dir.join("a");
+    let nested = parent.join("b");
+    let other = dir.join("c");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let folder =
+        |path: &Path| json!({"uri":uri(path),"name":path.file_name().unwrap().to_str().unwrap()});
+    let mut server = Server::start(dir);
+    server.request(
+        1,
+        "initialize",
+        json!({
+            "capabilities": {},
+            "workspaceFolders": [folder(&parent), folder(&nested), folder(&other)]
+        }),
+    );
+    server.notify("initialized", json!({}));
+    let programs = [
+        (parent.join("mod.gcsl"), "item_parent = missing"),
+        (nested.join("mod.gcsl"), "item_nested = 2"),
+        (other.join("mod.gcsl"), "item_other = 3"),
+    ];
+    for (path, text) in &programs {
+        std::fs::write(path, text).unwrap();
+        server.open(path, text);
+    }
+    assert_eq!(
+        server.diagnostics(&programs[0].0).as_array().unwrap().len(),
+        1
+    );
+    server.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({
+            "event":{"removed":[folder(&parent),folder(&other)], "added":[]}
+        }),
+    );
+    let symbols = |server: &mut Server, id| {
+        server
+            .request(id, "workspace/symbol", json!({"query":"item_"}))
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(symbols(&mut server, 2).len(), 3);
+    server.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({
+            "event":{"removed":[], "added":[folder(&other)]}
+        }),
+    );
+    for (path, _) in &programs {
+        server.notify(
+            "textDocument/didClose",
+            json!({"textDocument":{"uri":uri(path)}}),
+        );
+    }
+    // Keep the separately registered nested folder, and the one that was
+    // added again. The closed parent's saved error must disappear too.
+    assert_eq!(server.diagnostics(&programs[0].0), json!([]));
+    assert_eq!(symbols(&mut server, 3), ["item_nested", "item_other"]);
+    server.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({
+            "event":{"removed":[folder(&nested),folder(&other)], "added":[]}
+        }),
+    );
+    assert!(symbols(&mut server, 4).is_empty());
+    server.stop(5);
+}
+
+#[test]
 fn semantic_requests_resolve_imports_types_and_uses() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

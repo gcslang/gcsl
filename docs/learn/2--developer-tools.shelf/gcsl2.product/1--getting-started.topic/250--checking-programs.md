@@ -77,6 +77,11 @@ resolves imports from local files and stops after checking.
    standalone files you have opened. A nested module joins the search
    when you open one of its own files.
 
+   If you remove a workspace folder, any open buffers in it still get
+   diagnostics and appear in search. When you close the last buffer for
+   a program, the server stops following it unless it also belongs to
+   another workspace folder.
+
    To use this search in Clackatoo, set `project_symbols_from_server = true`
    in the language pack. With a GCSL 2 editor focused, press `<Space>ps`,
    type part of a name, and press `Enter` on a result.

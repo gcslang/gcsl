@@ -186,6 +186,13 @@ fn serve_connection(connection: &Connection, disk: Arc<dyn Files>) -> Result<(),
         versioned_edits,
         documents: Documents::default(),
         paths: BTreeSet::new(),
+        folders: params
+            .workspace_folders
+            .into_iter()
+            .flatten()
+            .filter_map(|folder| file_path(&folder.uri))
+            .collect(),
+        retire_on_close: BTreeSet::new(),
         published: BTreeMap::new(),
         reports: Reports::new(),
         checked_revision: None,
@@ -220,6 +227,10 @@ struct Server<'a> {
     // Files whose programs we started checking. A module's diagnostics can
     // still apply after its document is closed.
     paths: BTreeSet<PathBuf>,
+    folders: BTreeSet<PathBuf>,
+    // A removed folder can still have live buffers. Keep checking their
+    // overlays until they close, then stop following their saved copies.
+    retire_on_close: BTreeSet<PathBuf>,
     published: BTreeMap<String, (Option<i32>, Vec<Diagnostic>)>,
     reports: Reports,
     checked_revision: Option<u64>,
@@ -444,6 +455,9 @@ impl Server<'_> {
                     && self.documents.contains_key(&path)
                 {
                     Arc::make_mut(&mut self.documents).remove(&path);
+                    if self.retire_on_close.remove(&path) {
+                        self.paths.remove(&path);
+                    }
                     self.schedule();
                 }
             }
@@ -475,10 +489,29 @@ impl Server<'_> {
                     .iter()
                     .filter_map(|folder| file_path(&folder.uri))
                     .collect();
+                for folder in &removed {
+                    self.folders.remove(folder);
+                }
+                self.folders.extend(
+                    change
+                        .event
+                        .added
+                        .iter()
+                        .filter_map(|folder| file_path(&folder.uri)),
+                );
                 let before = self.paths.len();
                 self.paths.retain(|path| {
-                    self.documents.contains_key(path)
-                        || !removed.iter().any(|folder| path.starts_with(folder))
+                    // Re-adding the folder, or keeping an overlapping
+                    // workspace, keeps this program in the session.
+                    if self.folders.iter().any(|folder| path.starts_with(folder)) {
+                        self.retire_on_close.remove(path);
+                    } else if removed.iter().any(|folder| path.starts_with(folder)) {
+                        if !self.documents.contains_key(path) {
+                            return false;
+                        }
+                        self.retire_on_close.insert(path.clone());
+                    }
+                    true
                 });
                 if self.paths.len() != before {
                     self.schedule();
