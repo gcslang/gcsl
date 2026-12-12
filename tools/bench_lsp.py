@@ -3,8 +3,9 @@
 Run from the repository root with Python 3.10+ and one or more release
 binaries. For module hovers, first generate a module with the scale example
 and pass e.g. --member target/m1000/pkgs/p0500/a.gcsl. Use --grid 1000
-to time opening a record union and hovering its field. Use --packages 250
-to edit a package version and hover in a dependent package. No edits are saved.
+to time opening a record union and hovering its field. Use --wide-fields 3200
+to check inferred and annotated records. Use --packages 250 to edit a package
+version and hover in a dependent package. No edits are saved.
 """
 
 import argparse
@@ -14,6 +15,22 @@ import statistics
 import tempfile
 import time
 from pathlib import Path
+
+
+def wide_records(root, count):
+    """One object per module. Keep each declaration on one line."""
+    fields = "; ".join(f"v{i} = {i}" for i in range(count))
+    types = "; ".join(f"v{i}: Int" for i in range(count))
+    for case in ("inferred", "annotated"):
+        path = root / case / "mod.gcsl"
+        path.parent.mkdir()
+        declaration = f"type Record = {{ {types} }}\n" if case == "annotated" else ""
+        annotation = ": Record" if case == "annotated" else ""
+        path.write_text(
+            f"{declaration}# Package metadata.\n"
+            f"record{annotation} = {{ {fields} }}\nread = record.v{count - 1}"
+        )
+        yield case, path
 
 
 def packages(root, count):
@@ -67,7 +84,8 @@ class Client:
                     raise RuntimeError(message)
                 return message["result"]
 
-    async def measure(self, path, method, queries, watching):
+    async def measure(self, path, method, args):
+        watching = args.watched
         caps = {"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": watching}}}
         await self.request("initialize", {"capabilities": caps})
         self.send(method="initialized", params={})
@@ -85,6 +103,7 @@ class Client:
         }})
         target = document
         version = "1.0"
+        wide = method in ("inferred", "annotated")
         if method == "packages":
             app = path.parent.with_name(path.parent.name.replace("lib-", "app-")) / path.name
             target = {"uri": app.as_uri()}
@@ -95,6 +114,11 @@ class Client:
         elif method == "grid":
             line = text.count("\n")
             column = len("xs[i].")
+        elif wide:
+            line = text.count("\n")
+            column = len("read = record.")
+            last = args.wide_fields - 1
+            expected = f"v{last}: " + ("Int" if method == "annotated" else str(last))
         elif method == "hover":
             line = next(i for i, s in enumerate(text.splitlines()) if s.startswith("fn twice"))
             column = 4
@@ -117,6 +141,9 @@ class Client:
             elif method == "grid":
                 if result["contents"]["value"] != "a: 0":
                     raise RuntimeError(result)
+            elif wide:
+                if result["contents"]["value"] != expected:
+                    raise RuntimeError(result)
             elif method == "hover":
                 if "twice" not in result["contents"]["value"]:
                     raise RuntimeError(result)
@@ -124,9 +151,33 @@ class Client:
                 raise RuntimeError(result)
             return elapsed
 
-        first = await ask(opened if method == "grid" else None)
-        hot = [await ask() for _ in range(queries)]
+        first = await ask(opened if method == "grid" or wide else None)
+        hot = [await ask() for _ in range(args.queries)]
         edits = []
+        if wide:
+            # The annotation changes both the field's type and its definition.
+            declared = 0 if method == "annotated" else 1
+            offset = text.splitlines()[declared].rindex(f"v{last}")
+            definitions = await self.request("textDocument/definition", params)
+            starts = [item["range"]["start"] for item in definitions]
+            if starts != [{"line": declared, "character": offset}]:
+                raise RuntimeError(definitions)
+            result = await self.request("textDocument/completion", params)
+            fields = [(item["label"], item.get("detail")) for item in result["items"]
+                      if item.get("kind") == 5]  # CompletionItemKind.Field
+            # The server caps the first page at 200 results. Also type the
+            # full last name to exercise a lookup outside that page.
+            count = min(args.wide_fields, 200)
+            if len(fields) != count or (args.wide_fields > count and not result["isIncomplete"]):
+                raise RuntimeError(f"expected {count} visible fields, got {len(fields)}")
+            for i, field in enumerate(fields):
+                if field != (f"v{i}", "Int" if method == "annotated" else str(i)):
+                    raise RuntimeError(f"unexpected field at {i}: {field}")
+            end = {"line": line, "character": column + len(f"v{last}")}
+            result = await self.request("textDocument/completion", {**params, "position": end})
+            item = result["items"][0]
+            if f'{item["label"]}: {item.get("detail")}' != expected:
+                raise RuntimeError(item)
         if method == "grid":
             # Every row writes `a` at column zero on its own line. The
             # completion detail retains every possible literal value.
@@ -166,7 +217,7 @@ async def run(binary, path, method, args):
         binary, "lsp", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
     )
     try:
-        work = Client(server).measure(path, method, args.queries, args.watched)
+        work = Client(server).measure(path, method, args)
         return await asyncio.wait_for(work, timeout=120)
     finally:
         if server.returncode is None:
@@ -183,18 +234,22 @@ async def main():
                          help="edit a package version and hover in its importer")
     fixture.add_argument("--grid", type=int, metavar="ROWS",
                         help="measure didOpen to field hover instead of function completion")
+    fixture.add_argument("--wide-fields", type=int, metavar="COUNT",
+                         help="measure didOpen to hover and verify wide record completions")
     parser.add_argument("--member", type=Path)
     parser.add_argument("--watched", action="store_true")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--queries", type=int, default=5)
     args = parser.parse_args()
     if any(n is not None and n < 1 for n in
-           (args.functions, args.repeat, args.queries, args.grid, args.packages)):
+           (args.functions, args.repeat, args.queries, args.grid, args.packages, args.wide_fields)):
         parser.error("counts must be positive")
     binaries = [path.resolve(strict=True) for path in args.binaries]
     with tempfile.TemporaryDirectory(dir="target") as directory:
         if args.packages:
             cases = [("packages", packages(Path(directory).resolve(), args.packages))]
+        elif args.wide_fields:
+            cases = list(wide_records(Path(directory).resolve(), args.wide_fields))
         elif args.grid:
             path = Path(directory).resolve() / "grid.gcsls"
             rows = ", ".join(f'{{ kind = "k{i % 16}"\na = {i // 16} }}' for i in range(args.grid))
@@ -215,7 +270,7 @@ async def main():
             for i in range(args.repeat):
                 for binary in (binaries if i % 2 == 0 else reversed(binaries)):
                     elapsed[binary].append(await run(binary, path, method, args))
-            first = "didOpen to hover" if method == "grid" else "first"
+            first = "didOpen to hover" if method in ("grid", "inferred", "annotated") else "first"
             print(method, f"median ms, {first} / repeat" +
                   (" / edit" if method in ("hover", "packages") else ""))
             for binary, rows in elapsed.items():
