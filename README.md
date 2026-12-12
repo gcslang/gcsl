@@ -73,7 +73,7 @@ The current entry points are as follows.
 - **Analyze for tools.** A [session](crates/gcsl2/src/session.rs) also
   records symbols, types and source locations. Module analysis checks
   statements in place. It can reuse an unchanged snapshot or, after
-  [eligible body edits](crates/gcsl2-check/src/reuse.rs), answers from
+  [eligible edits to function bodies or binding values](crates/gcsl2-check/src/reuse.rs), answers from
   units outside the edit's dependency closure. Declaration changes and
   uncertain dependencies fall back to fresh checking.
 - **Serve an editor.** The [semantic worker](crates/gcsl2-lsp/src/semantic/worker.rs)
@@ -113,6 +113,7 @@ target/release/examples/scale gen "$PWD/target/m1000" 1000
 target/release/examples/session "$PWD/target/m1000" 1 10
 python3 tools/bench_lsp.py --member target/m1000/pkgs/p0500/a.gcsl target/release/gcsl2
 python3 tools/bench_lsp.py --grid 1000 target/release/gcsl2
+python3 tools/bench_lsp.py --packages 250 target/release/gcsl2
 target/release/examples/diagnostics
 target/release/examples/host 8000 1600 3
 target/release/examples/churn same
@@ -129,6 +130,9 @@ The editor benchmark uses JSON-RPC over stdio. Add `--watched` to exercise
 file watcher registration. The grid workload times opening a file through
 the first hover, then checks the definition sites and literal choices
 offered for a field.
+The package workload creates independent pairs of library and application
+directories. It edits a library's version in memory and checks that a hover
+in its importer shows the new literal after each edit.
 
 The two churn processes report resident memory on Linux. Run the session
 example separately with `--features count-computations` to see how many

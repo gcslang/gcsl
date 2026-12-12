@@ -1,4 +1,4 @@
-//! Reuse across edits to ordinary function bodies in a module.
+//! Reuse across edits to ordinary function bodies and binding values in a module.
 //!
 //! Definition and binding numbers belong to a particular declaration.
 //! Reuse is possible without relocation when all the tables still line
@@ -86,7 +86,7 @@ impl Declared {
                     return false;
                 };
                 dirty.insert(unit);
-                !self.modules.is_library(unit) && bodies_only(&a.parse, &b.parse)
+                !self.modules.is_library(unit) && same_declarations(&a.parse, &b.parse)
             },
             false,
         ) {
@@ -146,10 +146,13 @@ impl Declared {
                 return;
             }
         }
-        if base
-            .answers
-            .keys()
-            .any(|d| self.defs[d.0].unit().is_some_and(|u| !dirty.contains(&u)))
+        // A configuration module can consist entirely of bindings. Its
+        // independent groups have statement facts but no function answers.
+        if base.statements.is_some()
+            || base
+                .answers
+                .keys()
+                .any(|d| self.defs[d.0].unit().is_some_and(|u| !dirty.contains(&u)))
         {
             self.reused = Some(Reused {
                 base: base.clone(),
@@ -170,10 +173,16 @@ impl Declared {
     }
 }
 
-/// Compare top-level statements outside ordinary bodies. A shifted type,
+/// Compare top-level statements outside ordinary bodies and values. A shifted type,
 /// method or import could change an identity outside the edited unit.
 /// Only ordinary functions and bindings can move in the edited suffix.
-fn bodies_only(new: &Parse, old: &Parse) -> bool {
+fn same_declarations(new: &Parse, old: &Parse) -> bool {
+    // Both forms end with the expression being edited. Keep the name,
+    // annotation, parameters and any modifiers exactly as written.
+    let head = |stmt: &Stmt, value: &gcsl2_syntax::SyntaxNode| {
+        let end = value.text_range().start() - stmt.syntax().text_range().start();
+        stmt.syntax().text().slice(..end)
+    };
     if !new.diagnostics().is_empty() || !old.diagnostics().is_empty() {
         return false;
     }
@@ -192,11 +201,22 @@ fn bodies_only(new: &Parse, old: &Parse) -> bool {
                 let (Some(a_body), Some(b_body)) = (a.body(), b.body()) else {
                     return false;
                 };
-                let head = |f: &gcsl2_syntax::SyntaxNode, body: &gcsl2_syntax::SyntaxNode| {
-                    let end = body.text_range().start() - f.text_range().start();
-                    f.text().slice(..end).to_string()
+                if head(&now, a_body.syntax()) != head(&before, b_body.syntax()) {
+                    return false;
+                }
+            }
+            (Stmt::Binding(a), Stmt::Binding(b))
+                if a.prefix().is_none()
+                    && b.prefix().is_none()
+                    && a.name().is_some()
+                    && b.name().is_some() =>
+            {
+                // The initializer is checked again in the edited unit,
+                // together with every unit that might read the new type.
+                let (Some(a_value), Some(b_value)) = (a.value(), b.value()) else {
+                    return false;
                 };
-                if head(now.syntax(), a_body.syntax()) != head(before.syntax(), b_body.syntax()) {
+                if head(&now, a_value.syntax()) != head(&before, b_value.syntax()) {
                     return false;
                 }
             }

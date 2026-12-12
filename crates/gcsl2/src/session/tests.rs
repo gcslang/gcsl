@@ -853,6 +853,58 @@ fn statement_reuse_preserves_every_fact_across_edits_in_separate_directories() {
 }
 
 #[test]
+fn version_edits_recheck_importers_even_without_any_functions() {
+    let top = Path::new("/proj");
+    let path = Path::new("/proj/lib/package.gcsl");
+    let source = |value: &str| format!("version = {value}\nmetadata = {{ pin = version }}");
+    let mut host = MemoryHost::new()
+        .with_file("/proj/mod.gcsl", "")
+        .with_file(path, source("\"1.0\""))
+        .with_file(
+            "/proj/app/package.gcsl",
+            "import lib\npinned = lib.metadata.pin",
+        )
+        .with_file(
+            "/proj/other/package.gcsl",
+            "version = \"2.0\"\nneeds = [version]",
+        );
+    let mut session = Session::new(Arc::new(host.clone()), &Options::new());
+    for (text, skipped) in [
+        (source("\"1.0\""), 0),
+        (source("\"1.12\""), 1),
+        (source("[1, 2]"), 1),
+        (source("missing"), 0),
+        (source("{ major = 3; minor = 0 }"), 1),
+        (source("\"4\"").replace("version =", "version: String ="), 0),
+    ] {
+        session.set_text(path, text.clone());
+        host = host.with_file(path, text.clone());
+        let actual = session.analyze_module(&Threads(3), top).unwrap();
+        let counts = session.computations();
+        let mut sources = SourceMap::new();
+        let fresh = crate::analyze_module(
+            &mut sources,
+            Arc::new(host.clone()),
+            &Options::new(),
+            &Sequential,
+            top,
+        )
+        .unwrap();
+        assert_eq!(
+            actual.canonical(&session.sources()),
+            fresh.canonical(&sources),
+            "{text}"
+        );
+        assert_eq!(
+            counts.get("ReusedUnitStatements").copied().unwrap_or(0),
+            skipped,
+            "{text}: {counts:?} {:?}",
+            actual.diagnostics
+        );
+    }
+}
+
+#[test]
 fn statement_reuse_leaves_top_level_effects_to_the_whole_program() {
     let top = Path::new("/m");
     let file = Path::new("/m/a/member.gcsl");

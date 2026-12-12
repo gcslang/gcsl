@@ -3,7 +3,8 @@
 Run from the repository root with Python 3.10+ and one or more release
 binaries. For module hovers, first generate a module with the scale example
 and pass e.g. --member target/m1000/pkgs/p0500/a.gcsl. Use --grid 1000
-to time opening a record union and hovering its field. No edits are saved.
+to time opening a record union and hovering its field. Use --packages 250
+to edit a package version and hover in a dependent package. No edits are saved.
 """
 
 import argparse
@@ -13,6 +14,31 @@ import statistics
 import tempfile
 import time
 from pathlib import Path
+
+
+def packages(root, count):
+    """Generate pairs of library and application packages with no global helpers."""
+    (root / "mod.gcsl").write_text("")
+    for i in range(count):
+        lib = root / f"lib-{i}"
+        app = root / f"app-{i}"
+        lib.mkdir()
+        app.mkdir()
+        (lib / "package.gcsl").write_text(
+            f'name = "lib-{i}"\nversion = "1.0"\n'
+            'release = "{version}-1"\n'
+            'outputs = for suffix in ["", "-devel", "-debug"] {\n'
+            '    { id = "{name}{suffix}"; files = ["usr/lib/{name}.so"] }\n'
+            '}\n'
+        )
+        (app / "package.gcsl").write_text(
+            f'import lib-{i} as lib\n'
+            'pinned = lib.version\n'
+            f'name = "app-{i}"\n'
+            'needs = for output in lib.outputs { "{output.id} = {lib.release}" }\n'
+            'metadata = { id = name; dependencies = needs; license = "MIT" }\n'
+        )
+    return root / f"lib-{count // 2}" / "package.gcsl"
 
 
 class Client:
@@ -57,7 +83,16 @@ class Client:
         self.send(method="textDocument/didOpen", params={"textDocument": {
             **document, "languageId": "gcsl2", "version": 1, "text": text
         }})
-        if method == "grid":
+        target = document
+        version = "1.0"
+        if method == "packages":
+            app = path.parent.with_name(path.parent.name.replace("lib-", "app-")) / path.name
+            target = {"uri": app.as_uri()}
+            self.send(method="textDocument/didOpen", params={"textDocument": {
+                **target, "languageId": "gcsl2", "version": 1, "text": app.read_text()
+            }})
+            line, column = 1, 2
+        elif method == "grid":
             line = text.count("\n")
             column = len("xs[i].")
         elif method == "hover":
@@ -68,15 +103,18 @@ class Client:
         else:
             line = len(text.splitlines()) - 1
             column = text.splitlines()[line].index("item.name") + len("item.na")
-        params = {"textDocument": document, "position": {"line": line, "character": column}}
+        params = {"textDocument": target, "position": {"line": line, "character": column}}
 
         async def ask(start=None):
-            query = "hover" if method == "grid" else method
+            query = "completion" if method == "completion" else "hover"
             if start is None:
                 start = time.perf_counter()
             result = await self.request("textDocument/" + query, params)
             elapsed = 1000 * (time.perf_counter() - start)
-            if method == "grid":
+            if method == "packages":
+                if result["contents"]["value"] != f'pinned: "{version}"':
+                    raise RuntimeError(result)
+            elif method == "grid":
                 if result["contents"]["value"] != "a: 0":
                     raise RuntimeError(result)
             elif method == "hover":
@@ -101,9 +139,13 @@ class Client:
             fields = {item["label"]: item.get("detail") for item in result["items"]}
             if fields.get("a") != " | ".join(str(i) for i in range((rows + 15) // 16)):
                 raise RuntimeError(fields)
-        if method == "hover":
+        if method in ("hover", "packages"):
             for i in range(4):
-                updated = text.replace("sum(xs) * 2", f"sum(xs) * {3 + i}")
+                if method == "packages":
+                    version = f"1.{9 + i}"
+                    updated = text.replace('"1.0"', f'"{version}"')
+                else:
+                    updated = text.replace("sum(xs) * 2", f"sum(xs) * {3 + i}")
                 self.send(method="textDocument/didChange", params={
                     "textDocument": {**document, "version": 2 + i},
                     "contentChanges": [{"text": updated}],
@@ -136,18 +178,24 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--functions", type=int, default=5000)
-    parser.add_argument("--grid", type=int, metavar="ROWS",
+    fixture = parser.add_mutually_exclusive_group()
+    fixture.add_argument("--packages", type=int, metavar="PAIRS",
+                         help="edit a package version and hover in its importer")
+    fixture.add_argument("--grid", type=int, metavar="ROWS",
                         help="measure didOpen to field hover instead of function completion")
     parser.add_argument("--member", type=Path)
     parser.add_argument("--watched", action="store_true")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--queries", type=int, default=5)
     args = parser.parse_args()
-    if min(args.functions, args.repeat, args.queries) < 1 or (args.grid is not None and args.grid < 1):
+    if any(n is not None and n < 1 for n in
+           (args.functions, args.repeat, args.queries, args.grid, args.packages)):
         parser.error("counts must be positive")
     binaries = [path.resolve(strict=True) for path in args.binaries]
     with tempfile.TemporaryDirectory(dir="target") as directory:
-        if args.grid:
+        if args.packages:
+            cases = [("packages", packages(Path(directory).resolve(), args.packages))]
+        elif args.grid:
             path = Path(directory).resolve() / "grid.gcsls"
             rows = ", ".join(f'{{ kind = "k{i % 16}"\na = {i // 16} }}' for i in range(args.grid))
             path.write_text(f"let xs = [{rows}]\nlet i: Int = 0\nxs[i].a")
@@ -168,7 +216,8 @@ async def main():
                 for binary in (binaries if i % 2 == 0 else reversed(binaries)):
                     elapsed[binary].append(await run(binary, path, method, args))
             first = "didOpen to hover" if method == "grid" else "first"
-            print(method, f"median ms, {first} / repeat" + (" / edit" if method == "hover" else ""))
+            print(method, f"median ms, {first} / repeat" +
+                  (" / edit" if method in ("hover", "packages") else ""))
             for binary, rows in elapsed.items():
                 print(binary, *(round(statistics.median(v), 3) for v in zip(*rows)))
 
