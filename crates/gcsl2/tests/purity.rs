@@ -162,12 +162,19 @@ fn a_primitive_and_its_prelude_method_are_pure() {
         "builtin.gcsls",
         r#"let extern "builtin" fn stringLength(text: String): Int
 let extern "host" fn missing(): Int
+let extern "host" fn fromHost(): List<Int>
 fn count(text: String): Int { text.len() }
 fn countWithoutReadingItems(): Int { [missing()].len() }
-[stringLength, count, countWithoutReadingItems]"#,
+fn converted(): Int { let xs: List<Float> = [missing()]; xs.len() }
+fn convertedHost(): Int { let xs: List<Float> = fromHost(); xs.len() }
+fn contents(): List<Float> { [missing()] }
+[stringLength, count, countWithoutReadingItems, converted, convertedHost, contents]"#,
     );
     assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
-    assert_eq!(flags(&loaded.program.unwrap()), [true, true, true]);
+    assert_eq!(
+        flags(&loaded.program.unwrap()),
+        [true, true, true, true, false, false]
+    );
 }
 
 #[test]

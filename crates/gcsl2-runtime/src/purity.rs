@@ -223,6 +223,14 @@ impl Walk<'_> {
                 }
             }
             NodeKind::Mark(value, _) => self.todo.push(Need::Outer((body, *value))),
+            // Stripping a mark does not demand the payload's contents.
+            // Converting list items also leaves them lazy, even when a
+            // prelude method introduces the conversion through a bound.
+            NodeKind::Coerce(value, plan)
+                if matches!(**plan, Coercion::Plain(None) | Coercion::List(_)) =>
+            {
+                self.todo.push(Need::Outer((body, *value)));
+            }
             _ => self.todo.push(Need::Value((body, node))),
         }
     }
