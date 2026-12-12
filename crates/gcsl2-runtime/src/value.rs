@@ -1075,31 +1075,38 @@ impl List {
         if let Some(whole) = rest.whole.get() {
             return Some(whole.known());
         }
-        // Whether every rest is computed, before copying anything.
-        let mut parts = vec![];
-        let mut next = &rest.cell;
+        let parts = self.finished_parts()?;
+        let whole = rest.whole.get_or_init(|| {
+            let mut items = Vec::with_capacity(parts.iter().map(|part| part.known_len()).sum());
+            for part in parts {
+                items.extend_from_slice(part.known());
+            }
+            List::new(items)
+        });
+        Some(whole.known())
+    }
+
+    /// Choose a partition once, before copying any items. If another
+    /// reader finishes a suffix in the meantime, its cached whole must
+    /// not replace a single part while the remaining parts are copied too.
+    fn finished_parts(&self) -> Option<Vec<&List>> {
+        let mut parts = Vec::new();
+        let mut part = self;
         loop {
-            let Some(Value::List(part)) = next.computed() else {
+            let Some(rest) = &part.0.rest else {
+                parts.push(part);
+                return Some(parts);
+            };
+            if let Some(whole) = rest.whole.get() {
+                parts.push(whole);
+                return Some(parts);
+            }
+            parts.push(part);
+            let Some(Value::List(next)) = rest.cell.computed() else {
                 return None;
             };
-            parts.push(part);
-            match &part.0.rest {
-                None => break,
-                Some(rest) if rest.whole.get().is_some() => break,
-                Some(rest) => next = &rest.cell,
-            }
+            part = next;
         }
-        let mut items = self.known().to_vec();
-        for part in parts {
-            match &part.0.rest {
-                Some(rest) if let Some(whole) = rest.whole.get() => {
-                    items.extend_from_slice(whole.known());
-                }
-                _ => items.extend_from_slice(part.known()),
-            }
-        }
-        let whole = rest.whole.get_or_init(|| List::new(items));
-        Some(whole.known())
     }
 
     /// The base and the positions in it of its known items `from..to`.
@@ -1575,6 +1582,20 @@ mod tests {
             list = List::with_rest(vec![Lazy::done(Value::from(n))], Some(rest));
         }
         list
+    }
+
+    #[test]
+    fn finishing_a_suffix_between_traversal_and_copy_preserves_the_partition() {
+        let list = chain(4);
+        let parts = list.finished_parts().unwrap();
+        assert_eq!(parts.len(), 5);
+        // A second reader publishes its cache after the first traverses.
+        assert_eq!(parts[1].len(), Some(3));
+        assert_eq!(parts.iter().map(|p| p.known().len()).sum::<usize>(), 4);
+        // A later traversal can take the shortcut.
+        assert_eq!(list.finished_parts().unwrap().len(), 2);
+        assert_eq!(list.len(), Some(4));
+        assert_eq!(list.get(3).unwrap().to_string(), "3");
     }
 
     #[test]
