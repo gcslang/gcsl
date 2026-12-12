@@ -406,6 +406,9 @@ struct Cell {
     /// Whether computing it in full can fail, as far as the checker knows:
     /// whether a `try` that made it must compute it before choosing a side.
     fails: bool,
+    /// Set only after all the parts of this container have succeeded.
+    /// A shared value may have exponentially many paths to its parts.
+    complete: AtomicBool,
     /// How many recipes deep its kept recipe is: one more than the deepest
     /// of its inputs', or none if it keeps none. See
     /// [`crate::value_identity`].
@@ -640,6 +643,7 @@ impl Lazy {
             contents: OnceLock::new(),
             context,
             fails,
+            complete: AtomicBool::new(false),
             depth: std::sync::atomic::AtomicU32::new(0),
             #[cfg(debug_assertions)]
             born: {
@@ -836,6 +840,16 @@ impl Lazy {
     /// The value, if it has been computed, read without taking the lock.
     pub(crate) fn computed(&self) -> Option<&Value> {
         self.0.done.get()
+    }
+
+    /// Whether a previous traversal finished this container. A miss is
+    /// harmless. A hit must also publish the completed parts to this run.
+    pub(crate) fn complete(&self) -> bool {
+        self.0.complete.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_complete(&self) {
+        self.0.complete.store(true, Ordering::Release);
     }
 
     pub(crate) fn fingerprint(&self, need: Need) -> Option<Hash> {

@@ -233,11 +233,10 @@ enum Task {
         pending: Pending,
         order: Option<(Weak<Line>, u64)>,
     },
-    /// Compute every field or item of a value, if it is an object or a
-    /// list.
-    CompleteValue(Value),
     /// Compute a lazy value in full.
     CompleteLazy(Lazy),
+    /// Every part of this container was computed successfully.
+    MarkComplete(Lazy),
     /// Prepare a list or object, and its parts to the requested depth.
     Prepare(Lazy, &'static Need),
     /// Prepare the container's parts, leaving the container on the stack.
@@ -266,7 +265,7 @@ enum Task {
     Step(NodeId),
     /// Compute in full the value on the top of the value stack, taking it
     /// off.
-    CompletePopped,
+    CompletePopped(Lazy),
     /// Record the value on the top of the value stack as a lazy value's.
     /// If a failure unwinds past this, the lazy value failed, and the code
     /// at `need`, if one is given, needed it.
@@ -807,6 +806,13 @@ impl Strand {
             };
             taken.push(lazy);
         }
+        // A pending completion also keeps the value being forced or
+        // one of the containers that holds it.
+        for task in self.tasks.drain(..) {
+            if let Task::CompletePopped(lazy) | Task::MarkComplete(lazy) = task {
+                taken.push(lazy);
+            }
+        }
         for env in &mut self.envs {
             taken.extend(env.values.take());
         }
@@ -972,7 +978,9 @@ fn marks(tasks: &[Task]) -> impl DoubleEndedIterator<Item = Mark> + '_ {
         }
         | Task::Resume(_, Some(span), _) => Some(Mark::Step(TraceStep::Value(*span))),
         Task::Return(span) => Some(Mark::Step(TraceStep::Call(*span))),
-        Task::CompleteLazy(lazy) => Some(Mark::Needed(lazy.clone(), Need::Complete, None)),
+        Task::CompleteLazy(lazy) if !lazy.complete() => {
+            Some(Mark::Needed(lazy.clone(), Need::Complete, None))
+        }
         Task::Look(lazy, need, _) => Some(Mark::Needed(lazy.clone(), Need::Look, *need)),
         Task::Prepare(lazy, parts) => Some(Mark::Needed(lazy.clone(), Need::Parts(parts), None)),
         Task::EndEntry(entry) => Some(Mark::Awaits(Awaiter::Entry(entry.clone()))),
@@ -1867,27 +1875,20 @@ impl<'p> Machine<'p> {
             }
             Task::Complete => {
                 let value = self.values.last().expect("a value was computed");
-                self.tasks.push(Task::CompleteValue(value.clone()));
-            }
-            Task::CompleteValue(value) => {
-                if self.graph.identities.prepared(&value, Need::Complete) {
-                    return Ok(());
-                }
-                // A list's rest is a part, computed in full after its
-                // known items.
-                let (parts, rest) = match value.plain_ref() {
-                    Value::Object(object) => (object.fields(), None),
-                    Value::List(list) => (list.known(), list.rest()),
-                    _ => (&[][..], None),
-                };
-                self.tasks.extend(rest.cloned().map(Task::CompleteLazy));
-                self.tasks
-                    .extend(parts.iter().rev().cloned().map(Task::CompleteLazy));
+                Self::complete_parts(self.graph, &mut self.tasks, value, None);
             }
             Task::CompleteLazy(lazy) => {
-                self.tasks.push(Task::CompletePopped);
-                self.force(&lazy);
+                if lazy.complete() {
+                    return Ok(());
+                }
+                if let Some(value) = lazy.computed() {
+                    Self::complete_parts(self.graph, &mut self.tasks, value, Some(&lazy));
+                } else {
+                    self.tasks.push(Task::CompletePopped(lazy.clone()));
+                    self.force(&lazy);
+                }
             }
+            Task::MarkComplete(lazy) => lazy.mark_complete(),
             Task::Prepare(lazy, parts) => {
                 self.tasks.push(Task::Discard);
                 self.tasks.push(Task::PrepareParts(parts));
@@ -1940,9 +1941,9 @@ impl<'p> Machine<'p> {
             }
             Task::Rest(work) => self.rest_step(work),
             Task::EqualLengths(work) => self.equal_lengths(work),
-            Task::CompletePopped => {
+            Task::CompletePopped(lazy) => {
                 let value = self.pop();
-                self.tasks.push(Task::CompleteValue(value));
+                Self::complete_parts(self.graph, &mut self.tasks, &value, Some(&lazy));
             }
             Task::Restore(context) => self.context = context,
             Task::TryEnd(frame) => self.end_try(frame),
@@ -1977,6 +1978,25 @@ impl<'p> Machine<'p> {
             Task::Rethrow(..) => unreachable!("handled by `run`"),
         }
         Ok(())
+    }
+
+    /// Complete each part in order, including a list's rest after its
+    /// known items. Only a successful traversal reaches the last task.
+    /// An error unwinds past it, and a suspension keeps it pending.
+    fn complete_parts(graph: &Graph, tasks: &mut Vec<Task>, value: &Value, owner: Option<&Lazy>) {
+        let (parts, rest) = match value.plain_ref() {
+            Value::Object(object) => (object.fields(), None),
+            Value::List(list) => (list.known(), list.rest()),
+            _ => return,
+        };
+        if graph.identities.prepared(value, Need::Complete) {
+            return;
+        }
+        if let Some(owner) = owner {
+            tasks.push(Task::MarkComplete(owner.clone()));
+        }
+        tasks.extend(rest.cloned().map(Task::CompleteLazy));
+        tasks.extend(parts.iter().rev().cloned().map(Task::CompleteLazy));
     }
 
     /// Settles `lazy`, a part of the result of the `try` running in
@@ -5476,6 +5496,28 @@ fn compare(op: CmpOp, kind: CmpKind, left: &Value, right: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completing_shared_children_takes_linear_work() {
+        let mut builder = crate::ir::ProgramBuilder::new();
+        let root = crate::operation::tests::int(&mut builder, 1);
+        let graph = Graph::new(Arc::new(builder.finish(root)));
+        let mut machine = Machine::new(&graph, false);
+        let mut value = Lazy::done(Value::None);
+        const DEPTH: usize = 64;
+        for _ in 0..DEPTH {
+            value = Lazy::done(Value::List(List::new([value.clone(), value])));
+        }
+        machine.tasks.clear();
+        machine.tasks.push(Task::CompleteLazy(value.clone()));
+        let mut steps = 0;
+        while let Some(task) = machine.tasks.pop() {
+            steps += 1;
+            assert!(steps <= DEPTH * 6, "visited a shared subtree repeatedly");
+            machine.step(task).unwrap();
+        }
+        assert!(value.complete());
+    }
 
     #[test]
     fn a_task_is_no_larger_than_before_several_strands() {
