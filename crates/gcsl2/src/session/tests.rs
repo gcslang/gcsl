@@ -910,6 +910,39 @@ fn shared_root_functions_are_checked_with_edited_packages() {
 }
 
 #[test]
+fn a_session_opened_on_an_error_recovers_statement_reuse() {
+    let top = Path::new("/proj");
+    let path = Path::new("/proj/a/lib.gcsl");
+    let host = MemoryHost::new()
+        .with_file("/proj/mod.gcsl", "fn f(v: Int): Int { v }")
+        .with_file(path, "x = f(\"bad\")")
+        .with_file("/proj/b/lib.gcsl", "y = f(2)")
+        .with_file("/proj/c/lib.gcsl", "z = f(3)");
+    let mut session = Session::new(Arc::new(host), &Options::new());
+    assert!(
+        !session
+            .analyze_module(&Sequential, top)
+            .unwrap()
+            .diagnostics
+            .is_empty()
+    );
+    session.computations();
+    // Keep independent bodies during the repair, then allow one clean
+    // check to establish the statement facts the first analysis lacked.
+    for n in 4..=7 {
+        session.set_text(path, format!("x = f({n})"));
+        let actual = session.analyze_module(&Sequential, top).unwrap();
+        assert!(actual.diagnostics.is_empty());
+        let counts = session.computations();
+        if n == 4 {
+            assert_eq!(counts.get("ReusedDefinition"), Some(&1));
+        } else if n >= 6 {
+            assert_eq!(counts.get("ReusedUnitStatements"), Some(&2));
+        }
+    }
+}
+
+#[test]
 fn editing_every_statement_group_starts_a_new_baseline() {
     let top = Path::new("/proj");
     let a = Path::new("/proj/a/main.gcsl");

@@ -72,7 +72,14 @@ pub struct Session {
     last_analysis: Option<Snapshot>,
     /// The most recent full module analysis. Reused bodies and their
     /// type owners always come from this one basis, never a chain.
-    baseline: Option<Arc<gcsl2_check::Baseline>>,
+    baseline: Option<ModuleBaseline>,
+}
+
+struct ModuleBaseline {
+    snapshot: Arc<gcsl2_check::Baseline>,
+    /// A check with diagnostics can still supply definition answers,
+    /// but cannot supply reusable statement facts.
+    had_diagnostics: bool,
 }
 
 struct Snapshot {
@@ -606,7 +613,11 @@ impl Session {
                 front,
                 jobs,
                 checked::Loaded {
-                    baseline: if analyze { self.baseline.take() } else { None },
+                    baseline: if analyze {
+                        self.baseline.as_ref().map(|saved| saved.snapshot.clone())
+                    } else {
+                        None
+                    },
                     modules: loaded.modules,
                     prelude: (prelude_file, prelude),
                     analyze,
@@ -621,7 +632,22 @@ impl Session {
             };
             let (found, learned) = if analyze && self.overlay.recording {
                 let result = declared.analyze_session(&loaded.units, &request, &answers);
-                self.baseline = Some(result.baseline);
+                let had_diagnostics = !result.diagnostics.is_empty();
+                if let Some(saved) = &self.baseline
+                    && Arc::ptr_eq(&saved.snapshot, &result.baseline)
+                {
+                    // Once a broken baseline is repaired, the next edit
+                    // can establish a clean one. A temporary error while
+                    // editing a clean baseline leaves it usable.
+                    if saved.had_diagnostics && !had_diagnostics {
+                        self.baseline = None;
+                    }
+                } else {
+                    self.baseline = Some(ModuleBaseline {
+                        snapshot: result.baseline,
+                        had_diagnostics,
+                    });
+                }
                 #[cfg(any(test, feature = "count-computations"))]
                 if result.reused_units != 0 {
                     *front
