@@ -1343,6 +1343,34 @@ fn an_ordinary_impl_wins_over_a_default_one() {
 }
 
 #[test]
+fn recursive_impl_receivers_and_inputs_still_compare_their_other_fields() {
+    let declarations = "type A = { next: A?; tag: Int }
+type B = { next: B?; tag: String }";
+    let receivers = "type D = trait { fn d(): Int }
+impl D for A { fn d(): Int { 1 } }
+impl D for B { fn d(): Int { 2 } }";
+    let calls = r#"[{ tag = 5; next = none }.d(), { tag = "test"; next = none }.d()]"#;
+    let source = format!("{declarations}\n{receivers}\n{calls}");
+    assert_eq!(value(&source), "[1, 2]");
+    assert_eq!(value(&source.replace("impl D", "default impl D")), "[1, 2]");
+    let required = declarations.replace('?', "");
+    assert_eq!(value(&format!("{required}\n{receivers}\n1")), "1");
+    let overlap = declarations.replace("tag: String", "other: String");
+    let error = failure(&format!("{overlap}\n{receivers}\n1"));
+    assert!(
+        error.contains("apply to some of the same values"),
+        "{error}"
+    );
+
+    let inputs = r#"type Sink<Item> = trait { fn put(item: Item): Int }
+type Box = distinct Int
+impl Sink<A> for Box { fn put(_item: A): Int { 1 } }
+impl Sink<B> for Box { fn put(_item: B): Int { 2 } }
+[Box{ 0 }.put({ tag = 3; next = none }), Box{ 1 }.put({ tag = "ok"; next = none })]"#;
+    assert_eq!(value(&format!("{declarations}\n{inputs}")), "[1, 2]");
+}
+
+#[test]
 fn two_default_impls_can_overlap_where_an_ordinary_one_covers_them() {
     values(&[
         (

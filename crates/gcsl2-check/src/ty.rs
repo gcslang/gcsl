@@ -2143,11 +2143,11 @@ impl AliasPair {
     }
 }
 
-/// During one equality check we may assume an enclosing pair can be
-/// equal to stop recursion. Only a positive answer reached without
-/// relying on such an assumption can be reused on another path.
-#[derive(Default)]
-struct Equality {
+/// Comparing types for a possible equality or overlapping `impl`s
+/// follows the same aliases and fields. The questions differ at the
+/// leaves: an integer can equal a float but takes different methods.
+pub(crate) struct Overlap {
+    members: fn(&Ty, &Ty, &mut Self) -> bool,
     active: Vec<(Ty, Ty)>,
     // A lookup can construct a temporary field type. Retain both inputs
     // so that their addresses cannot be recycled during the comparison.
@@ -2155,11 +2155,46 @@ struct Equality {
     cutoffs: usize,
 }
 
-impl Equality {
-    fn fields(&mut self, left: &Ty, right: &Ty) -> bool {
+impl Overlap {
+    pub(crate) fn new(members: fn(&Ty, &Ty, &mut Self) -> bool) -> Self {
+        Self {
+            members,
+            active: Vec::new(),
+            complete: None,
+            cutoffs: 0,
+        }
+    }
+
+    /// A parameter can recur through a field of its bound, just as
+    /// an alias can through a field of its payload. Assume a repeated
+    /// pair can overlap so the other fields can still rule it out.
+    pub(crate) fn check(&mut self, left: &Ty, right: &Ty) -> bool {
+        let unfolds = |ty: &Ty| matches!(ty, Ty::Named(_) | Ty::Union(_) | Ty::Var(_));
+        let tracked = unfolds(left) || unfolds(right);
+        if tracked {
+            let pair = (left.clone(), right.clone());
+            if self.active.contains(&pair) {
+                self.cutoffs += 1;
+                return true;
+            }
+            self.active.push(pair);
+        }
+        let (mine, theirs) = (left.test_members(), right.test_members());
+        let may = mine
+            .iter()
+            .any(|a| theirs.iter().any(|b| (self.members)(a, b, self)));
+        if tracked {
+            self.active.pop();
+        }
+        may
+    }
+
+    /// Only a positive answer reached without relying on an assumption
+    /// can be reused on another path.
+    pub(crate) fn fields(&mut self, left: &Ty, right: &Ty) -> bool {
         let Some(pair) = SharedType::for_comparison(left).zip(SharedType::for_comparison(right))
         else {
-            return left.may_equal_in(right, self);
+            return self.check(left, right);
         };
         if self
             .complete
@@ -2169,7 +2204,7 @@ impl Equality {
             return true;
         }
         let before = self.cutoffs;
-        let may = left.may_equal_in(right, self);
+        let may = self.check(left, right);
         if may && self.cutoffs == before {
             self.complete
                 .get_or_insert_default()
@@ -2983,34 +3018,7 @@ impl Ty {
     /// Whether some value is of both types, as far as `==` is concerned:
     /// literal types are widened, and an `Int` can equal a `Float`.
     pub fn may_equal(&self, other: &Ty) -> bool {
-        self.may_equal_in(other, &mut Equality::default())
-    }
-
-    /// [`Ty::may_equal`], with the pairs being worked out that enclose
-    /// this one in `assumed`. An alias that refers to itself is unfolded
-    /// without end, so a pair that may hold one is taken to hold while it
-    /// is being worked out, and the comparison stops where it comes round.
-    fn may_equal_in(&self, other: &Ty, assumed: &mut Equality) -> bool {
-        // A parameter can recur through a field of its bound, just
-        // as a named type can recur through a field of its payload.
-        let unfolds = |ty: &Ty| matches!(ty, Ty::Named(_) | Ty::Union(_) | Ty::Var(_));
-        let tracked = unfolds(self) || unfolds(other);
-        if tracked {
-            let pair = (self.clone(), other.clone());
-            if assumed.active.contains(&pair) {
-                assumed.cutoffs += 1;
-                return true;
-            }
-            assumed.active.push(pair);
-        }
-        let (mine, theirs) = (self.test_members(), other.test_members());
-        let may = mine
-            .iter()
-            .any(|a| theirs.iter().any(|b| members_may_equal(a, b, assumed)));
-        if tracked {
-            assumed.active.pop();
-        }
-        may
+        Overlap::new(members_may_equal).check(self, other)
     }
 
     /// The kind of number every value of this type is, if they are all
@@ -3594,11 +3602,11 @@ fn spread_origins(base: &ObjectTy, given: &ObjectTy) -> Option<Origins> {
 /// as far as `==` is concerned: literal types are widened, and an `Int`
 /// can equal a `Float`. A distinct type's values are marked, so they are
 /// never equal to a plain literal: `Version{ "1" } == "1"` cannot hold.
-fn members_may_equal(a: &Ty, b: &Ty, assumed: &mut Equality) -> bool {
+fn members_may_equal(a: &Ty, b: &Ty, assumed: &mut Overlap) -> bool {
     let nominal = |ty: &Ty| matches!(ty, Ty::Named(named) if !named.def.is_alias());
     match (a, b) {
-        (Ty::Var(var), _) => var.bound().may_equal_in(b, assumed),
-        (_, Ty::Var(var)) => a.may_equal_in(&var.bound(), assumed),
+        (Ty::Var(var), _) => assumed.check(&var.bound(), b),
+        (_, Ty::Var(var)) => assumed.check(a, &var.bound()),
         // Any two types can be equal.
         (Ty::Type(_) | Ty::Exact(_), Ty::Type(_) | Ty::Exact(_)) => true,
         // Two objects can be equal unless a field both have cannot.
@@ -3615,7 +3623,7 @@ fn members_may_equal(a: &Ty, b: &Ty, assumed: &mut Equality) -> bool {
             if (mine.def.is_implicit() || theirs.def.is_implicit())
                 && same_member(&mine.def, &theirs.def) =>
         {
-            mine.payload().may_equal_in(theirs.payload(), assumed)
+            assumed.check(mine.payload(), theirs.payload())
         }
         _ if nominal(a) || nominal(b) => a.fits(b) || b.fits(a),
         _ => {
@@ -4124,11 +4132,11 @@ mod tests {
             }
             ty
         }
-        let mut equality = Equality::default();
+        let mut equality = Overlap::new(members_may_equal);
         let left = tree(Ty::Int);
-        assert!(left.may_equal_in(&tree(Ty::Float), &mut equality));
+        assert!(equality.check(&left, &tree(Ty::Float)));
         assert_eq!(equality.complete.as_ref().unwrap().len(), 23);
-        assert!(!left.may_equal_in(&tree(Ty::String), &mut equality));
+        assert!(!equality.check(&left, &tree(Ty::String)));
     }
 
     #[test]
@@ -4151,8 +4159,8 @@ mod tests {
             ty
         };
         let left = tree(0, Ty::Int);
-        let mut equality = Equality::default();
-        assert!(left.may_equal_in(&tree(12, Ty::Float), &mut equality));
+        let mut equality = Overlap::new(members_may_equal);
+        assert!(equality.check(&left, &tree(12, Ty::Float)));
         assert_eq!(equality.complete.unwrap().len(), 12);
         assert!(!left.may_equal(&tree(12, Ty::String)));
 
@@ -4162,8 +4170,8 @@ mod tests {
         let wrapper = declaration(25);
         wrapper.set_target(object(&[("tree", alias(&recursive))]));
         let ty = object(&[("root", alias(&wrapper))]);
-        let mut equality = Equality::default();
-        assert!(ty.may_equal_in(&ty, &mut equality));
+        let mut equality = Overlap::new(members_may_equal);
+        assert!(equality.check(&ty, &ty));
         assert_eq!(equality.cutoffs, 1);
         assert!(equality.complete.is_none());
         recursive.clear();

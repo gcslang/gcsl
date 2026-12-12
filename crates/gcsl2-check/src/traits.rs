@@ -75,8 +75,8 @@ use crate::named::{TypeBinding, shown_name};
 use crate::object::{Method, Receiver, Unfit};
 use crate::test::Test;
 use crate::ty::{
-    DeclId, DefKind, FnTy, Head, Literal, NamedTy, ParamTy, Role, TraitShape, TypeDef, TypeVar,
-    Variance,
+    DeclId, DefKind, FnTy, Head, Literal, NamedTy, Overlap, ParamTy, Role, TraitShape, TypeDef,
+    TypeVar, Variance,
 };
 use crate::{Checker, SlotAt, Ty, Typed};
 
@@ -5861,28 +5861,25 @@ fn nominal(ty: &Ty) -> bool {
 /// object types share values unless a field both list cannot be of both
 /// its types; two list types share the empty list.
 pub(crate) fn may_overlap(a: &Ty, b: &Ty) -> bool {
-    let (a_members, b_members) = (a.test_members(), b.test_members());
-    a_members
-        .iter()
-        .any(|a| b_members.iter().any(|b| members_overlap(a, b)))
+    Overlap::new(members_overlap).check(a, b)
 }
 
-fn members_overlap(a: &Ty, b: &Ty) -> bool {
+fn members_overlap(a: &Ty, b: &Ty, assumed: &mut Overlap) -> bool {
     if a.fits(b) || b.fits(a) {
         return true;
     }
     match (a, b) {
-        (Ty::Var(var), other) | (other, Ty::Var(var)) => may_overlap(&var.bound(), other),
+        (Ty::Var(var), other) | (other, Ty::Var(var)) => assumed.check(&var.bound(), other),
         // A marked value shares values only with a type it fits, or that
         // fits it.
         (Ty::Named(named), _) | (_, Ty::Named(named)) if !named.def.is_alias() => false,
-        (Ty::Object(a), Ty::Object(b)) => a
-            .fields()
-            .iter()
-            .all(|(name, a_ty)| b.lookup(name).is_none_or(|b_ty| may_overlap(a_ty, &b_ty))),
+        (Ty::Object(a), Ty::Object(b)) => a.fields().iter().all(|(name, a_ty)| {
+            b.lookup(name)
+                .is_none_or(|b_ty| assumed.fields(a_ty, &b_ty))
+        }),
         (Ty::List(_) | Ty::Tuple(_), Ty::List(_) | Ty::Tuple(_)) => match (a, b) {
             (Ty::Tuple(a), Ty::Tuple(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| may_overlap(a, b))
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| assumed.fields(a, b))
             }
             _ => true,
         },
