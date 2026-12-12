@@ -307,6 +307,96 @@ fn unordered_keys_include_held_definitions_without_requiring_their_values() {
 }
 
 #[test]
+fn shared_argument_keys_keep_marks_and_the_requested_depth_across_threads() {
+    let text = "type Deps = distinct List<Int>
+        extern fn inspectArg(arg: Any): Int
+        extern fn buildArg(arg: Any): Int
+        let rest = (0..128).toList()
+        let a = [1 + 2, ...rest]
+        let b = [0 + 3, ...rest]
+        let tagged = Deps{ a }
+        [inspectArg(a), inspectArg(b), buildArg(a), buildArg(b), buildArg(tagged),
+         inspectArg(a), inspectArg(b), buildArg(a), buildArg(b), buildArg(tagged)]";
+    let mut bindings = Bindings::new();
+    let shallow = Arc::new(AtomicUsize::new(0));
+    let deep = Arc::new(AtomicUsize::new(0));
+    for (op, depth, calls) in [
+        ("identity:inspectArg", Need::Look, shallow.clone()),
+        ("identity:buildArg", Need::Complete, deep.clone()),
+    ] {
+        bindings.operation(
+            op,
+            Count {
+                need: [depth],
+                calls,
+            },
+        );
+    }
+    let program = load_values(text, bindings);
+    let root = request(&program, Want::Look(program.root()));
+    let View::List(items) = root.view().unwrap() else {
+        panic!("a list")
+    };
+    for group in items.chunks(5) {
+        let start = std::sync::Barrier::new(group.len());
+        std::thread::scope(|scope| {
+            for item in group {
+                scope.spawn(|| {
+                    start.wait();
+                    request(&program, Want::Look(item.clone()));
+                });
+            }
+        });
+        // A shallow request distinguishes the recipes for 3. In full
+        // a and b are the same, but the mark still distinguishes tagged.
+        assert_eq!(shallow.load(Ordering::Relaxed), 2);
+        assert_eq!(deep.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[test]
+fn shallow_shared_arguments_do_not_hide_failures_from_complete_requests() {
+    let text = "extern fn inspectArg(arg: Any): Int
+        extern fn buildArg(arg: Any): Int
+        let deps = for i in 0..128 { [1 // (127 - i)] }
+        [inspectArg(deps), inspectArg(deps), buildArg(deps)]";
+    for need in [Need::Look, Need::Parts(&Need::Look)] {
+        for warmed in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut bindings = Bindings::new();
+            for (op, depth) in [
+                ("identity:inspectArg", need),
+                ("identity:buildArg", Need::Complete),
+            ] {
+                bindings.operation(
+                    op,
+                    Count {
+                        need: [depth],
+                        calls: calls.clone(),
+                    },
+                );
+            }
+            let program = load_values(text, bindings);
+            let root = request(&program, Want::Look(program.root()));
+            let View::List(items) = root.view().unwrap() else {
+                panic!("a list")
+            };
+            if warmed {
+                for item in &items[..2] {
+                    request(&program, Want::Look(item.clone()));
+                }
+            }
+            let Stop::Finished(Err(failure)) = program.request(Want::Look(items[2].clone())).run()
+            else {
+                panic!("a complete request must reach the failing dependency")
+            };
+            assert!(failure.diagnostic.message.contains("zero"));
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(warmed));
+        }
+    }
+}
+
+#[test]
 fn unordered_sharing_uses_the_binding_depth_even_after_deeper_evaluation() {
     let text = "extern fn inspectArg(arg: Any): Int\n\
         let a = [1 + 2]\nlet b = [0 + 3]\nlet c = [1 + 2]\n\

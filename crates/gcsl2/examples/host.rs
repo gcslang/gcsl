@@ -1,22 +1,23 @@
-//! Measures the public embedding API on wide objects and many pending
-//! operations. Run with an optimized build, e.g.
+//! Measures the public embedding API on wide objects, calls sharing a
+//! dependency list and many pending operations. Run with an optimized build, e.g.
 //!
 //! ```text
 //! cargo run --release -p gcsl2 --example host -- 8000 1600 3
 //! ```
 //!
-//! Arguments are the number of fields, pending calls and repetitions.
+//! Arguments are the number of fields/dependencies, calls and repetitions.
 //! Each row is one sample. Loading, source generation and verification
 //! of the computed values are outside the measured sections.
 
 use std::fmt::Write;
 use std::hint::black_box;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gcsl2::{
-    Answer, Bindings, Key, Load, MemoryHost, OperationCall, Options, Program, Sequential, Stop,
-    Value, View, Want,
+    Answer, Bindings, Key, Load, MemoryHost, Need, Operation, OperationCall, Options, Program,
+    Sequential, Stop, Value, View, Want,
 };
 
 fn main() {
@@ -34,6 +35,7 @@ fn main() {
     );
     objects(fields, repeat);
     for _ in 0..repeat {
+        shared_arguments(fields, calls);
         pending(calls, 1);
         pending(calls, calls);
     }
@@ -93,6 +95,53 @@ fn objects(count: usize, repeat: usize) {
         }
         println!("fields={count} build={built:?} read={read:?} view={viewed:?}");
     }
+}
+
+struct Compile(Arc<AtomicUsize>);
+
+impl Operation for Compile {
+    fn needs(&self) -> &[Need] {
+        &[Need::Complete, Need::Complete]
+    }
+
+    fn call(&self, call: &OperationCall<'_>) -> Answer {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        for arg in call.args() {
+            black_box(arg.identity());
+            black_box(arg.contents_identity().expect("a complete argument"));
+        }
+        Answer::Value(Value::from(true))
+    }
+}
+
+fn shared_arguments(deps: usize, count: usize) {
+    let mut bindings = Bindings::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    bindings.operation("bench:compile", Compile(calls.clone()));
+    let p = program(
+        bindings,
+        &format!(
+            r#"extern fn compile(id: Int, deps: List<String>): Bool
+               let common = for d in 0..{deps} {{ "pkg-{{d}}" }}
+               for i in 0..{count} {{ compile(i, common) }}"#
+        ),
+    );
+    let start = Instant::now();
+    let Stop::Finished(Ok(root)) = p.request(Want::Complete(p.root())).run() else {
+        panic!("the build must finish")
+    };
+    let elapsed = start.elapsed();
+    assert_eq!(calls.load(Ordering::Relaxed), count);
+    let Some(View::List(items)) = root.view() else {
+        panic!("expected build results")
+    };
+    assert_eq!(items.len(), count);
+    assert!(
+        items
+            .iter()
+            .all(|item| matches!(item.view(), Some(View::Bool(true))))
+    );
+    println!("deps={deps} calls={count} shared={elapsed:?}");
 }
 
 fn pending(count: usize, batch: usize) {

@@ -11,6 +11,7 @@ use crate::ir::{BodyId, FragmentId};
 use crate::key::Key;
 use crate::lazy::{Lazy, dismantle};
 
+pub(crate) mod contents;
 mod joined;
 mod list_index;
 

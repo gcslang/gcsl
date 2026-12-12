@@ -61,6 +61,7 @@ type Bodies = Box<[OnceLock<Box<[OnceLock<Hash>]>>]>;
 pub(crate) struct ValueIdentities {
     program: Arc<Program>,
     code: Mutex<CodeIdentities>,
+    shared: crate::value::contents::Shared,
     /// For each fragment, once one of its slots has been needed, its
     /// bodies' recipes' identities.
     recipes: Box<[OnceLock<Bodies>]>,
@@ -173,6 +174,7 @@ impl ValueIdentities {
         let token = token.finish();
         Self {
             code: Mutex::new(CodeIdentities::for_values(program.clone(), token)),
+            shared: crate::value::contents::Shared::default(),
             recipes: (0..program.fragment_count())
                 .map(|_| OnceLock::new())
                 .collect(),
@@ -382,8 +384,23 @@ impl ValueIdentities {
     pub(crate) fn of(&self, value: &Lazy, need: Need) -> Option<Hash> {
         Some(match self.source(value, need)? {
             Source::Known(hash) => hash,
-            Source::Read(recipe) => value.keep_fingerprint(need, self.walk(recipe)),
+            Source::Read(recipe) => self.keep(value, need, self.walk(recipe)),
         })
+    }
+
+    /// Whether we have already fingerprinted this whole container at the
+    /// requested depth. A miss says nothing about its state.
+    pub(crate) fn prepared(&self, value: &Value, need: Need) -> bool {
+        self.shared.get(value, need).is_some()
+    }
+
+    fn keep(&self, value: &Lazy, need: Need, hash: Hash) -> Hash {
+        let hash = value.keep_fingerprint(need, hash);
+        if need != Need::Lazy {
+            let computed = value.computed().expect("contents were read");
+            self.shared.keep(computed, need, hash);
+        }
+        hash
     }
 
     pub(crate) fn callable(&self, function: &Function) -> Hash {
@@ -410,7 +427,7 @@ impl ValueIdentities {
             } else {
                 let mut hash = current.hash.finish();
                 if let Some((value, need)) = current.cache {
-                    hash = value.keep_fingerprint(need, hash);
+                    hash = self.keep(&value, need, hash);
                 }
                 let Some(parent) = stack.pop() else {
                     return hash;
@@ -449,6 +466,9 @@ impl ValueIdentities {
             return Some(Source::Known(hash));
         }
         let computed = value.computed()?;
+        if let Some(hash) = self.shared.get(computed, need) {
+            return Some(Source::Known(hash));
+        }
         // A list's own value includes its length: until its end has been
         // reached, it is not computed as far as this need asks.
         if let Value::List(list) = computed.plain_ref()

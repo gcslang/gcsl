@@ -1879,6 +1879,9 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::CompleteValue(value.clone()));
             }
             Task::CompleteValue(value) => {
+                if self.graph.identities.prepared(&value, Need::Complete) {
+                    return Ok(());
+                }
                 // A list's rest is a part, computed in full after its
                 // known items.
                 let (parts, rest) = match value.plain_ref() {
@@ -1900,14 +1903,13 @@ impl<'p> Machine<'p> {
                 self.force(&lazy);
             }
             Task::PrepareParts(need) => {
-                let value = self
-                    .values
-                    .last()
-                    .expect("the container was computed")
-                    .plain_ref();
+                let value = self.values.last().expect("the container was computed");
+                if self.graph.identities.prepared(value, Need::Parts(need)) {
+                    return Ok(());
+                }
                 // A list's rest is the same container, continued, so it is
                 // prepared as the list is.
-                let (parts, rest) = match value {
+                let (parts, rest) = match value.plain_ref() {
                     Value::List(list) => (list.known(), list.rest()),
                     Value::Object(object) => (object.fields(), None),
                     _ => (&[][..], None),
