@@ -715,13 +715,19 @@ fn spreading_an_iterator_pulls_its_items_as_they_are_needed() {
 }
 
 #[test]
-fn a_lambda_that_changes_bindings_cannot_be_given_to_filter_or_map() {
+fn only_an_ordered_map_or_filter_can_run_a_lambda_that_changes_bindings() {
     let shown = failure(
         "let mut seen = 0\nlet big = [1, 2, 3].filter(x => { seen += 1; x > 2 })\n[big.first(), seen]",
     );
     assert!(shown.contains("cannot be given to `filter`"), "{shown}");
-    let shown = failure("let big = [1, 2, 3].map(x => print(x))\nbig");
-    assert!(shown.contains("an unordered callable is wanted"), "{shown}");
+    let shown = failure(
+        "let mut seen = 0\nlet big = [1, 2, 3].map(x => { seen += 1; x })\n[big.first(), seen]",
+    );
+    assert!(shown.contains("cannot be given to `map`"), "{shown}");
+    assert_eq!(
+        value("let big = [1, 2, 3].map(x => print(x))\nbig"),
+        "[{}, {}, {}]"
+    );
 }
 
 #[test]
