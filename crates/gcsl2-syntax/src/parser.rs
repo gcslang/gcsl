@@ -190,6 +190,7 @@ pub(crate) fn parse(file: FileId, text: &str, tokens: &[Token]) -> crate::Parse 
         dot_left: None,
         properties: None,
         has_properties: false,
+        imports: 0,
     };
     parser.check_backslashes();
     parser.root();
@@ -198,6 +199,7 @@ pub(crate) fn parse(file: FileId, text: &str, tokens: &[Token]) -> crate::Parse 
         diagnostics: parser.diagnostics,
         too_deep: parser.too_deep,
         has_properties: parser.has_properties,
+        import_limit: parser.imports,
     }
 }
 
@@ -303,6 +305,7 @@ struct Parser<'t> {
     /// are its first children. See [`Parser::start_declaration`].
     properties: Option<rowan::Checkpoint>,
     has_properties: bool,
+    imports: u32,
 }
 
 /// What [`Parser::read_type_args`] found: for each `<` it passed, whether
@@ -2525,6 +2528,7 @@ impl Parser<'_> {
     /// these with `export`. Returns its depth.
     fn import(&mut self) -> u32 {
         use SyntaxKind as K;
+        self.imports += 1;
         self.start(K::Import);
         let keyword = self.current_range();
         self.bump();

@@ -763,46 +763,52 @@ impl<'a> Loader<'a> {
             if self.unwalked.contains(&file.file) {
                 continue;
             }
-            let imports: Vec<Import> = file
-                .parse
-                .syntax()
-                .descendants()
-                .inspect(|node| {
-                    // The names it reads, and the methods it can use or
-                    // declares, for which of the prelude's files the
-                    // program can use.
-                    match node.kind() {
-                        SyntaxKind::NameRef => {
-                            if let Some(token) = node.first_token().filter(|t| t.kind().is_name())
-                                && let Ok(name) = name::text(token.kind(), token.text())
-                            {
-                                if is_field_name(node) {
-                                    if !methods.contains(name) {
-                                        methods.insert(Arc::from(name));
+            let imports: Vec<Import> = if self.whole_prelude {
+                // Editor analyses load every prelude file. Only imports
+                // matter here, so avoid walking every body on every edit.
+                file.parse.imports().collect()
+            } else {
+                file.parse
+                    .syntax()
+                    .descendants()
+                    .inspect(|node| {
+                        // The names it reads, and the methods it can use or
+                        // declares, for which of the prelude's files the
+                        // program can use.
+                        match node.kind() {
+                            SyntaxKind::NameRef => {
+                                if let Some(token) =
+                                    node.first_token().filter(|t| t.kind().is_name())
+                                    && let Ok(name) = name::text(token.kind(), token.text())
+                                {
+                                    if is_field_name(node) {
+                                        if !methods.contains(name) {
+                                            methods.insert(Arc::from(name));
+                                        }
+                                    } else if library.contains(name) && !reads.contains(name) {
+                                        reads.insert(Arc::from(name));
                                     }
-                                } else if library.contains(name) && !reads.contains(name) {
-                                    reads.insert(Arc::from(name));
                                 }
                             }
-                        }
-                        // Over all the program's definitions, not only its
-                        // `impl`s' and traits' members: a name declared
-                        // in a body costs a load, never a different answer.
-                        SyntaxKind::FnDef | SyntaxKind::KindedDef | SyntaxKind::StaticValue => {
-                            if let Some(name) = node
-                                .children()
-                                .find_map(Name::cast)
-                                .and_then(|name| name.text())
-                                && !methods.contains(&*name)
-                            {
-                                methods.insert(Arc::from(name));
+                            // Over all the program's definitions, not only its
+                            // `impl`s' and traits' members: a name declared
+                            // in a body costs a load, never a different answer.
+                            SyntaxKind::FnDef | SyntaxKind::KindedDef | SyntaxKind::StaticValue => {
+                                if let Some(name) = node
+                                    .children()
+                                    .find_map(Name::cast)
+                                    .and_then(|name| name.text())
+                                    && !methods.contains(&*name)
+                                {
+                                    methods.insert(Arc::from(name));
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
-                    }
-                })
-                .filter_map(Import::cast)
-                .collect();
+                    })
+                    .filter_map(Import::cast)
+                    .collect()
+            };
             for import in imports {
                 let Some(path) = import.path() else {
                     continue;

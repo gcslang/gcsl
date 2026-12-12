@@ -34,6 +34,8 @@ pub struct Parse {
     diagnostics: Vec<Diagnostic>,
     too_deep: bool,
     has_properties: bool,
+    /// The number of import nodes, or an upper bound for a prepared tree.
+    import_limit: u32,
 }
 
 impl Parse {
@@ -66,6 +68,15 @@ impl Parse {
     /// annotation, including inside a block.
     pub fn has_properties(&self) -> bool {
         self.has_properties
+    }
+
+    /// Imports and re-exports, including those in nested blocks, in
+    /// source order. A freshly parsed file needs no scan past its last import.
+    pub fn imports(&self) -> impl Iterator<Item = ast::Import> {
+        self.syntax()
+            .descendants()
+            .filter_map(ast::Import::cast)
+            .take(self.import_limit as usize)
     }
 
     /// The immutable tree, which can be shared between threads.

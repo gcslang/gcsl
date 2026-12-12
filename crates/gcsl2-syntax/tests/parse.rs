@@ -10,6 +10,14 @@ fn describe(text: &str) -> String {
     let file = sources.add("input", text);
     let parse = parse(file, text);
     let tree = parse.syntax();
+    let place = |import: gcsl2_syntax::ast::Import| import.syntax().text_range();
+    assert!(
+        parse.imports().map(place).eq(tree
+            .descendants()
+            .filter_map(gcsl2_syntax::ast::Import::cast)
+            .map(place)),
+        "the import iterator must include nested and recovered imports in source order"
+    );
     assert_eq!(
         tree.text().to_string(),
         text,

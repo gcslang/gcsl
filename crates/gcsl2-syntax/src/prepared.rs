@@ -126,8 +126,10 @@ pub fn rebuild(text: &str, prepared: &[u8]) -> Parse {
         .collect();
     let mut nodes: Vec<GreenNode> = Vec::with_capacity(node_count);
     let mut has_properties = false;
+    let mut has_imports = false;
     for _ in 0..node_count {
         let kind = kind(next());
+        has_imports |= kind.0 == SyntaxKind::Import as u16;
         has_properties |=
             kind.0 == SyntaxKind::PropertyDecl as u16 || kind.0 == SyntaxKind::PropertyUse as u16;
         let count = next();
@@ -149,6 +151,9 @@ pub fn rebuild(text: &str, prepared: &[u8]) -> Parse {
         diagnostics: Vec::new(),
         too_deep: false,
         has_properties,
+        // A node may occur repeatedly in the tree, so counting distinct
+        // nodes would miss later copies of the same import.
+        import_limit: if has_imports { u32::MAX } else { 0 },
     }
 }
 
@@ -173,6 +178,7 @@ mod tests {
             "",
             "1",
             "property retries(count: Int = 3)",
+            "import lib\nimport lib\nexport item from api\nfn f() { import utils; 1 }",
             "fn f() { #[slow] let value = 1; value }",
             "x = 1\ny = x + 1 # a comment\n",
             "fn f(x: Int): String { \"{x} and {\"inner {x + 1}\"}\" }\nf(1)\nf(1)",
@@ -185,6 +191,13 @@ mod tests {
             let rebuilt = rebuild(text, &prepared);
             assert_eq!(rebuilt.green(), parsed.green(), "{text}");
             assert_eq!(rebuilt.has_properties(), parsed.has_properties(), "{text}");
+            let ranges = |parse: &crate::Parse| {
+                parse
+                    .imports()
+                    .map(|import| import.syntax().text_range())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ranges(&rebuilt), ranges(&parsed), "{text}");
             assert_eq!(rebuilt.syntax().to_string(), text);
             assert!(rebuilt.diagnostics().is_empty());
             assert!(!rebuilt.nested_too_deeply());
