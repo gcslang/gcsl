@@ -1,5 +1,7 @@
 import Path from "path"
-import Handle from "io"
+import Handle, Reader, Writer from "io"
+import "io"
+import Duration, Instant from "time"
 
 # A file or directory names a place. Only an ordered operation accesses it.
 type File = distinct String
@@ -25,6 +27,9 @@ impl File {
     extern fn read() -> String throws Error::NotFound | Error::NotText | Error::Io
     extern fn lines() -> List<String> throws Error::NotFound | Error::NotText | Error::Io
     extern fn size() -> Int throws Error::NotFound | Error::Io
+    fn modified() -> Instant {
+        Instant{ nanoseconds = modifiedNanos(this) }
+    }
     extern fn hash(algorithm: String = "sha256") -> String throws Error::NotFound | Error::Io
     extern fn open(mode: "read" | "write" | "append" = "read") -> Handle throws Error::NotFound | Error::PermissionDenied | Error::Io
     extern fn write(text: String, createParents: Bool = true) -> {} throws Error::PermissionDenied | Error::WrongKind | Error::Io
@@ -74,6 +79,87 @@ impl Dir {
 }
 
 let extern fn currentDirectory(): String
+let extern fn modifiedNanos(file: String) -> Int throws Error::NotFound | Error::Io
 let extern fn homeDirectory(): String
 let extern fn temporaryDirectory(prefix: String) -> String throws Error::Io
 let extern fn transfer(source: String, target: String, directory: Bool, moving: Bool, overwrite: Bool) -> {} throws Error::NotFound | Error::AlreadyExists | Error::Io
+
+type ExecResult = { status: Int; stdout: String; stderr: String; dir: Dir }
+type Error::ExecFailed = { command: List<String>; status: Int; stdout: String; stderr: String }
+type Error::CommandNotFound = { command: List<String> }
+type Error::Timeout = { command: List<String>; after: Duration }
+
+# Run the callbacks here, where they can use the program's ordered
+# operations and propagate any errors to the caller.
+let extern type Child
+let type Event = { status: Int?; stdout: String; stderr: String }
+let extern fn start(
+    dir: String, command: List<String>, env: { [String]: String }, inheritEnv: Bool,
+    input: String?, timeout: Int?, outMode: String, errMode: String,
+) -> Child throws Error::CommandNotFound | Error::Io | Error::InvalidArgument
+let extern fn poll(child: Child) -> Event? throws Error::Io | Error::NotText
+let extern fn cancel(child: Child) -> {}
+
+impl Dir {
+    fn exec(
+        command: List<String>, env: { [String]: String } = {},
+        inheritEnv: Bool = true, stdin: (String | Reader)? = none, check: Bool = true,
+        output: "both" | "show" | "capture" = "both", stdout: Writer? = none,
+        stderr: Writer? = none, timeout: Duration? = none,
+    ) -> ExecResult {
+        let input = if stdin is Reader { stdin.read() } else { stdin }
+        let child = start(this, command, env, inheritEnv, input, timeout?.nanoseconds,
+            if stdout == none { output } else { "show" },
+            if stderr == none { output } else { "show" })
+        while true {
+            let event = poll(child)
+            if event is None {
+                if timeout is Duration { throw Error::Timeout{ command = command; after = timeout } }
+                abort "unexpected timeout"
+            }
+            let status = event.status
+            if status is Int {
+                if check and status != 0 {
+                    throw Error::ExecFailed{
+                        command = command
+                        status = status
+                        stdout = event.stdout
+                        stderr = event.stderr
+                    }
+                }
+                return { status = status; stdout = event.stdout; stderr = event.stderr; dir = this }
+            }
+            try {
+                if event.stdout != "" { (stdout ?? io.stdout).write(event.stdout) }
+                if event.stderr != "" { (stderr ?? io.stderr).write(event.stderr) }
+            } catch e { else => { cancel(child); throw e } }
+        }
+        abort "unexpected end of command"
+    }
+
+    fn shell(
+        script: String, env: { [String]: String } = {},
+        inheritEnv: Bool = true, stdin: (String | Reader)? = none, check: Bool = true,
+        output: "both" | "show" | "capture" = "both", stdout: Writer? = none,
+        stderr: Writer? = none, timeout: Duration? = none,
+    ) -> ExecResult {
+        this.exec(["/bin/sh", "-c", script], env = env, inheritEnv = inheritEnv,
+            stdin = stdin, check = check, output = output,
+            stdout = stdout, stderr = stderr, timeout = timeout)
+    }
+}
+
+impl File {
+    fn run(
+        arguments: List<String> = [], `in`: Dir = Dir.current(), env: { [String]: String } = {},
+        inheritEnv: Bool = true, stdin: (String | Reader)? = none, check: Bool = true,
+        output: "both" | "show" | "capture" = "both", stdout: Writer? = none,
+        stderr: Writer? = none, timeout: Duration? = none,
+    ) -> ExecResult {
+        let name: String = this
+        let program = if name.contains("/") { name } else { "./" + name }
+        `in`.exec([program] + arguments, env = env, inheritEnv = inheritEnv,
+            stdin = stdin, check = check, output = output,
+            stdout = stdout, stderr = stderr, timeout = timeout)
+    }
+}

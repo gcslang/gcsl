@@ -10,6 +10,7 @@ use crate::{
 
 mod environment;
 mod files;
+mod process;
 mod streams;
 use streams::{Stream, Streams};
 
@@ -29,6 +30,7 @@ pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "env" => Some(("env", include_str!("standard/env.gcsl"))),
         "fs" => Some(("fs", include_str!("standard/fs.gcsl"))),
+        "process" => Some(("process", include_str!("standard/process.gcsl"))),
         "posix" => Some(("posix", include_str!("standard/posix.gcsl"))),
         "time" => Some(("time", include_str!("standard/time.gcsl"))),
         "io" => Some(("io", include_str!("standard/io.gcsl"))),
@@ -61,6 +63,7 @@ pub(crate) fn system(arguments: Vec<String>) -> Bindings {
     let mut bindings = standard(&streams);
     environment::bind(&mut bindings, arguments);
     files::bind(&mut bindings, &streams);
+    process::bind(&mut bindings);
     bindings.mark_standard();
     bindings
 }
@@ -103,16 +106,18 @@ impl Error {
     }
 
     fn decode(path: &str, bytes: Vec<u8>) -> Result<String, Self> {
-        String::from_utf8(bytes).map_err(|error| {
-            let position = error.utf8_error().valid_up_to();
-            Self(
-                "prelude:Error::NotText",
-                Value::object([
-                    ("position", Value::Int((position as i64).into())),
-                    ("path", Value::String(path.into())),
-                ]),
-            )
-        })
+        String::from_utf8(bytes)
+            .map_err(|error| Self::not_text(path, error.utf8_error().valid_up_to()))
+    }
+
+    fn not_text(path: &str, position: usize) -> Self {
+        Self(
+            "prelude:Error::NotText",
+            Value::object([
+                ("position", Value::Int((position as i64).into())),
+                ("path", Value::String(path.into())),
+            ]),
+        )
     }
 }
 

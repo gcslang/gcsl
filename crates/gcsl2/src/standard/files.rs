@@ -169,6 +169,12 @@ pub(super) fn bind(bindings: &mut Bindings, streams: &Streams) {
         i64::try_from(size).map_err(|e| Error::io(&p, e))
     });
     bindings.function("fs:File.hash", hash);
+    bindings.function("fs:modifiedNanos", |p: String| {
+        fs::metadata(&p)
+            .and_then(|metadata| metadata.modified())
+            .map(super::environment::nanos)
+            .map_err(|e| read_error(&p, e))
+    });
     let shared = streams.clone();
     bindings.function("fs:File.open", move |p: String, mode: String| {
         let mut opts = OpenOptions::new();

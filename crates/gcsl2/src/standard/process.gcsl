@@ -1,0 +1,32 @@
+import Reader, Writer from "io"
+import Duration from "time"
+import File, Dir from "fs"
+export ExecResult from "fs"
+
+fn exec(
+    command: List<String>, env: { [String]: String } = {},
+    inheritEnv: Bool = true, stdin: (String | Reader)? = none, check: Bool = true,
+    output: "both" | "show" | "capture" = "both", stdout: Writer? = none,
+    stderr: Writer? = none, timeout: Duration? = none,
+) -> ExecResult {
+    Dir.current().exec(command, env = env, inheritEnv = inheritEnv,
+        stdin = stdin, check = check, output = output,
+        stdout = stdout, stderr = stderr, timeout = timeout)
+}
+
+fn shell(
+    script: String, env: { [String]: String } = {},
+    inheritEnv: Bool = true, stdin: (String | Reader)? = none, check: Bool = true,
+    output: "both" | "show" | "capture" = "both", stdout: Writer? = none,
+    stderr: Writer? = none, timeout: Duration? = none,
+) -> ExecResult {
+    Dir.current().shell(script, env = env, inheritEnv = inheritEnv,
+        stdin = stdin, check = check, output = output,
+        stdout = stdout, stderr = stderr, timeout = timeout)
+}
+
+let extern fn findProgram(name: String) -> String?
+fn find(name: String) -> File? {
+    let path = findProgram(name)
+    if path is String { File(path) } else { none }
+}

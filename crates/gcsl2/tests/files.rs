@@ -92,6 +92,7 @@ fn reads_writes_and_directory_listing_are_live() {
         assert out.exists()
         assert a.exists()
         assert a.read() == "abc"
+        assert a.modified().unix() > 0
         assert a.hash() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         a.append("\r\nx\n")
         assert a.size() == 7
