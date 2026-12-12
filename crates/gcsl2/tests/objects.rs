@@ -851,6 +851,28 @@ let name: String = \"a\"";
 }
 
 #[test]
+fn deep_merges_check_a_shared_pair_once_including_a_bad_replacement() {
+    use std::fmt::Write;
+    let mut defs = String::new();
+    for (name, leaf) in [("A", "1"), ("B", "Int")] {
+        writeln!(defs, "type {name}0 = {{ jobs: {leaf} }}").unwrap();
+        for i in 1..=24 {
+            writeln!(
+                defs,
+                "type {name}{i} = {{ left: {name}{prev}; right: {name}{prev} }}",
+                prev = i - 1
+            )
+            .unwrap();
+        }
+    }
+    defs.push_str("fn merge(a: A24, b: B24) { a.mergeDeep(b) }\nlet _m = merge\n1");
+    assert_eq!(value(&defs), "1");
+    let invalid = failure(&defs.replace("jobs: Int", "jobs: String"));
+    assert_eq!(invalid.matches("error:").count(), 1, "{invalid}");
+    assert!(invalid.contains("replaces `jobs`"), "{invalid}");
+}
+
+#[test]
 fn deep_replacements_fit_each_object_they_can_change() {
     // The result as a whole fits the second arm. Replacing the first
     // arm's integer is still a type error.

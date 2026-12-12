@@ -1748,6 +1748,7 @@ impl Search {
 #[derive(Default)]
 struct Widening {
     aliases: HashMap<*const TypeDef, Option<Ty>>,
+    objects: Option<HashMap<*const ObjectTy, Ty>>,
     references: crate::named::References,
 }
 
@@ -2203,6 +2204,12 @@ impl Ty {
                 items.iter().map(|ty| ty.widen_in(walk)),
             ))),
             Ty::Object(object) => {
+                // A repeated binding can share a whole record without
+                // naming an alias. Its allocation lives in the input.
+                let address = Arc::as_ptr(object);
+                if let Some(result) = walk.objects.as_ref().and_then(|seen| seen.get(&address)) {
+                    return Some(result.clone());
+                }
                 let fields = object
                     .fields
                     .iter()
@@ -2214,7 +2221,7 @@ impl Ty {
                         .map(|(key, ty)| (key.clone(), ty.widen_in(walk)))
                         .collect()
                 };
-                Ty::Object(Arc::new(
+                let widened = Ty::Object(Arc::new(
                     ObjectTy::keyed(
                         object.spreads.clone(),
                         fields,
@@ -2222,7 +2229,13 @@ impl Ty {
                         widen(&object.rests),
                     )
                     .carrying(object),
-                ))
+                ));
+                if Arc::strong_count(object) > 1 {
+                    walk.objects
+                        .get_or_insert_default()
+                        .insert(address, widened.clone());
+                }
+                widened
             }
             Ty::Union(members) => Ty::union(members.iter().map(|ty| ty.widen_in(walk))),
             // A callable's result widens too: `() => 1` stands for callables
@@ -2614,17 +2627,18 @@ impl Ty {
     }
 }
 
-/// A field's identity within one comparison. Separate uses of an alias
+/// A field's identity within one walk. The inputs must stay alive until
+/// the walk finishes. Separate uses of an alias
 /// expand to fresh payloads, so use the declaration when it determines
 /// the entire expansion. A merge can produce a shared object directly.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
-enum FitNode {
+pub(crate) enum SharedType {
     Alias(*const TypeDef),
     Object(*const ObjectTy),
 }
 
-impl FitNode {
-    fn of(ty: &Ty) -> Option<Self> {
+impl SharedType {
+    pub(crate) fn of(ty: &Ty) -> Option<Self> {
         match ty {
             Ty::Object(object) => Some(Self::Object(Arc::as_ptr(object))),
             _ => ty.fixed_alias().map(Self::Alias),
@@ -2644,7 +2658,7 @@ struct Fitting {
     assumed: Vec<(Ty, Ty)>,
     /// The values keep both keys alive, including fields of temporary
     /// types. Nothing survives a change of strictness or conversion mode.
-    complete: Option<HashMap<(FitNode, FitNode), (Ty, Ty)>>,
+    complete: Option<HashMap<(SharedType, SharedType), (Ty, Ty)>>,
 }
 
 impl Fitting {
@@ -2652,7 +2666,7 @@ impl Fitting {
     /// checking every path can take exponential time. Reuse a successful
     /// comparison only when it began outside any recursive assumption.
     fn field_fits(&mut self, mine: &Ty, theirs: &Ty) -> bool {
-        let (Some(a), Some(b)) = (FitNode::of(mine), FitNode::of(theirs)) else {
+        let (Some(a), Some(b)) = (SharedType::of(mine), SharedType::of(theirs)) else {
             return self.fits(mine, theirs);
         };
         if !self.assumed.is_empty() {

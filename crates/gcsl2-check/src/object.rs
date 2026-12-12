@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::Ty;
-use crate::ty::{AliasPair, DeclId, Literal, ObjectTy, Scalar};
+use crate::ty::{DeclId, Literal, ObjectTy, Scalar, SharedType};
 
 /// One of the fields an object type describes: a named field, a field with
 /// another key, or a type for other fields.
@@ -423,6 +423,7 @@ fn merge(base: &Ty, given: &Ty, unfit: &mut Vec<Unfit>, deep: bool) -> Option<Ty
         active: Vec::new(),
         complete: HashMap::new(),
         cutoffs: 0,
+        failures: 0,
     };
     let mut made = Vec::new();
     for base in &bases {
@@ -439,21 +440,37 @@ struct Merge<'a> {
     unfit: &'a mut Vec<Unfit>,
     deep: bool,
     active: Vec<(Ty, Ty)>,
-    complete: HashMap<AliasPair, Ty>,
+    // Both types belong to the input graphs, including any expanded
+    // alias payloads. Never key on temporary types from a rest.
+    complete: HashMap<(SharedType, SharedType), (Ty, bool)>,
     cutoffs: usize,
+    failures: usize,
 }
 
 impl Merge<'_> {
     /// A field listed on both sides, or one the right side might replace
     /// through a type for other fields.
     fn field(&mut self, own: &Ty, value: &Ty, certain: bool, show: impl FnOnce() -> String) -> Ty {
+        let key = if self.deep && certain {
+            SharedType::of(own).zip(SharedType::of(value))
+        } else {
+            None
+        };
+        if let Some((made, failed)) = key.and_then(|key| self.complete.get(&key)) {
+            // The first path already names the bad replacement. Its
+            // parents still need to suppress their cascading errors.
+            self.failures += usize::from(*failed);
+            return made.clone();
+        }
+        let cutoffs = self.cutoffs;
+        let failures = self.failures;
         let start = self.unfit.len();
         let made = if self.deep && certain {
             self.deep_field(own, value)
         } else {
             value.clone()
         };
-        if self.unfit.len() != start {
+        if self.failures != failures {
             // Report the offending fields, not another error for every
             // object that holds them.
             let container = show();
@@ -464,6 +481,7 @@ impl Merge<'_> {
         } else {
             let widened = own.widen();
             if !made.fits(&widened) {
+                self.failures += 1;
                 self.unfit.push(Unfit {
                     shown: show(),
                     widened,
@@ -471,6 +489,12 @@ impl Merge<'_> {
                     certain,
                 });
             }
+        }
+        if let Some(key) = key
+            && self.cutoffs == cutoffs
+        {
+            self.complete
+                .insert(key, (made.clone(), self.failures != failures));
         }
         made
     }
@@ -542,20 +566,15 @@ impl Merge<'_> {
         )))
     }
 
-    /// One merge per pair of shared aliases. A repeated pair on the
+    /// One merge per pair of shared types. A repeated pair on the
     /// current path gives Object. A result that relied on that cutoff
     /// might differ on another path, so only remember independent answers.
     fn deep_field(&mut self, own: &Ty, value: &Ty) -> Ty {
-        let key = AliasPair::of(own, value);
-        if let Some(result) = key.and_then(|key| self.complete.get(&key)) {
-            return result.clone();
-        }
         let pair = (own.clone(), value.clone());
         if self.active.contains(&pair) {
             self.cutoffs += 1;
             return crate::ty::every_object();
         }
-        let before = self.cutoffs;
         let start = self.unfit.len();
         self.active.push(pair);
         let mut made = Vec::new();
@@ -579,12 +598,6 @@ impl Merge<'_> {
             for error in &mut self.unfit[start..] {
                 error.certain = false;
             }
-        }
-        if let Some(key) = key
-            && before == self.cutoffs
-            && self.unfit.len() == start
-        {
-            self.complete.insert(key, result.clone());
         }
         result
     }
