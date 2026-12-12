@@ -2179,10 +2179,29 @@ impl Ty {
     /// its bound, and a type parameter as its bound. A `Version` is a
     /// `String` to `+`.
     pub fn operational(&self) -> Ty {
+        self.operational_in(&mut None)
+    }
+
+    fn operational_in(&self, resolved: &mut Option<HashMap<SharedType, Ty>>) -> Ty {
         match self.unfold() {
-            Ty::Named(named) => named.payload().operational(),
-            Ty::Var(var) => var.bound().operational(),
-            Ty::Union(members) => Ty::union(members.iter().map(Ty::operational)),
+            Ty::Named(named) => named.payload().operational_in(resolved),
+            Ty::Var(var) => var.bound().operational_in(resolved),
+            Ty::Union(members) => {
+                // Preserve each union's order and simplification point.
+                // Reusing the result of an alias does not drop any
+                // member from the union that mentions it.
+                let key = SharedType::alias(self);
+                if let Some(key) = &key
+                    && let Some(ty) = resolved.as_ref().and_then(|map| map.get(key))
+                {
+                    return ty.clone();
+                }
+                let ty = Ty::union(members.iter().map(|member| member.operational_in(resolved)));
+                if let Some(key) = key {
+                    resolved.get_or_insert_default().insert(key, ty.clone());
+                }
+                ty
+            }
             other => other.clone(),
         }
     }
@@ -4025,6 +4044,32 @@ mod tests {
             throws: None,
             thunk: false,
         }))
+    }
+
+    #[test]
+    fn operational_unions_keep_the_order_of_repeated_aliases() {
+        let alias = |ty, i| {
+            let span = Span::new(gcsl2_diagnostics::FileId::from_index(i), Default::default());
+            let id = DeclId::At(span, Role::Type);
+            let def = Arc::new(TypeDef::new(id, "Choice".into(), vec![], DefKind::Alias));
+            def.set_target(ty);
+            Ty::Named(Arc::new(NamedTy::new(def, Vec::new())))
+        };
+        let (mut left, mut right) = (int(1), string("source"));
+        for i in 0..20 {
+            let a = alias(left, i * 2);
+            let b = alias(right, i * 2 + 1);
+            left = Ty::written_union([a.clone(), b.clone()]);
+            right = Ty::written_union([b, a]);
+        }
+        assert_eq!(
+            left.operational(),
+            Ty::written_union([int(1), string("source")])
+        );
+        assert_eq!(
+            right.operational(),
+            Ty::written_union([string("source"), int(1)])
+        );
     }
 
     #[test]

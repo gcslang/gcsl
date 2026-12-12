@@ -1139,6 +1139,19 @@ fn type_tests_inspect_the_listed_keys_even_without_named_fields() {
 }
 
 #[test]
+fn operators_consider_each_application_of_a_union_alias() {
+    assert_eq!(
+        value(
+            "type Number<T> = T | 0\nfn plus(x: Number<Int> | Number<Float>) { x + 1 }\n[plus(2), plus(1.5)]"
+        ),
+        "[3.0, 2.5]"
+    );
+    let message =
+        failure("type Choice<T> = T | 0\nfn plus(x: Choice<Int> | Choice<String>) { x + 1 }\n1");
+    assert!(message.contains("Int | String"), "{message}");
+}
+
+#[test]
 fn scalar_alias_unions_keep_integer_choices_and_strip_marks_as_usual() {
     values(&[
         (
