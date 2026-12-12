@@ -359,6 +359,7 @@ fn given_failure(line: &Weak<Line>, number: u64) {
 
 /// What a run that stopped waits for: a call whose result is not given, or
 /// whose callback is still answering it, and what needed it.
+#[derive(Clone)]
 pub struct RawDemand {
     /// The call.
     pub call: CallId,

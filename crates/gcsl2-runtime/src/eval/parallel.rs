@@ -87,11 +87,19 @@ impl Machine<'_> {
     /// A try inside that branch may still recover, in which case the
     /// other branches remain runnable.
     pub(super) fn suspended_branch(&mut self) -> Option<usize> {
+        let mut end = self.tasks.len();
         loop {
-            let at = self
-                .tasks
-                .iter()
-                .rposition(|task| matches!(task, Task::Branch(_)))?;
+            let at = self.tasks[..end].iter().rposition(|task| {
+                // An ongoing cleanup from a cancelled branch can have
+                // several pending calls of its own, including nested groups.
+                if let Task::Deferred(cleanup) = task
+                    && let Some(waiting) = &cleanup.waiting
+                {
+                    self.siblings
+                        .extend(waiting.iter().filter(|d| !d.is_settled()).cloned());
+                }
+                matches!(task, Task::Branch(_))
+            })?;
             let above = &self.tasks[at + 1..];
             let escaping = above.iter().enumerate().any(|(i, task)| {
                 let Task::Cleaning(_, Some((error, context))) = task else { return false };
@@ -115,11 +123,22 @@ impl Machine<'_> {
             self.cancel_siblings(*group);
             let added = self.tasks.len() - start;
             self.tasks[at..].rotate_right(added);
+            end = at + added;
         }
     }
 
     pub(super) fn park_branch(&mut self, at: usize, demand: RawDemand) {
         let mut needs = self.needed();
+        // The outermost running cleanup owns everything above it. Save
+        // the actual calls so a sibling failure can requeue it without
+        // losing pending work or reconstructing its traces.
+        if let Some(Task::Cleaning(cleanup, _)) = self.tasks[at + 1..]
+            .iter_mut()
+            .find(|task| matches!(task, Task::Cleaning(..)))
+        {
+            let calls = std::iter::once(&demand).chain(&self.siblings);
+            cleanup.waiting = Some(Arc::new(calls.cloned().collect()));
+        }
         self.set_aside(at + 1);
         // A branch already waiting on a previous turn only pushed Resume.
         self.tasks.truncate(at + 1);

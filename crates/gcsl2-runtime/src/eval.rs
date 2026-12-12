@@ -595,6 +595,9 @@ struct Cleanup {
     value: Lazy,
     place: Span,
     line: Arc<Line>,
+    /// Calls already issued by this cleanup when its branch parked.
+    /// Cancellation must keep them visible until the cleanup resumes.
+    waiting: Option<Arc<Vec<RawDemand>>>,
 }
 
 /// A loop being run.
@@ -1356,7 +1359,7 @@ impl<'p> Machine<'p> {
                 break;
             };
             let failed = match task {
-                Task::Rethrow(error, context) => Err(((*error).clone(), context)),
+                Task::Rethrow(error, context) => Err((Arc::unwrap_or_clone(error), context)),
                 task => self.step(task).map_err(|error| {
                     let context = self.context.clone();
                     (error, context)
@@ -3080,6 +3083,7 @@ impl<'p> Machine<'p> {
                     value,
                     place: node.span,
                     line: self.order_line().clone(),
+                    waiting: None,
                 }));
                 self.tasks.push(Task::Eval(body));
             }

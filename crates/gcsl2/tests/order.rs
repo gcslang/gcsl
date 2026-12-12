@@ -674,6 +674,45 @@ fn a_parallel_failure_cancels_a_pending_sibling_without_waiting_for_it() {
 }
 
 #[test]
+fn cancelling_a_sibling_keeps_both_in_flight_cleanups_visible() {
+    for (cleanup, count) in [
+        (r#"write("closed")"#, 2),
+        (r#"parallel { write("first"); write("second") }"#, 3),
+    ] {
+        let text = format!(
+            r#"
+        fn completed() -> Int {{ defer {cleanup}; 1 }}
+        fn doomed() -> Int {{ defer write("failed"); abort "body" }}
+        parallel {{ a = completed(); b = doomed() }}
+    "#
+        );
+        let host = Arc::new(Recorder::new(true));
+        let code = program(&text, true);
+        let mut run = Run::new(Arc::new(Graph::with_operations(code, host.clone())));
+        for _ in 0..2 {
+            let RunStop::Waiting(pending) = run.step() else {
+                panic!("expected cleanup")
+            };
+            assert_eq!(pending.len(), count);
+            assert!(run.overtaken().is_empty());
+        }
+        let kept = std::mem::take(&mut *host.kept.lock().unwrap());
+        assert_eq!(kept.len(), count);
+        for (fulfil, answer) in kept {
+            let RawAnswer::Value(value) = answer else {
+                panic!()
+            };
+            fulfil.value(value);
+        }
+        let RunStop::Finished(Err(failure)) = run.step() else {
+            panic!("lost abort")
+        };
+        assert!(failure.is_abort());
+        assert_eq!(failure.to_diagnostic().message, "body");
+    }
+}
+
+#[test]
 fn an_abort_waiting_for_cleanup_cannot_be_replaced_by_a_sibling_failure() {
     for branches in [
         r#"a = doomed(); b = fails("bad")"#,
