@@ -20,6 +20,7 @@
 //! not listed. The members of values of one type read in one file are
 //! worked out once, since the `impl`s visible depend only on the file.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use gcsl2_diagnostics::Span;
@@ -309,28 +310,26 @@ impl Checker<'_> {
             && members
                 .iter()
                 .all(|member| matches!(member, Ty::Object(_) | Ty::Error));
-        let mut field_names: Vec<Arc<str>> = Vec::new();
-        for member in members.iter() {
-            if let Ty::Object(object) = member {
-                for (name, _) in object.fields() {
-                    if !field_names.contains(name) {
-                        field_names.push(name.clone());
-                    }
-                }
-            }
-        }
+        let mut field_names = HashSet::new();
         let mut texts = self
             .recorder
             .as_deref_mut()
             .map(|recorder| std::mem::take(&mut recorder.texts))
             .unwrap_or_default();
-        for name in &field_names {
+        // Yield names in the original order. Only membership is indexed.
+        for (name, _) in members.iter().flat_map(|member| match member {
+            Ty::Object(object) => object.fields(),
+            _ => &[],
+        }) {
+            if !field_names.insert(&**name) {
+                continue;
+            }
             let hiding = match self.member_kind_on(&receiver, name, span) {
                 MemberKind::Field => true,
                 MemberKind::Methods(Lookup::None) => false,
                 _ => continue,
             };
-            let Some(field_ty) = ty.field(name).filter(|_| objects) else {
+            let Some(field_ty) = Ty::field_of(&members, name) else {
                 continue;
             };
             let signature = match &field_ty {
@@ -365,7 +364,7 @@ impl Checker<'_> {
             for member in members.iter() {
                 if let Ty::Object(object) = member {
                     for (name, value) in object.optional_fields() {
-                        if field_names.contains(&name) {
+                        if field_names.contains(&*name) {
                             continue;
                         }
                         match optional.iter_mut().find(|(listed, _)| *listed == name) {

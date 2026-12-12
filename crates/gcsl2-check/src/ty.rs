@@ -835,6 +835,7 @@ impl fmt::Debug for TypeVar {
 #[derive(Clone)]
 pub struct ObjectTy {
     fields: Vec<(Arc<str>, Ty)>,
+    field_index: NameIndex,
     spreads: Vec<Ty>,
     /// The fields whose keys are not names, each a literal type or `None`,
     /// as in `{ [80]: String }`.
@@ -850,6 +851,37 @@ pub struct ObjectTy {
     /// Where its fields were written, if a checker that records facts made
     /// it.
     origins: Option<Origins>,
+    origin_index: NameIndex,
+}
+
+/// Wide records are often queried once for every name, for example to
+/// list completions or follow fields leaving a module. Index the positions
+/// lazily without changing declaration order or copying names. Use a
+/// separate index for origins, which may be absent, reordered or retained
+/// for fields a narrowed type no longer has.
+#[derive(Clone, Default)]
+struct NameIndex(Option<Arc<OnceLock<Box<[usize]>>>>);
+
+impl NameIndex {
+    fn new(len: usize) -> Self {
+        Self((len >= 32).then(|| Arc::new(OnceLock::new())))
+    }
+
+    /// The first matching entry, including when an unfinished program
+    /// declares the same name more than once.
+    fn position<T>(&self, entries: &[(Arc<str>, T)], name: &str) -> Option<usize> {
+        let Some(index) = &self.0 else {
+            return entries.iter().position(|(key, _)| &**key == name);
+        };
+        let order = index.get_or_init(|| {
+            let mut order: Vec<_> = (0..entries.len()).collect();
+            order.sort_by_key(|&i| &entries[i].0);
+            order.into_boxed_slice()
+        });
+        let at = order.partition_point(|&i| &*entries[i].0 < name);
+        let &i = order.get(at)?;
+        (&*entries[i].0 == name).then_some(i)
+    }
 }
 
 /// Where the fields of an object type were written, for tools: for each
@@ -949,27 +981,13 @@ fn merge_origins<'a>(mut sources: impl Iterator<Item = &'a Origins>) -> Option<O
 impl ObjectTy {
     /// The type of objects with `fields`, in order.
     pub fn new(fields: Vec<(Arc<str>, Ty)>) -> Self {
-        Self {
-            fields,
-            spreads: Vec::new(),
-            keyed: Vec::new(),
-            rests: Vec::new(),
-            definitions: Vec::new(),
-            origins: None,
-        }
+        Self::spreading(Vec::new(), fields)
     }
 
     /// The type of objects with every field of a value of each of
     /// `spreads`, type parameters, and then `fields`.
     pub fn spreading(spreads: Vec<Ty>, fields: Vec<(Arc<str>, Ty)>) -> Self {
-        Self {
-            fields,
-            spreads,
-            keyed: Vec::new(),
-            rests: Vec::new(),
-            definitions: Vec::new(),
-            origins: None,
-        }
+        Self::keyed(spreads, fields, Vec::new(), Vec::new())
     }
 
     /// The type of objects with `fields`, the fields `keyed` whose keys are
@@ -981,12 +999,14 @@ impl ObjectTy {
         rests: Vec<(Ty, Ty)>,
     ) -> Self {
         Self {
+            field_index: NameIndex::new(fields.len()),
             fields,
             spreads,
             keyed,
             rests,
             definitions: Vec::new(),
             origins: None,
+            origin_index: NameIndex::default(),
         }
     }
 
@@ -994,12 +1014,14 @@ impl ObjectTy {
     /// keys, types for other fields, definitions and origins.
     pub fn with_fields(&self, fields: Vec<(Arc<str>, Ty)>) -> Self {
         Self {
+            field_index: NameIndex::new(fields.len()),
             fields,
             spreads: self.spreads.clone(),
             keyed: self.keyed.clone(),
             rests: self.rests.clone(),
             definitions: self.definitions.clone(),
             origins: self.origins.clone(),
+            origin_index: self.origin_index.clone(),
         }
     }
 
@@ -1030,13 +1052,20 @@ impl ObjectTy {
 
     /// Where its field `name` was written, if that is known.
     pub fn field_origins(&self, name: &str) -> Option<&Arc<[crate::facts::SymbolKey]>> {
-        origins_of(self.origins.as_ref()?, name)
+        let origins = self.origins.as_ref()?;
+        let i = self.origin_index.position(origins, name)?;
+        Some(&origins[i].1)
     }
 
     /// This type, with `origins` for where its fields were written.
     pub(crate) fn with_origins(mut self, origins: Option<Origins>) -> Self {
-        self.origins = origins;
+        self.set_origins(origins);
         self
+    }
+
+    fn set_origins(&mut self, origins: Option<Origins>) {
+        self.origin_index = NameIndex::new(origins.as_ref().map_or(0, |fields| fields.len()));
+        self.origins = origins;
     }
 
     /// This type, made from `from`, with its origins and the definitions
@@ -1109,10 +1138,8 @@ impl ObjectTy {
 
     /// The index and type of the field named `name`.
     pub fn field(&self, name: &str) -> Option<(usize, &Ty)> {
-        self.fields
-            .iter()
-            .enumerate()
-            .find_map(|(index, (field, ty))| (&**field == name).then_some((index, ty)))
+        let i = self.field_index.position(&self.fields, name)?;
+        Some((i, &self.fields[i].1))
     }
 
     /// The runtime shape of objects of this type: its named fields, then
@@ -1658,7 +1685,7 @@ impl RecordIndex {
                 unreachable!()
             };
             let origins = merge_origins(holder.origins.iter().chain(&sources));
-            Arc::make_mut(holder).origins = origins;
+            Arc::make_mut(holder).set_origins(origins);
         }
         let mut absorbed = absorbed.into_iter();
         members.retain(|_| !absorbed.next().expect("each member was considered"));
@@ -1928,6 +1955,8 @@ impl Ty {
                         .collect()
                 };
                 Ty::Object(Arc::new(ObjectTy {
+                    field_index: object.field_index.clone(),
+                    origin_index: object.origin_index.clone(),
                     fields: object
                         .fields
                         .iter()
@@ -2335,12 +2364,16 @@ impl Ty {
     /// it is an object with that field: the union of the members' types
     /// for it.
     pub fn field(&self, name: &str) -> Option<Ty> {
-        if !self.is_object() {
+        Self::field_of(&self.operational().members(), name)
+    }
+
+    /// As [`Self::field`], with the operational members already available
+    /// to a caller listing multiple fields of one receiver.
+    pub(crate) fn field_of(members: &[Ty], name: &str) -> Option<Ty> {
+        if members.is_empty() || !members.iter().all(|ty| matches!(ty, Ty::Object(_))) {
             return None;
         }
-        let operational = self.operational();
-        let types: Option<Vec<Ty>> = operational
-            .members()
+        let types: Option<Vec<Ty>> = members
             .iter()
             .map(|member| match member {
                 Ty::Object(object) => object.lookup(name),
@@ -3533,6 +3566,49 @@ mod tests {
     }
 
     #[test]
+    fn wide_field_and_origin_indexes_match_first_occurrences_after_replacement() {
+        use crate::facts::SymbolKey;
+        for count in [0, 1, 31, 32, 33, 256] {
+            let fields: Vec<_> = (0..count)
+                .map(|i| (Arc::<str>::from(format!("f{}", i % 29)), int(i)))
+                .collect();
+            let origins: Origins = fields
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, (name, _))| {
+                    let key = SymbolKey::BuiltIn(format!("at-{i}").into());
+                    (name.clone(), Arc::from([key]))
+                })
+                .collect();
+            let check = |object: &ObjectTy| {
+                for i in 0..31 {
+                    let name = format!("f{i}");
+                    let first = object
+                        .fields()
+                        .iter()
+                        .enumerate()
+                        .find_map(|(index, (n, ty))| (**n == name).then_some((index, ty)));
+                    assert_eq!(object.field(&name), first);
+                    assert_eq!(
+                        object.field_origins(&name),
+                        object.origins().and_then(|all| origins_of(all, &name))
+                    );
+                }
+            };
+            let original = ObjectTy::new(fields.clone()).with_origins(Some(origins.clone()));
+            check(&original);
+            let mut changed = original.with_fields(fields.into_iter().rev().collect());
+            check(&changed);
+            changed.set_origins(Some(origins.iter().rev().cloned().collect()));
+            check(&changed);
+            changed.set_origins(None);
+            check(&changed);
+            check(&original);
+        }
+    }
+
+    #[test]
     fn objects_fit_field_by_field() {
         let git = object(&[("kind", string("git"))]);
         let tar = object(&[("kind", string("tar"))]);
@@ -3767,7 +3843,7 @@ mod tests {
             let Ty::Object(row) = ty else { continue };
             let key = SymbolKey::BuiltIn(format!("row-{i}").into());
             let origins: Origins = vec![("kind".into(), Arc::from([key]))].into();
-            Arc::make_mut(row).origins = Some(origins);
+            Arc::make_mut(row).set_origins(Some(origins));
         }
         for _ in 0..rows.len() {
             let mut actual: Vec<_> = rows.iter().cloned().enumerate().collect();
