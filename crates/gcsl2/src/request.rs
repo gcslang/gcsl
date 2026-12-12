@@ -1,5 +1,6 @@
 //! Requests into a loaded program and values they give to the host.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
@@ -8,7 +9,8 @@ use std::sync::{Arc, Weak};
 
 use gcsl2_diagnostics::Label;
 use gcsl2_runtime::{
-    ErrorKind, EvalError, LazyValue, RawAnswer, RawCall, RawDemand, Run, RunStop, TraceStep,
+    ErrorKind, EvalError, LazyValue, List, Marked, Object, RawAnswer, RawCall, RawDemand, Run,
+    RunStop, TraceStep,
 };
 
 use crate::program::{DeferredCall, ProgramData};
@@ -871,12 +873,16 @@ impl Handle {
         }
     }
 
-    pub(crate) fn plain_view(&self) -> Option<View> {
-        let mut view = self.view()?;
-        while let View::Marked { payload, .. } = view {
-            view = payload.view()?;
+    /// The underlying container and the handle that gives its parts their
+    /// declared types and binds methods to the right receiver.
+    pub(crate) fn unmarked(&self) -> Option<(Cow<'_, Self>, Value)> {
+        let mut handle = Cow::Borrowed(self);
+        let mut value = self.value()?;
+        while let Value::Marked(marked) = value {
+            handle = Cow::Owned(handle.payload(&marked));
+            value = marked.value().clone();
         }
-        Some(view)
+        Some((handle, value))
     }
 
     /// Follows aliases to find the shape whose parts the host sees.
@@ -899,6 +905,102 @@ impl Handle {
         ty
     }
 
+    fn payload(&self, marked: &Marked) -> Self {
+        use gcsl2_runtime::types::TypeDefKind;
+
+        let ir = self.program.0.graph.program();
+        let ty = match self.view_type() {
+            RtType::Named(named)
+                if matches!(&ir.type_def(named.def).kind,
+                    TypeDefKind::Distinct(mark) | TypeDefKind::Member { mark, .. }
+                    if mark == marked.mark().id()) =>
+            {
+                ir.payload(&named)
+            }
+            RtType::Implicit(member) if &member.mark == marked.mark().id() => {
+                member.payload.clone()
+            }
+            _ => RtType::Any,
+        };
+        let mut payload = self.program.wrap_value(marked.value().clone(), ty);
+        payload.access = self.access.clone();
+        payload.trusted = self.trusted;
+        payload
+    }
+
+    /// Typed conversions can take one part at a time. The public view
+    /// collects exactly the same handles, in the same order.
+    fn list_items<'a>(
+        &'a self,
+        list: &'a List,
+    ) -> Option<impl ExactSizeIterator<Item = (LazyValue, RtType)> + 'a> {
+        let ty = self.view_type();
+        Some((0..list.len()?).map(move |index| {
+            let ty = match &ty {
+                RtType::List(item) => (**item).clone(),
+                RtType::Tuple(items) => items.get(index).cloned().unwrap_or(RtType::Any),
+                _ => RtType::Any,
+            };
+            (list.lazy_item(index).expect("an item in the list"), ty)
+        }))
+    }
+
+    fn object_fields<'a>(
+        &'a self,
+        object: &'a Object,
+        ty: &'a RtType,
+    ) -> impl Iterator<Item = (&'a Key, LazyValue, RtType)> + 'a {
+        let ir = self.program.0.graph.program();
+        object
+            .shape()
+            .fields()
+            .iter()
+            .zip(ir.field_types(ty, object.shape()))
+            .enumerate()
+            .map(move |(index, (field, ty))| {
+                let value = object
+                    .lazy_field(index)
+                    .expect("a field in the object's shape");
+                (&field.key, value, ty)
+            })
+    }
+
+    /// Conversions borrow the handle for one item at a time. A conversion
+    /// that keeps it takes its own copy, with the item's value and type.
+    pub(crate) fn convert_items<T>(
+        &self,
+        list: &List,
+        convert: impl Fn(&Self) -> Result<T, Mismatch>,
+    ) -> Result<Vec<T>, Mismatch> {
+        let items = self
+            .list_items(list)
+            .ok_or_else(|| Mismatch::new("expected a list"))?;
+        let mut converted = Vec::with_capacity(items.len());
+        let mut item = self.part(self.value.clone(), RtType::Any);
+        for (value, ty) in items {
+            item.value = value;
+            item.ty = ty;
+            converted.push(convert(&item)?);
+        }
+        Ok(converted)
+    }
+
+    pub(crate) fn convert_fields<T, R: FromIterator<T>>(
+        &self,
+        object: &Object,
+        convert: impl Fn(&Key, &Self) -> T,
+    ) -> R {
+        let mut field = self.part(self.value.clone(), RtType::Any);
+        field.receiver = Some(self.value.clone());
+        self.object_fields(object, &self.view_type())
+            .map(|(key, value, ty)| {
+                field.value = value;
+                field.ty = ty;
+                convert(key, &field)
+            })
+            .collect()
+    }
+
     /// The value's own contents, after it has been computed.
     pub fn view(&self) -> Option<View> {
         Some(match self.value()? {
@@ -913,67 +1015,24 @@ impl Handle {
             // A list's own value includes how many items it has: one whose
             // end has not been reached is not computed yet, as a host sees
             // it. Looking at it reaches its end.
-            Value::List(list) => {
-                let ty = self.view_type();
-                let items = (0..list.len()?)
-                    .map(|index| {
-                        let ty = match &ty {
-                            RtType::List(item) => (**item).clone(),
-                            RtType::Tuple(items) => {
-                                items.get(index).cloned().unwrap_or(RtType::Any)
-                            }
-                            _ => RtType::Any,
-                        };
-                        self.part(list.lazy_item(index).expect("an item in the list"), ty)
+            Value::List(list) => View::List(
+                self.list_items(&list)?
+                    .map(|(value, ty)| self.part(value, ty))
+                    .collect(),
+            ),
+            Value::Object(object) => View::Object(
+                self.object_fields(&object, &self.view_type())
+                    .map(|(key, value, ty)| {
+                        let mut field = self.part(value, ty);
+                        field.receiver = Some(self.value.clone());
+                        (key.clone(), field)
                     })
-                    .collect();
-                View::List(items)
-            }
-            Value::Object(object) => {
-                let ty = self.view_type();
-                let ir = self.program.0.graph.program();
-                let fields = object
-                    .shape()
-                    .fields()
-                    .iter()
-                    .zip(ir.field_types(&ty, object.shape()))
-                    .enumerate()
-                    .map(|(index, (field, ty))| {
-                        let value = object
-                            .lazy_field(index)
-                            .expect("a field in the object's shape");
-                        let mut handle = self.part(value, ty);
-                        handle.receiver = Some(self.value.clone());
-                        (field.key.clone(), handle)
-                    })
-                    .collect();
-                View::Object(fields)
-            }
-            Value::Marked(marked) => {
-                use gcsl2_runtime::types::TypeDefKind;
-
-                let ir = self.program.0.graph.program();
-                let ty = match self.view_type() {
-                    RtType::Named(named)
-                        if matches!(&ir.type_def(named.def).kind,
-                            TypeDefKind::Distinct(mark) | TypeDefKind::Member { mark, .. }
-                            if mark == marked.mark().id()) =>
-                    {
-                        ir.payload(&named)
-                    }
-                    RtType::Implicit(member) if &member.mark == marked.mark().id() => {
-                        member.payload.clone()
-                    }
-                    _ => RtType::Any,
-                };
-                let mut payload = self.program.wrap_value(marked.value().clone(), ty);
-                payload.access = self.access.clone();
-                payload.trusted = self.trusted;
-                View::Marked {
-                    ty: marked.mark().clone(),
-                    payload,
-                }
-            }
+                    .collect(),
+            ),
+            Value::Marked(marked) => View::Marked {
+                ty: marked.mark().clone(),
+                payload: self.payload(&marked),
+            },
             Value::Function(_) => View::Callable(Callable {
                 handle: self.clone(),
             }),

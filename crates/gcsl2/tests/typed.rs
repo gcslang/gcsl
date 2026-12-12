@@ -126,6 +126,66 @@ fn typed_and_raw_operations_agree_on_scalar_and_structural_conversions() {
 }
 
 #[test]
+fn typed_collections_keep_payload_types_and_method_receivers() {
+    let numbers = program(load(
+        Bindings::new(),
+        "type Series = distinct List<Int>
+         type Wrapped = distinct Series
+         Wrapped{ Series{ [4, 5, 6] } }",
+    ));
+    let root = drive(numbers.test_request(Want::Complete(numbers.root()))).unwrap();
+    assert_eq!(Vec::<i64>::from_gcsl(&root).unwrap(), [4, 5, 6]);
+    let parts = Vec::<gcsl2::Handle>::from_gcsl(&root).unwrap();
+    assert!(parts.iter().all(|h| matches!(h.ty(), gcsl2::RtType::Int)));
+    let saved: Vec<_> = parts.iter().map(|h| i64::from_gcsl(h).unwrap()).collect();
+    assert_eq!(saved, [4, 5, 6]);
+
+    let row = program(load(
+        Bindings::new(),
+        "type Row = distinct { x: Int; get: (): Int }
+         Row{ x = 8; fn get(): Int { this.x } }",
+    ));
+    let root = drive(row.test_request(Want::Look(row.root()))).unwrap();
+    let mut fields = BTreeMap::<String, gcsl2::Handle>::from_gcsl(&root).unwrap();
+    let method = drive(row.test_request(Want::Look(fields.remove("get").unwrap()))).unwrap();
+    let result = drive(row.test_request(Want::Call {
+        callable: Callable::from_gcsl(&method).unwrap(),
+        args: vec![],
+    }))
+    .unwrap();
+    assert_eq!(i64::from_gcsl(&result).unwrap(), 8);
+}
+
+#[test]
+fn typed_collections_stop_at_the_first_refusal_in_source_order() {
+    #[derive(Debug)]
+    struct Item;
+    impl FromGcsl for Item {
+        const NEED: Need = Need::Look;
+        fn accepts() -> gcsl2::HostType {
+            gcsl2::HostType::Int
+        }
+        fn from_gcsl(handle: &gcsl2::Handle) -> Result<Self, Mismatch> {
+            match i64::from_gcsl(handle)? {
+                1 => Ok(Self),
+                2 => Err(Mismatch::new("first refusal")),
+                _ => panic!("the host must not convert the next item"),
+            }
+        }
+    }
+    for (text, object) in [("[1, 2, 3]", false), ("{ z = 1; y = 2; a = 3 }", true)] {
+        let p = program(load(Bindings::new(), text));
+        let root = drive(p.test_request(Want::Complete(p.root()))).unwrap();
+        let error = if object {
+            BTreeMap::<String, Item>::from_gcsl(&root).unwrap_err()
+        } else {
+            Vec::<Item>::from_gcsl(&root).unwrap_err()
+        };
+        assert_eq!(error.to_string(), "first refusal");
+    }
+}
+
+#[test]
 fn a_typed_operation_reports_all_argument_demands_before_it_runs() {
     let text = "extern fn read(n: Int): Int\nextern fn sum(values: List<Int>, extra: Int): Int\nsum([read(1), read(2)], read(3))";
     for typed in [false, true] {

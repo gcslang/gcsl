@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::{
     Answer, Callable, Failure, Float, Handle, HostData, Int, Need, Operation, OperationCall,
-    Pending, Program, Value, View,
+    Pending, Program, Value,
 };
 
 /// A type a typed binding accepts or gives, which the loader checks
@@ -503,10 +503,10 @@ impl<T: FromGcsl> FromGcsl for Vec<T> {
         HostType::List(Box::new(T::accepts()))
     }
     fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
-        let Some(View::List(items)) = handle.plain_view() else {
+        let Some((owner, Value::List(list))) = handle.unmarked() else {
             return Err(Mismatch::new("expected a list"));
         };
-        items.iter().map(T::from_gcsl).collect()
+        owner.convert_items(&list, T::from_gcsl)
     }
 }
 
@@ -554,18 +554,15 @@ impl<T: FromGcsl> FromGcsl for BTreeMap<String, T> {
         HostType::StringMap(Box::new(T::accepts()))
     }
     fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
-        let Some(View::Object(fields)) = handle.plain_view() else {
+        let Some((owner, Value::Object(object))) = handle.unmarked() else {
             return Err(Mismatch::new("expected an object"));
         };
-        fields
-            .into_iter()
-            .map(|(key, value)| {
-                let name = key
-                    .as_name()
-                    .ok_or_else(|| Mismatch::new("expected a string key"))?;
-                Ok((name.to_owned(), T::from_gcsl(&value)?))
-            })
-            .collect()
+        owner.convert_fields(&object, |key, value| {
+            let name = key
+                .as_name()
+                .ok_or_else(|| Mismatch::new("expected a string key"))?;
+            Ok((name.to_owned(), T::from_gcsl(value)?))
+        })
     }
 }
 
@@ -587,7 +584,7 @@ impl<T: HostData> FromGcsl for Arc<T> {
         HostType::of_extern::<T>()
     }
     fn from_gcsl(handle: &Handle) -> Result<Self, Mismatch> {
-        let Some(View::Extern(value)) = handle.plain_view() else {
+        let Some(Value::Extern(value)) = handle.value().map(Value::plain) else {
             return Err(Mismatch::new("expected extern data"));
         };
         let data: Arc<dyn std::any::Any + Send + Sync> = value.data().clone();
