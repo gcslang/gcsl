@@ -15,6 +15,7 @@ const IO_ERROR: &str = "io:Error::Io";
 pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "io" => Some(("io", include_str!("standard/io.gcsl"))),
+        "path" => Some(("path", include_str!("standard/path.gcsl"))),
         "builtins" => Some(("builtins", include_str!("standard/builtins.gcsl"))),
         "inspect" => Some(("inspect", include_str!("standard/inspect.gcsl"))),
         _ => None,

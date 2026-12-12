@@ -1,0 +1,101 @@
+# A path is its text. None of these operations access the file system.
+type Path = distinct String
+
+fn Path(text: String): Path { Path{ text } }
+
+impl Divide<String, Path> for Path {
+    fn divide(other: String): Path throws Error::InvalidArgument {
+        if other.startsWith("/") {
+            throw Error::InvalidArgument{ parameter = "part"; reason = "expected a relative path" }
+        }
+        let base: String = this
+        if base == "" or base.endsWith("/") { Path(base + other) } else { Path(base + "/" + other) }
+    }
+}
+
+let fn dot(name: String): Int? {
+    let pos = name.lastIndexOf(".")
+    if pos == 0 or name == ".." { none } else { pos }
+}
+
+# Bounds come from a successful search in the same string.
+let fn segment(text: String, bounds: Range): String {
+    try text[bounds] catch error { else => abort error }
+}
+
+impl Path {
+    fn isAbsolute(): Bool { (this: String).startsWith("/") }
+
+    # Skip empty components and keep a leading slash as its own part.
+    fn parts(): List<String> {
+        let all = try (this: String).split("/") catch error { else => abort error }
+        let names = all.filter(s => s != "")
+        if this.isAbsolute() { ["/"] + names } else { names }
+    }
+
+    fn parent(): Path? {
+        let text = (this: String).trimEnd("/")
+        let end = text.lastIndexOf("/")
+        if end is None { return none }
+        let parent = segment(text, 0..end).trimEnd("/")
+        Path(if parent == "" { "/" } else { parent })
+    }
+
+    fn name(): String {
+        let text = (this: String).trimEnd("/")
+        let pos = text.lastIndexOf("/")
+        if pos is Int { segment(text, (pos + 1)..text.len()) } else { text }
+    }
+
+    fn stem(): String {
+        let name = this.name()
+        let pos = dot(name)
+        if pos is Int { segment(name, 0..pos) } else { name }
+    }
+
+    fn extension(): String? {
+        let name = this.name()
+        let pos = dot(name)
+        if pos is Int { segment(name, (pos + 1)..name.len()) } else { none }
+    }
+
+    fn withName(name: String): Path {
+        (this.parent() ?? Path("")) / name
+    }
+
+    fn withExtension(extension: String): Path {
+        let stem = this.stem()
+        this.withName(if extension == "" { stem } else { stem + "." + extension })
+    }
+
+    # Normalisation is lexical. Keep unresolved ".." in a relative path.
+    fn normalize(): Path {
+        let mut names: List<String> = []
+        for part in this.parts() {
+            if part == "/" or part == "." { continue }
+            if part == ".." {
+                if names.len() > 0 and names.get(-1) != ".." {
+                    names := names.take(names.len() - 1)
+                    continue
+                }
+                if this.isAbsolute() { continue }
+            }
+            names += [part]
+        }
+        let text = names.join("/")
+        if this.isAbsolute() { Path("/" + text) } else { Path(if text == "" { "." } else { text }) }
+    }
+
+    fn startsWith(base: String): Bool {
+        let parts = Path(base).parts()
+        this.isAbsolute() == Path(base).isAbsolute() and this.parts().take(parts.len()) == parts
+    }
+
+    fn relativeTo(base: String): Path {
+        if not this.startsWith(base) {
+            throw Error::InvalidArgument{ parameter = "base"; reason = "path is not under this base" }
+        }
+        let text = this.parts().skip(Path(base).parts().len()).join("/")
+        Path(if text == "" { "." } else { text })
+    }
+}
