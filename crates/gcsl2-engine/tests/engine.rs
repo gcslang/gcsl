@@ -319,8 +319,13 @@ impl Question<World> for Flaky {
 
     fn compute(&self, cx: &Cx<'_, World>) -> Result<u32, CutShort> {
         let attempt = cx.env().attempts.fetch_add(1, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(50));
-        assert!(attempt > 0, "the first attempt fails");
+        if attempt == 0 {
+            // The first caller owns the question. Let the second ask
+            // now, giving it time to enter the wait before we unwind.
+            cx.env().barrier.as_ref().unwrap().wait();
+            thread::sleep(Duration::from_millis(50));
+            panic!("the first attempt fails");
+        }
         Ok(7)
     }
 
@@ -331,16 +336,20 @@ impl Question<World> for Flaky {
 
 #[test]
 fn a_computation_that_panics_does_not_leave_others_waiting() {
-    let engine = Engine::new(World::default());
+    let engine = Engine::new(World {
+        barrier: Some(Barrier::new(2)),
+        ..World::default()
+    });
     let (first, second) = thread::scope(|scope| {
         let first = scope.spawn(|| engine.ask(&Flaky));
-        thread::sleep(Duration::from_millis(10));
-        let second = scope.spawn(|| engine.ask(&Flaky));
-        (first.join(), second.join())
+        engine.env().barrier.as_ref().unwrap().wait();
+        let second = engine.ask(&Flaky);
+        (first.join(), second)
     });
     assert!(first.is_err());
-    assert_eq!(second.unwrap(), 7);
+    assert_eq!(second, 7);
     assert_eq!(engine.ask(&Flaky), 7);
+    assert_eq!(engine.env().attempts.load(Ordering::SeqCst), 2);
 }
 
 /// Jobs run on threads of the test's own, as a host's would be.
