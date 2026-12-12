@@ -8,6 +8,9 @@ use std::sync::Arc;
 
 use super::{Literal, NamedTy, ObjectTy, Origins, Ty, merge_origins, same_fields, same_member};
 
+/// Small unions use direct comparisons to avoid the cost of an index.
+const INDEX_THRESHOLD: usize = 16;
+
 impl Ty {
     /// The union of `members`, simplified: nested unions are flattened,
     /// `Never` and repeats are dropped, and so is any member that fits
@@ -27,7 +30,7 @@ impl Ty {
             }
         }
         let flat = join_implicit(flat);
-        if flat.len() >= 16 && disjoint_records(&flat) {
+        if flat.len() >= INDEX_THRESHOLD && disjoint_records(&flat) {
             return Ty::Union(flat.into());
         }
         // Literals once each; other members compared with each other.
@@ -57,7 +60,7 @@ impl Ty {
         // records or tuples. Neither can hold a scalar literal. An object
         // with a spread can stand for its type parameter, so keep those
         // alongside aliases and other potential holders.
-        if literals.len() >= 16 && others.len() >= 16 {
+        if literals.len() >= INDEX_THRESHOLD && others.len() >= INDEX_THRESHOLD {
             let holders: Vec<_> = others
                 .iter()
                 .filter_map(|(_, ty)| match ty {
@@ -160,8 +163,27 @@ struct RecordIndex {
 }
 
 struct RecordRow {
+    /// First equivalent row, including this one. Absent for wider types.
     first: Option<usize>,
+    /// The bucket of possible holders. Zero for an unpartitioned union.
     group: usize,
+}
+
+/// A scalar discriminant, including the single value `none`.
+#[derive(PartialEq, Eq, Hash)]
+enum Scalar<'a> {
+    Literal(&'a Literal),
+    None,
+}
+
+impl<'a> Scalar<'a> {
+    fn of(ty: &'a Ty) -> Option<Self> {
+        match ty {
+            Ty::Literal(value) => Some(Self::Literal(value)),
+            Ty::None => Some(Self::None),
+            _ => None,
+        }
+    }
 }
 
 /// Discriminants whose strict fitting is equality. Plain nested records
@@ -170,9 +192,9 @@ struct RecordRow {
 /// don't expand it into a key for every row.
 #[derive(PartialEq, Eq, Hash)]
 enum Discriminant<'a> {
-    Scalar(Option<&'a Literal>),
-    Record(Vec<(&'a str, Option<&'a Literal>)>),
-    Tuple(Vec<Option<&'a Literal>>),
+    Scalar(Scalar<'a>),
+    Record(Vec<(&'a str, Scalar<'a>)>),
+    Tuple(Vec<Scalar<'a>>),
     Ignored,
 }
 
@@ -191,13 +213,6 @@ impl ObjectTy {
 impl<'a> Discriminant<'a> {
     fn of(ty: &'a Ty) -> Option<Self> {
         const MAX_ITEMS: usize = 32;
-        fn scalar(ty: &Ty) -> Option<Option<&Literal>> {
-            match ty {
-                Ty::Literal(value) => Some(Some(value)),
-                Ty::None => Some(None),
-                _ => None,
-            }
-        }
         match ty {
             Ty::Object(row)
                 if row.is_plain()
@@ -206,15 +221,15 @@ impl<'a> Discriminant<'a> {
             {
                 let mut fields = Vec::with_capacity(row.fields.len());
                 for (name, ty) in &row.fields {
-                    fields.push((&**name, scalar(ty)?));
+                    fields.push((&**name, Scalar::of(ty)?));
                 }
                 sort_record(&mut fields)?;
                 Some(Self::Record(fields))
             }
             Ty::Tuple(items) if items.len() <= MAX_ITEMS => Some(Self::Tuple(
-                items.iter().map(scalar).collect::<Option<_>>()?,
+                items.iter().map(Scalar::of).collect::<Option<_>>()?,
             )),
-            _ => scalar(ty).map(Self::Scalar),
+            _ => Scalar::of(ty).map(Self::Scalar),
         }
     }
 }
@@ -228,27 +243,15 @@ fn sort_record<T>(fields: &mut [(&str, T)]) -> Option<()> {
 
 impl RecordIndex {
     fn new(members: &[(usize, Ty)]) -> Self {
-        if members.len() < 16
+        if members.len() < INDEX_THRESHOLD
             || !members
                 .iter()
                 .any(|(_, ty)| matches!(ty, Ty::Object(_) | Ty::Tuple(_)))
         {
             return Self::default();
         }
-        let mut exact = HashMap::new();
-        let mut tuples = HashMap::new();
-        let mut rows = Vec::with_capacity(members.len());
-        let mut wider = 0;
-        for (i, (_, ty)) in members.iter().enumerate() {
-            let first = match ty {
-                Ty::Tuple(_) => Discriminant::of(ty).map(|key| *tuples.entry(key).or_insert(i)),
-                _ => Self::key(ty, None).map(|key| *exact.entry(key).or_insert(i)),
-            };
-            wider += usize::from(first.is_none());
-            rows.push(RecordRow { first, group: 0 });
-        }
-        drop((exact, tuples));
-        if wider >= 16
+        let (mut rows, wider) = Self::first_occurrences(members);
+        if wider >= INDEX_THRESHOLD
             && let Some(ids) = Self::partition(members)
         {
             for (row, id) in rows.iter_mut().zip(ids) {
@@ -263,11 +266,29 @@ impl RecordIndex {
             if wider > 0 {
                 groups[row.group].all.push(i);
             }
-            if row.first.is_none() {
+            // Only exact rows consult the separate list of wider holders.
+            if wider < members.len() && row.first.is_none() {
                 groups[row.group].wider.push(i);
             }
         }
         Self { rows, groups }
+    }
+
+    /// Release exact keys before building any secondary index.
+    fn first_occurrences(members: &[(usize, Ty)]) -> (Vec<RecordRow>, usize) {
+        let mut records = HashMap::new();
+        let mut tuples = HashMap::new();
+        let mut rows = Vec::with_capacity(members.len());
+        let mut wider = 0;
+        for (i, (_, ty)) in members.iter().enumerate() {
+            let first = match ty {
+                Ty::Tuple(_) => Discriminant::of(ty).map(|key| *tuples.entry(key).or_insert(i)),
+                _ => Self::key(ty, None).map(|key| *records.entry(key).or_insert(i)),
+            };
+            wider += usize::from(first.is_none());
+            rows.push(RecordRow { first, group: 0 });
+        }
+        (rows, wider)
     }
 
     /// Without a mask, accept only exact literal rows. With one, ignore
