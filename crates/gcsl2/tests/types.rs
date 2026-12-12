@@ -116,6 +116,23 @@ fn types_take_types() {
 }
 
 #[test]
+fn a_generic_method_can_infer_from_a_shared_receiver() {
+    use std::fmt::Write;
+
+    let mut text = String::from("let v0 = 7\n");
+    for i in 0..12 {
+        writeln!(text, "let v{} = {{ a = v{i}; b = v{i} }}", i + 1).unwrap();
+    }
+    writeln!(
+        text,
+        "let result = [v12].map(x => x{})\n[result, typeof result]",
+        ".a.b".repeat(6)
+    )
+    .unwrap();
+    assert_eq!(value(&text), "[[7], List<7>]");
+}
+
+#[test]
 fn inference_through_recursive_aliases_stops_at_a_repeated_pair() {
     let read = "type Node<T> = { value: T; next: Node<T>? }
 fn read<T>(n: Node<T>): T { n.value }

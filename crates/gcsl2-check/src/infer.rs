@@ -659,24 +659,5 @@ fn without_fields(arg: &Ty, object: &ObjectTy) -> Ty {
 
 /// Whether `ty` mentions any of `vars`.
 pub(crate) fn mentions(ty: &Ty, vars: &[Arc<TypeVar>]) -> bool {
-    let each = |ty: &Ty| mentions(ty, vars);
-    match ty {
-        Ty::Var(var) => vars.iter().any(|known| known.id() == var.id()),
-        Ty::Named(named) => named.args.iter().any(each),
-        Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => each(inner),
-        Ty::Tuple(items) | Ty::Union(items) => items.iter().any(each),
-        Ty::Object(object) => {
-            object.spreads().iter().any(each)
-                || object.fields().iter().any(|(_, ty)| each(ty))
-                || object
-                    .keyed_fields()
-                    .iter()
-                    .chain(object.rests())
-                    .any(|(key, value)| each(key) || each(value))
-        }
-        Ty::Function(function) => {
-            function.params.iter().any(|param| each(&param.ty)) || each(&function.result)
-        }
-        _ => false,
-    }
+    ty.any_var(|var| vars.iter().any(|known| known.id() == var.id()))
 }

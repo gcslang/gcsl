@@ -1717,9 +1717,8 @@ impl Branch {
 }
 
 /// Questions about the syntax of a type, without unfolding aliases.
-#[derive(Clone, Copy)]
-enum Part {
-    Var,
+enum Part<'a> {
+    Var(&'a mut dyn FnMut(&Arc<TypeVar>) -> bool),
     Lambda,
     Use,
 }
@@ -1745,13 +1744,13 @@ impl Visits {
     }
 }
 
-struct Search {
-    part: Part,
+struct Search<'a> {
+    part: Part<'a>,
     visits: Visits,
 }
 
-impl Search {
-    fn new(part: Part) -> Self {
+impl<'a> Search<'a> {
+    fn new(part: Part<'a>) -> Self {
         Self {
             part,
             visits: Visits::default(),
@@ -1763,7 +1762,10 @@ impl Search {
             return false;
         }
         match ty {
-            Ty::Var(_) => matches!(self.part, Part::Var),
+            Ty::Var(var) => match &mut self.part {
+                Part::Var(found) => found(var),
+                _ => false,
+            },
             Ty::Lambda(_) => matches!(self.part, Part::Lambda),
             Ty::Named(named) => match self.part {
                 Part::Use => !named.def.is_implicit(),
@@ -1783,7 +1785,7 @@ impl Search {
             Ty::Function(function) => {
                 function.params.iter().any(|param| self.in_type(&param.ty))
                     || self.in_type(&function.result)
-                    || (!matches!(self.part, Part::Var)
+                    || (!matches!(self.part, Part::Var(_))
                         && function
                             .throws
                             .as_ref()
@@ -1791,6 +1793,36 @@ impl Search {
             }
             _ => false,
         }
+    }
+}
+
+/// Within a substitution the input stays borrowed and the mapping stays
+/// fixed. Reuse transformed branches of a large signature, particularly
+/// when a generic method already contains its receiver's inferred fields.
+struct Substitution<'a> {
+    replacement: &'a dyn Fn(&DeclId) -> Option<Ty>,
+    visits: usize,
+    made: Option<HashMap<Branch, Ty>>,
+}
+
+impl Substitution<'_> {
+    fn apply(&mut self, ty: &Ty) -> Ty {
+        self.visits += 1;
+        if let Some(made) = &self.made
+            && let Some(key) = Branch::of(ty)
+            && let Some(known) = made.get(&key)
+        {
+            return known.clone();
+        }
+        let result = ty.substitute_parts(self);
+        if self.visits > 32
+            && let Some(key) = Branch::of(ty)
+        {
+            self.made
+                .get_or_insert_default()
+                .insert(key, result.clone());
+        }
+        result
     }
 }
 
@@ -1923,9 +1955,18 @@ impl Ty {
     /// particular, a method need not construct a widened `This` for
     /// every field of its receiver if its signature never uses it.
     pub(crate) fn substitute_with(&self, replacement: &dyn Fn(&DeclId) -> Option<Ty>) -> Ty {
-        let each = |ty: &Ty| ty.substitute_with(replacement);
+        Substitution {
+            replacement,
+            visits: 0,
+            made: None,
+        }
+        .apply(self)
+    }
+
+    fn substitute_parts(&self, substitution: &mut Substitution<'_>) -> Ty {
+        let mut each = |ty: &Ty| substitution.apply(ty);
         match self {
-            Ty::Var(var) => replacement(&var.id).unwrap_or_else(|| self.clone()),
+            Ty::Var(var) => (substitution.replacement)(&var.id).unwrap_or_else(|| self.clone()),
             Ty::List(element) => Ty::List(Arc::new(each(element))),
             Ty::Tuple(items) => Ty::Tuple(items.iter().map(each).collect()),
             Ty::Object(object) => {
@@ -1946,7 +1987,7 @@ impl Ty {
                 }
                 let base = Ty::Object(Arc::new(ObjectTy::spreading(spreads, Vec::new())));
                 let combined = spread_into(&base, &result);
-                let pairs = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
+                let mut pairs = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
                     pairs
                         .iter()
                         .map(|(key, ty)| (each(key), each(ty)))
@@ -2099,49 +2140,23 @@ impl Ty {
     /// that a recursive constraint such as `T: Add<T, T>` stops.
     pub(crate) fn vars_as_bounds(&self) -> Ty {
         let mut bounds = HashMap::new();
-        self.each_var(&mut |var| {
+        self.any_var(|var| {
             bounds
                 .entry(var.id.clone())
                 .or_insert_with(|| var.bound().vars_as_any());
+            false
         });
         self.substitute(&bounds)
     }
 
-    /// Calls `found` with each type parameter this type holds, anywhere in
-    /// it but a declared type's meaning.
-    fn each_var(&self, found: &mut dyn FnMut(&Arc<TypeVar>)) {
-        match self {
-            Ty::Var(var) => found(var),
-            Ty::Named(named) => named.args.iter().for_each(|arg| arg.each_var(found)),
-            Ty::List(inner) | Ty::Type(inner) | Ty::Exact(inner) => inner.each_var(found),
-            Ty::Tuple(items) | Ty::Union(items) => {
-                items.iter().for_each(|item| item.each_var(found))
-            }
-            Ty::Object(object) => {
-                for (_, ty) in object.fields.iter() {
-                    ty.each_var(found);
-                }
-                for spread in object.spreads.iter() {
-                    spread.each_var(found);
-                }
-                for (key, ty) in object.keyed.iter().chain(&object.rests) {
-                    key.each_var(found);
-                    ty.each_var(found);
-                }
-            }
-            Ty::Function(function) => {
-                for param in &function.params {
-                    param.ty.each_var(found);
-                }
-                function.result.each_var(found);
-            }
-            _ => {}
-        }
+    /// Visit type parameters outside declared meanings until one matches.
+    pub(crate) fn any_var(&self, mut found: impl FnMut(&Arc<TypeVar>) -> bool) -> bool {
+        Search::new(Part::Var(&mut found)).in_type(self)
     }
 
     /// Whether this type holds a type parameter outside a declared type's meaning.
     pub(crate) fn holds_var(&self) -> bool {
-        Search::new(Part::Var).in_type(self)
+        self.any_var(|_| true)
     }
 
     /// Whether this type names a lambda checked at each call, anywhere in
