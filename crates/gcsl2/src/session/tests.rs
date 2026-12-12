@@ -751,14 +751,6 @@ fn errors(result: io::Result<String>) -> String {
     result.unwrap_or_else(|error| format!("error {:?}: {error}", error.kind()))
 }
 
-/// After every random edit of a long sequence, a session gives what a
-/// one-shot function gives for the same files: checking and analyzing the
-/// module, classifying a path, and checking and analyzing what a file
-/// reaches.
-///
-/// It runs two seeds of 110 edits; `GCSL2_SESSION_SEEDS` and
-/// `GCSL2_SESSION_ROUNDS` give more of each, and `GCSL2_SESSION_FIRST`
-/// the first seed, to search further.
 #[test]
 fn body_edits_only_recheck_the_affected_units() {
     let top = Path::new("/proj");
@@ -803,6 +795,50 @@ fn body_edits_only_recheck_the_affected_units() {
     assert!(!session.computations().contains_key("ReusedDefinition"));
 }
 
+#[test]
+fn a_member_imported_as_a_file_invalidates_both_sets_of_users() {
+    let top = Path::new("/proj");
+    let path = Path::new("/proj/a/file.gcsl");
+    let host = Arc::new(
+        MemoryHost::new()
+            .with_file("/proj/mod.gcsl", "")
+            .with_file(path, "fn val() { 1 }")
+            .with_file("/proj/b/main.gcsl", "import a\nfn useA(): Int { a.val() }")
+            .with_file(
+                "/proj/c/other.gcsl",
+                "import \"../a/file.gcsl\"\nfn useB(): Int { file.val() }",
+            )
+            .with_file("/proj/d/lib.gcsl", "fn other() { 2 }"),
+    );
+    let mut session = Session::new(host.clone(), &Options::new());
+    let mut fresh = Session::new(host, &Options::new());
+    assert!(
+        session
+            .analyze_module(&Sequential, top)
+            .unwrap()
+            .diagnostics
+            .is_empty()
+    );
+    for s in [&mut session, &mut fresh] {
+        s.set_text(path, "fn val() { \"x\" }");
+    }
+    let edited = session.analyze_module(&Threads(3), top).unwrap();
+    let expected = fresh.analyze_module(&Sequential, top).unwrap();
+    assert_eq!(expected.diagnostics.len(), 2);
+    assert_eq!(
+        edited.canonical(&session.sources()),
+        expected.canonical(&fresh.sources())
+    );
+}
+
+/// After every random edit of a long sequence, a session gives what a
+/// one-shot function gives for the same files: checking and analyzing the
+/// module, classifying a path, and checking and analyzing what a file
+/// reaches.
+///
+/// It runs two seeds of 110 edits. `GCSL2_SESSION_SEEDS` and
+/// `GCSL2_SESSION_ROUNDS` give more of each, and `GCSL2_SESSION_FIRST`
+/// the first seed, to search further.
 #[test]
 fn a_session_gives_what_a_one_shot_function_gives_after_any_edits() {
     random_edits(false);

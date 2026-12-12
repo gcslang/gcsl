@@ -90,6 +90,13 @@ impl Declared {
                 users[parent.index()].push(id);
             }
             for file in &unit.files {
+                // An explicit file import can load a member of a
+                // directory as a separate unit too. Its spans then have
+                // two owners and unit_of can identify only one. Neither
+                // the edit nor the import edges would be unambiguous.
+                if self.modules.unit_of(file.file) != Some(id) {
+                    return;
+                }
                 if let Some(prelude) = file.prelude {
                     users[prelude.index()].push(id);
                 }
