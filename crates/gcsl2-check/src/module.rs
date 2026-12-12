@@ -460,7 +460,9 @@ pub(crate) enum Progress {
     Checked,
 }
 
-/// What the checker keeps about a unit.
+/// What the checker keeps about a unit. Each independent definition
+/// takes its own copy when entering the unit. Share the declaration
+/// tables and the lazy index of bound names across those copies.
 #[derive(Clone)]
 pub(crate) struct UnitState {
     /// The root body of its fragment of the program, whose slots are its
@@ -479,19 +481,19 @@ pub(crate) struct UnitState {
     /// The names its files declare publicly at their top level, found
     /// from their syntax, and where, with those its `export`s share: those
     /// a read can find once it is checked.
-    pub(crate) public: HashMap<Arc<str>, Span>,
+    pub(crate) public: Arc<HashMap<Arc<str>, Span>>,
     /// The names its files declare themselves, without those its exports
     /// share: they hide names an `import *` brings.
-    pub(crate) declared: HashSet<Arc<str>>,
+    pub(crate) declared: Arc<HashSet<Arc<str>>>,
     /// The names its top-level bindings bind, publicly or privately:
     /// those that only checking its statements declares. Found the first
     /// time a computation that answers for one definition needs them: see
     /// [`Checker::unit_binds`].
-    pub(crate) bound: std::sync::OnceLock<Arc<HashSet<Arc<str>>>>,
+    pub(crate) bound: Arc<std::sync::OnceLock<HashSet<Arc<str>>>>,
     /// Its statements, in the order they are checked, each as the file it
     /// is in and its place among that file's statements: see
     /// [`Checker::unit_statements`].
-    pub(crate) statements: Vec<(FileId, u32)>,
+    pub(crate) statements: Arc<[(FileId, u32)]>,
     /// The names its statements that are not definitions read.
     pub(crate) reads: Arc<[Arc<str>]>,
     /// The guards at its top level, which run before its object is given,
@@ -1672,12 +1674,10 @@ impl Checker<'_> {
         self.units[id.index()]
             .bound
             .get_or_init(|| {
-                let bound = self
-                    .unit_statements(id)
+                self.unit_statements(id)
                     .iter()
                     .filter_map(|(_, statement)| name_bound(statement))
-                    .collect();
-                Arc::new(bound)
+                    .collect()
             })
             .contains(name)
     }
@@ -1863,9 +1863,9 @@ impl Checker<'_> {
                 },
                 object: None,
                 making: false,
-                public,
-                declared,
-                bound: std::sync::OnceLock::new(),
+                public: Arc::new(public),
+                declared: Arc::new(declared),
+                bound: Arc::default(),
                 reads: found.reads.clone().into(),
                 statements,
                 guards: Vec::new(),
@@ -1974,7 +1974,7 @@ impl Checker<'_> {
         if let Some(given) = given {
             for (index, shared) in given.into_iter().enumerate() {
                 if let Some(shared) = shared {
-                    self.units[index].public = shared.public.iter().cloned().collect();
+                    self.units[index].public = Arc::new(shared.public.iter().cloned().collect());
                 }
             }
             return;
@@ -2008,7 +2008,7 @@ impl Checker<'_> {
             .collect();
         let shared = crate::shared::share(&members, &std::collections::BTreeMap::new());
         for (index, shared) in shared.into_iter().enumerate() {
-            self.units[index].public = shared.public.iter().cloned().collect();
+            self.units[index].public = Arc::new(shared.public.iter().cloned().collect());
         }
     }
 

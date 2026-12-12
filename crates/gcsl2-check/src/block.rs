@@ -187,9 +187,39 @@ struct SpreadEntry {
     origins: Option<crate::ty::Origins>,
 }
 
-/// A block's names and fields.
+/// A block's names and fields. A definition enters the enclosing scopes
+/// by moving them onto its own stack. Share their contents until a write
+/// so checking each function doesn't copy every declaration in the file.
 #[derive(Clone, Default)]
-pub(crate) struct Scope {
+pub(crate) struct Scope(Arc<ScopeData>);
+
+impl std::ops::Deref for Scope {
+    type Target = ScopeData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Scope {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+#[test]
+fn entering_an_enclosing_scope_shares_names_until_a_checker_changes_them() {
+    let mut scope = Scope::default();
+    scope.names.insert("original".into(), BindingId(1));
+    let mut copy = scope.clone();
+    assert!(Arc::ptr_eq(&scope.0, &copy.0));
+    copy.names.insert("local".into(), BindingId(2));
+    assert_eq!(copy.names["original"], BindingId(1));
+    assert!(!scope.names.contains_key("local"));
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ScopeData {
     pub(crate) names: HashMap<Arc<str>, BindingId>,
     /// Whether it is a unit's scope, whose files' top-level `let`s and
     /// imports are private to each: see [`crate::module`].
@@ -339,10 +369,10 @@ impl Scope {
         if !unchanged {
             return None;
         }
-        let mut added = Scope {
+        let mut added = ScopeData {
             unit: self.unit,
             object: self.object && !before.object,
-            ..Scope::default()
+            ..ScopeData::default()
         };
         for (name, id) in &self.names {
             if before.names.get(name) != Some(id) {
@@ -364,12 +394,13 @@ impl Scope {
         added.fields = self.fields[before.fields.len()..].to_vec();
         added.definitions = self.definitions[before.definitions.len()..].to_vec();
         added.warned = self.warned.difference(&before.warned).cloned().collect();
-        Some(added)
+        Some(Scope(Arc::new(added)))
     }
 
     /// Adds what `added`, what one statement added to this unit's scope
     /// ([`added_since`](Self::added_since)), has.
     pub(crate) fn add(&mut self, added: Scope) {
+        let added = Arc::unwrap_or_clone(added.0);
         self.names.extend(added.names);
         for (file, names) in added.private {
             self.private.entry(file).or_default().extend(names);
@@ -1560,7 +1591,7 @@ impl Checker<'_> {
     pub(crate) fn pop_scope(&mut self) {
         let scope = self.scopes.scopes.pop().expect("a block is being checked");
         let mut warnings = Vec::new();
-        for id in scope.declared {
+        for &id in &scope.declared {
             if self.near_syntax_error(self.scopes.bindings[id.0].name_span) {
                 continue;
             }
