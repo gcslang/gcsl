@@ -470,7 +470,7 @@ member, neither more specific, and that is an error.
 ## The language's behaviors
 
 The language's operators, comparisons, `in`, `[…]`, and `for` go through
-traits in the [prelude](~gcsl2/language/the-prelude#the-languages-behaviors),
+traits in the [prelude](~gcsl2/language/the-prelude#the-language-s-behaviors),
 so a type of your own can take part in them with an `impl`. The language's
 own rules for numbers, strings, and booleans come first, and a type of its
 own uses its payload's behavior unless it has an `impl` of its own.

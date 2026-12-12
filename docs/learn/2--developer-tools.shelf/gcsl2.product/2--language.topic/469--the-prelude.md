@@ -150,7 +150,7 @@ and strings are iterators. `Iterable` has default methods, such as `map`,
 `isAny` and `sort`, which every iterable has, a type of your own with an
 `impl` of it included: see
 [Iterable Methods](~gcsl2/language/iterable-methods). See
-[Traits and methods](~gcsl2/language/traits-and-methods#the-languages-behaviors)
+[Traits and methods](~gcsl2/language/traits-and-methods#the-language-s-behaviors)
 for implementing them.
 
 ## Error

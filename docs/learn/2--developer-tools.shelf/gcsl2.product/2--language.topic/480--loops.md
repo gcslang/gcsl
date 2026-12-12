@@ -40,7 +40,7 @@ An object needs both names. A range and a string take one name.
 `for` also iterates any value whose type implements `Iterable`, such as a
 type of your own, taking each item its iterator gives, and its position
 too with two names. It iterates a `Stream` in order, taking one name. See
-[Traits and methods](~gcsl2/language/traits-and-methods#the-languages-behaviors).
+[Traits and methods](~gcsl2/language/traits-and-methods#the-language-s-behaviors).
 
 An object's fields are taken in order. A field declared with a name has
 that name, as a string, for its key, and any other field has the value it

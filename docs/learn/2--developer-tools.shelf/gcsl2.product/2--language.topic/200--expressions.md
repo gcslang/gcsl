@@ -139,7 +139,7 @@ A type of your own can give an operator a meaning with an `impl` of its
 trait, such as `Add` for `+`, and so can `in`, `[…]`, and the
 comparisons. The left operand's type, or for `in` the right's, decides.
 See
-[Traits and methods](~gcsl2/language/traits-and-methods#the-languages-behaviors).
+[Traits and methods](~gcsl2/language/traits-and-methods#the-language-s-behaviors).
 
 ## Comparisons
 

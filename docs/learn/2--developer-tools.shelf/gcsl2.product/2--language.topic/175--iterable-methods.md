@@ -46,7 +46,7 @@ Naturals{ 0 }.map(n => n * n).take(4)    # [0, 1, 4, 9]
 
 `chunk` and `windows` throw `Error::InvalidArgument` for a size below one.
 A `count` below zero counts as zero. `unique` compares keys with `==`, so a
-type's own [`Equatable`](~gcsl2/language/traits-and-methods#the-languages-behaviors)
+type's own [`Equatable`](~gcsl2/language/traits-and-methods#the-language-s-behaviors)
 decides which are equal. `by` is a key function, and can be given first by
 position: `names.unique(n => n.lower())`. `unique` finds each key among
 those it has kept as an object finds a key, so its time grows only a
@@ -75,7 +75,7 @@ other one by one.
 `first`, `last`, `get`, `findIndex`, `indexOf`, `min`, and `max` give `none`
 when there is no such item. `min` and `max` give the first of several equal
 items, and need items, or keys, that are
-[`Comparable`](~gcsl2/language/traits-and-methods#the-languages-behaviors).
+[`Comparable`](~gcsl2/language/traits-and-methods#the-language-s-behaviors).
 Without `by`, the items themselves must be comparable.
 
 `isAny`, `isAll`, `first`, `findIndex` and `indexOf` stop at the item that

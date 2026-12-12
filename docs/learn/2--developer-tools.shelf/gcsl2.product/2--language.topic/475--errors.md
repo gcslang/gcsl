@@ -51,7 +51,7 @@ The language's own failures are members too. Each has a message:
 | `Error::DuplicateKey` | An object given two fields with one computed key | `key` |
 | `Error::WrongThis` | A method found while the program runs, given a value of another type | `method`, `expected` |
 | `Error::DependsOnItself` | A value whose computation needs itself | None |
-| `Error::EqualityLoop` | Comparing two values by their [`equalBy()`](~gcsl2/language/traits-and-methods#the-languages-behaviors), which led back to a value of their own type | `name` |
+| `Error::EqualityLoop` | Comparing two values by their [`equalBy()`](~gcsl2/language/traits-and-methods#the-language-s-behaviors), which led back to a value of their own type | `name` |
 | `Error::Assertion` | A false [`assert`](~gcsl2/language/assertions-and-guards) | `condition`, `parts`, `detail`, `report` |
 | `Error::Message` | `throw "text"` | Its payload is the text |
 

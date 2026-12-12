@@ -255,6 +255,6 @@ items. Parenthesize a range literal to call a method on the whole range.
 | `hasEnd()` | Whether the range's end is written. | `(1..5).hasEnd()` | `true` |
 
 A range written in brackets can leave out an end, as in `xs[2..]`. An
-[`impl` of `Index`](~gcsl2/language/traits-and-methods#the-languages-behaviors)
+[`impl` of `Index`](~gcsl2/language/traits-and-methods#the-language-s-behaviors)
 can be given one, and `hasStart()` and `hasEnd()` say which ends it has:
 `start()` or `end()` of an end left out stops the program.
