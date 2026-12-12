@@ -136,15 +136,15 @@ impl Spelling {
     /// Insertions, deletions, substitutions and swaps of adjacent
     /// characters. None if the distance exceeds `limit`.
     fn distance(&mut self, candidate: &str, limit: usize) -> Option<usize> {
-        let name = &self.name;
-        let n = name.len();
+        let mut name = self.name.as_slice();
         let m = candidate.chars().count();
-        if n.abs_diff(m) > limit {
+        let difference = name.len().abs_diff(m);
+        if difference > limit {
             return None;
         }
-        if n.abs_diff(m) == limit {
+        if difference == limit {
             // All edits must be insertions or all deletions.
-            let fits = if n >= m {
+            let fits = if name.len() >= m {
                 let mut longer = name.iter();
                 candidate.chars().all(|c| longer.any(|&x| x == c))
             } else {
@@ -153,18 +153,28 @@ impl Spelling {
             };
             return fits.then_some(limit);
         }
-        if n == 0 || m == 0 {
-            return Some(n.max(m));
+        // Editing a common prefix cannot improve the distance, even with
+        // adjacent swaps. Keep repeated package prefixes out of the table.
+        let mut chars = candidate.chars().peekable();
+        while let Some((first, rest)) = name.split_first()
+            && chars.next_if_eq(first).is_some()
+        {
+            name = rest;
         }
+        if name.is_empty() || chars.peek().is_none() {
+            return Some(difference);
+        }
+        let n = name.len();
         let [mut before, mut previous, mut row] = self.rows.each_mut();
+        // Size for the original name once, then use just the suffix width.
         for buffer in [&mut *before, &mut *previous, &mut *row] {
-            buffer.resize(n + 1, 0);
+            buffer.resize(self.name.len() + 1, 0);
         }
-        for (j, value) in previous.iter_mut().enumerate() {
+        for (j, value) in previous[..=n].iter_mut().enumerate() {
             *value = j;
         }
         let mut last = None;
-        for (at, c) in candidate.chars().enumerate() {
+        for (at, c) in chars.enumerate() {
             let i = at + 1;
             // Outside this band the difference in prefix lengths alone
             // costs too much. Set the two edges before reusing a row.
@@ -305,6 +315,14 @@ mod tests {
                 }
             }
         }
+        names.extend([
+            "lib-γ-system-base".to_owned(),
+            "lib-γ-system-bsae".to_owned(),
+            "lib-γ-system-bases".to_owned(),
+            "lib-γ-system-".to_owned(),
+            "lib-γ-sysetm-base".to_owned(),
+            "lib-γ-system-bé".to_owned(),
+        ]);
         for a in &names {
             let mut spelling = Spelling::new(a);
             for b in &names {
