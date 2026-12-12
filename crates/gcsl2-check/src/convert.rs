@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use gcsl2_runtime::ir::Coercion;
 
-use crate::ty::{AliasPair, Branch};
+use crate::ty::Branch;
 use crate::{Checker, Ty, TypeDef};
 
 mod branches;
@@ -39,11 +39,31 @@ struct AliasPlans {
     groups: HashMap<Vec<*const TypeDef>, Option<Arc<Coercion>>>,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum PlanKey {
+    Alias(*const TypeDef),
+    Inferred(Branch),
+}
+
+impl PlanKey {
+    fn of(ty: &Ty) -> Option<Self> {
+        ty.fixed_alias()
+            .map(Self::Alias)
+            .or_else(|| Branch::shared(ty).map(Self::Inferred))
+    }
+}
+
+struct FieldPlan {
+    // A field can come from a temporary union. Keep both keys alive.
+    _types: (Ty, Ty),
+    plan: Option<Arc<Coercion>>,
+}
+
 /// For a conversion from a known type, the source, target and whether
 /// fields are stripped all matter.
 #[derive(Default)]
 struct FieldPlans {
-    cached: HashMap<(AliasPair, bool), Option<Arc<Coercion>>>,
+    cached: HashMap<(PlanKey, PlanKey, bool), FieldPlan>,
     /// A bound guarantees the listed fields, but can hide additional
     /// fields, including in objects nested inside it.
     through_bound: bool,
@@ -375,7 +395,7 @@ impl Checker<'_> {
         )
     }
 
-    /// A pair of declarations can occur repeatedly below the same
+    /// A pair of shared types can occur repeatedly below the same
     /// record or tuple. A recursive comparison starts a separate walk:
     /// its answer can depend on which comparisons are in progress.
     fn field_plan(
@@ -385,13 +405,21 @@ impl Checker<'_> {
         strip: bool,
         plans: &mut FieldPlans,
     ) -> Option<Arc<Coercion>> {
-        let key = AliasPair::of(source, target).map(|pair| (pair, strip));
-        if let Some(plan) = key.and_then(|pair| plans.cached.get(&pair)) {
-            return plan.clone();
+        let key = PlanKey::of(source)
+            .zip(PlanKey::of(target))
+            .map(|(a, b)| (a, b, strip));
+        if let Some(saved) = key.and_then(|pair| plans.cached.get(&pair)) {
+            return saved.plan.clone();
         }
         let plan = self.coerce_with(source, target, strip, plans).map(Arc::new);
         if let Some(pair) = key {
-            plans.cached.insert(pair, plan.clone());
+            plans.cached.insert(
+                pair,
+                FieldPlan {
+                    _types: (source.clone(), target.clone()),
+                    plan: plan.clone(),
+                },
+            );
         }
         plan
     }
@@ -954,6 +982,39 @@ mod tests {
 
     fn alias(def: &Arc<TypeDef>) -> Ty {
         Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![])))
+    }
+
+    #[test]
+    fn converting_between_inferred_records_shares_work_including_no_ops() {
+        fn tree(mut leaf: Ty) -> Ty {
+            for _ in 0..12 {
+                leaf = Ty::Object(Arc::new(ObjectTy::new(vec![
+                    ("left".into(), leaf.clone()),
+                    ("right".into(), leaf),
+                ])));
+            }
+            leaf
+        }
+        let mut checker = checker();
+        let mut plans = FieldPlans::default();
+        let source = tree(Ty::Int);
+        assert!(
+            checker
+                .coerce_with(&source, &tree(Ty::Int), true, &mut plans)
+                .is_none()
+        );
+        assert_eq!(plans.cached.len(), 11);
+        let plan = checker
+            .coerce_with(&source, &tree(Ty::Float), true, &mut plans)
+            .unwrap();
+        let Coercion::Object { fields, .. } = &plan else {
+            panic!("a record")
+        };
+        assert!(Arc::ptr_eq(
+            fields[0].as_ref().unwrap(),
+            fields[1].as_ref().unwrap()
+        ));
+        assert!(plan.converts_to_float(None));
     }
 
     #[test]
