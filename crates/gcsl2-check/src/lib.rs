@@ -596,7 +596,7 @@ fn unused_bundled_methods_are_declared_without_checking_their_bodies() {
 /// The result of checking.
 #[derive(Debug)]
 pub struct Checked {
-    /// The program, if there were no errors.
+    /// The program, if linking was requested and there were no errors.
     pub program: Option<Program>,
     /// The type of the program's value.
     pub ty: Ty,
@@ -826,9 +826,9 @@ impl Declared {
         self.graph.as_ref()?.groups.get(&definition).cloned()
     }
 
-    /// Makes the computations over it build no fragment for what they
-    /// answer: for a request that links no program, as checking a whole
-    /// module does, which then never pays for it.
+    /// Omit executable fragments and final linking for a request that
+    /// only checks a file or a whole module. Entry-file checks still
+    /// compute the file's type, diagnostics and any requested facts.
     pub fn set_unlinked(&mut self) {
         self.unlinked = true;
     }
@@ -876,7 +876,7 @@ impl Declared {
     }
 
     /// Checks the program, whose value is that of `file`, a file of unit
-    /// `entry`, and lowers it. Each
+    /// `entry`, and lowers it unless [`Self::set_unlinked`] was called. Each
     /// top-level definition that `answers` has an answer for is taken from
     /// it, not checked again, and its body is linked into the program; one
     /// it has none for is checked here: see [`Answers`].
@@ -1100,6 +1100,10 @@ impl Declared {
         } else {
             Vec::new()
         };
+        // An unlinked file check must take the same answers a run can
+        // link, and check the same failure message dispatch.
+        let builds_apart = self.unlinked && root.is_some() && checker.builder.builds_apart();
+        let needs_message = checker.builder.needs_message();
         let part = root
             .filter(|_| !self.unlinked)
             .and_then(|node| std::mem::take(&mut checker.builder).finish_apart(node));
@@ -1154,6 +1158,8 @@ impl Declared {
             std::mem::take(&mut checker.mentions).into_iter().collect();
         mentions.sort_by_key(|((from, to), _)| (from.index(), to.index()));
         let computation = Arc::new(DefinitionCheck {
+            builds_apart: builds_apart || part.is_some(),
+            needs_message,
             links,
             types,
             coercions,
@@ -1432,6 +1438,7 @@ impl Declared {
         }
         // What each of its globals reads, in the order made.
         let links: Vec<Link> = checker.answer_links();
+        let needs_message = checker.builder.needs_message();
         let part = if slots.is_empty() || declared.unlinked {
             None
         } else {
@@ -1489,6 +1496,7 @@ impl Declared {
         Some(CheckedUnit {
             unit,
             statement,
+            needs_message,
             diagnostics: reports.diagnostics,
             once: reports.once.into_boxed_slice(),
             part,
@@ -1539,6 +1547,9 @@ pub struct CheckedUnit {
     /// Its code, a fragment whose root's slots are its top-level values,
     /// guards and steps; none if no slot is read.
     part: Option<Arc<gcsl2_runtime::ir::Part>>,
+    /// Whether the unit needs error message dispatch, even when its
+    /// executable fragment was omitted.
+    needs_message: bool,
     /// What each of its part's globals reads.
     links: Vec<Link>,
     /// What is at each place of its part's own tables: see
@@ -1897,6 +1908,10 @@ pub struct CheckedDefinition {
 /// that checked these definitions together. Each member keeps its own
 /// signature, body slot, reads, diagnostics and extern uses.
 struct DefinitionCheck {
+    /// Whether this answer could supply a separately linked fragment.
+    builds_apart: bool,
+    /// Whether its code needs error message dispatch.
+    needs_message: bool,
     /// What each of its part's globals reads, by the global's number
     /// there: the definitions it took from their answers, and the fields of
     /// units whose statements it took from theirs.
@@ -1942,11 +1957,15 @@ impl std::fmt::Debug for CheckedDefinition {
 }
 
 impl CheckedDefinition {
-    /// Whether a computation can take it rather than check it: unless its
-    /// type names a lambda checked at each call, and, if the program is to
-    /// be linked, its body was built apart.
-    fn takeable(&self, linking: bool) -> bool {
-        !self.lambda && (!linking || self.result.is_err() || self.body.is_some())
+    /// A file check takes the same answers as a run. A module check
+    /// doesn't need separate bodies. Neither can take a lambda whose
+    /// instances have to be checked in the same computation.
+    fn takeable(&self, file: bool, unlinked: bool) -> bool {
+        !self.lambda
+            && (!file
+                || self.result.is_err()
+                || self.body.is_some()
+                || (unlinked && self.computation.builds_apart))
     }
 
     /// What its computation learned in it, if it recorded what it learned:
@@ -1980,6 +1999,10 @@ struct Body {
 }
 
 impl Checker<'_> {
+    fn unlinked(&self) -> bool {
+        self._declared.as_ref().is_some_and(|d| d.unlinked)
+    }
+
     fn standard_host_only(&self) -> bool {
         self._declared
             .as_ref()
@@ -2020,12 +2043,13 @@ impl Checker<'_> {
         }
         let facts = self.program_facts();
         let externs = self.extern_uses_of(None);
-        let host_declarations = self.host_declarations(self.diagnostics.error_count() == 0);
+        let link = !self.unlinked();
+        let host_declarations = self.host_declarations(link && self.diagnostics.error_count() == 0);
         let mut root_type = gcsl2_runtime::types::RtType::Any;
         let mut operations = Vec::new();
         let has_errors = self.diagnostics.error_count() != 0;
         let program = match typed.node {
-            Some(node) if !has_errors => {
+            Some(node) if link && !has_errors => {
                 let listed = if has_listed && !self.standard_host_only() {
                     self.listed_definitions(entry)
                 } else {

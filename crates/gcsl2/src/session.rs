@@ -35,6 +35,15 @@ use crate::host::{DirEntry, Files, Options, children, normalize};
 use crate::units::{FindModule, ReplaceStandard};
 use crate::{Analysis, CheckedFile, CheckedModule, Target, checked, load};
 
+/// All three check the same entry file and reachable units. Only a run
+/// needs executable fragments and a linked program.
+#[derive(Clone, Copy)]
+pub(crate) enum FileRequest<'a> {
+    Run(Option<&'a str>),
+    Check,
+    Analyze,
+}
+
 /// A module, or a file, kept open by a tool: an engine of questions that
 /// lives as long as the session, told of each edit, and asked again after
 /// it. Use [`Self::set_text`] for open buffers and [`Self::disk_changed`]
@@ -252,7 +261,7 @@ impl Session {
     ///
     /// If the file at `path` cannot be read.
     pub fn check_file(&mut self, jobs: &dyn Jobs, path: &Path) -> io::Result<CheckedFile> {
-        let checked = self.file_checked(jobs, path, false, None);
+        let checked = self.file_checked(jobs, path, FileRequest::Check);
         self.sources = Arc::new(self.snapshot());
         let checked = checked?;
         Ok(CheckedFile {
@@ -328,7 +337,7 @@ impl Session {
         if let Some(answer) = self.cached(path, false) {
             return Ok(answer);
         }
-        let checked = self.file_checked(jobs, path, true, None);
+        let checked = self.file_checked(jobs, path, FileRequest::Analyze);
         self.sources = Arc::new(self.snapshot());
         let checked = checked?;
         let analysis = Arc::new(Analysis::new(
@@ -479,17 +488,26 @@ impl Session {
     /// Loads and checks the program that running the file at `path` would
     /// run, as [`run_file_with`](crate::run_file_with) and
     /// [`check_file`](crate::check_file) do, recording what checking
-    /// learns if `analyze` is set.
+    /// learns for analysis.
     pub(crate) fn file_checked(
         &mut self,
         jobs: &dyn Jobs,
         path: &Path,
-        analyze: bool,
-        module_name: Option<&str>,
+        request: FileRequest<'_>,
     ) -> io::Result<FileChecked> {
         let phases = Phases::start();
-        let loaded = load::load(&self.front, jobs, path, module_name, analyze)?;
-        Ok(self.check_loaded(jobs, loaded, analyze, phases))
+        let module_name = match request {
+            FileRequest::Run(name) => name,
+            FileRequest::Check | FileRequest::Analyze => None,
+        };
+        let loaded = load::load(
+            &self.front,
+            jobs,
+            path,
+            module_name,
+            matches!(request, FileRequest::Analyze),
+        )?;
+        Ok(self.check_loaded(jobs, loaded, request, phases))
     }
 
     pub(crate) fn text_checked(
@@ -501,14 +519,14 @@ impl Session {
     ) -> FileChecked {
         let phases = Phases::start();
         let loaded = load::load_text(&mut self.front, jobs, name, text, module_name);
-        self.check_loaded(jobs, loaded, false, phases)
+        self.check_loaded(jobs, loaded, FileRequest::Run(module_name), phases)
     }
 
     fn check_loaded(
         &mut self,
         jobs: &dyn Jobs,
         loaded: load::Loaded,
-        analyze: bool,
+        request: FileRequest<'_>,
         mut phases: Phases,
     ) -> FileChecked {
         let front = &mut self.front;
@@ -527,8 +545,8 @@ impl Session {
                 baseline: None,
                 modules: loaded.modules,
                 prelude: (prelude_file, prelude),
-                analyze,
-                link: true,
+                analyze: matches!(request, FileRequest::Analyze),
+                link: matches!(request, FileRequest::Run(_)),
             },
             Some(loaded.entry),
             &mut phases,
@@ -689,7 +707,7 @@ pub(crate) struct FileChecked {
     pub(crate) order: Vec<FileId>,
     /// The problems found, in the order they are shown.
     pub(crate) diagnostics: Vec<Diagnostic>,
-    /// The program, if it could be built.
+    /// The program, for a successful run request.
     pub(crate) program: Option<gcsl2_runtime::ir::Program>,
     pub(crate) root_type: gcsl2_runtime::types::RtType,
     #[cfg(test)]

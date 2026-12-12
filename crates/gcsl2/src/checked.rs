@@ -92,9 +92,8 @@ pub(crate) struct Loaded {
     /// [`Session`](crate::Session) does, never gives one what was declared
     /// for the other.
     pub(crate) analyze: bool,
-    /// Whether the request links a program from what is checked: not
-    /// checking a whole module, whose answers then build no fragments. Part
-    /// of the program, as `analyze` is.
+    /// Whether to build executable fragments and link a program.
+    /// Part of the input, as `analyze` is.
     pub(crate) link: bool,
 }
 

@@ -16,6 +16,52 @@ use super::Session;
 use crate::analysis::{Analysis, with_file_names};
 use crate::{DirEntry, Host, Jobs, MemoryHost, Options, Sequential};
 
+#[test]
+fn only_runs_link_a_file_and_all_requests_check_the_same_program() {
+    use super::FileRequest::{Analyze, Check, Run};
+    let path = Path::new("/m/mod.gcsl");
+    for (source, valid) in [
+        ("import lib\nlib.twice(3)", true),
+        (
+            "import lib\nlet value = try lib.divide(0) catch 4\nvalue",
+            true,
+        ),
+        (
+            "import lib\nlet copy = { ...lib; count = 9 }\ncopy.read()",
+            true,
+        ),
+        (
+            "type Iter<T> = { value: T }\nfn copy<T>(item: T): Iter<T> { { value = item } }\ncopy(5)",
+            true,
+        ),
+        ("import lib\nlib.twice(\"three\")", false),
+        ("import lib\nfn failed() { lib.missing }\nfailed()", false),
+    ] {
+        let host = MemoryHost::new()
+            .with_file(path, source)
+            .with_file("/m/lib/a.gcsl",
+                "count = 3\nfn read() { this.count }\nfn twice(n: Int) { n + n }\nfn divide(n: Int) { 6 // n }");
+        let mut session = Session::new(Arc::new(host), &Options::new());
+        // Switch modes within one engine. A run after a check must not
+        // reuse answers from which executable code has been discarded.
+        let first = session.file_checked(&Sequential, path, Check).unwrap();
+        assert!(first.program.is_none());
+        assert!(first.facts.is_none());
+        for mode in [Run(None), Analyze, Check, Run(None)] {
+            let other = session.file_checked(&Sequential, path, mode).unwrap();
+            assert_eq!(first.diagnostics, other.diagnostics, "{source}");
+            assert_eq!(first.ty, other.ty, "{source}");
+            assert_eq!(other.facts.is_some(), matches!(mode, Analyze));
+            assert_eq!(
+                other.program.is_some(),
+                valid && matches!(mode, Run(_)),
+                "{source}: {:?}",
+                other.diagnostics
+            );
+        }
+    }
+}
+
 /// A disk whose files a test changes, as an editor's user does.
 #[derive(Default)]
 struct Disk(RwLock<MemoryHost>);

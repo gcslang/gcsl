@@ -66,7 +66,9 @@ impl Checker<'_> {
             answers.answer(Definition(id.0))
         };
         match answer {
-            Ok(found) => found.filter(|answer| answer.takeable(self.entry_file.is_some())),
+            Ok(found) => {
+                found.filter(|answer| answer.takeable(self.entry_file.is_some(), self.unlinked()))
+            }
             Err(Stopped) => {
                 self.stopped = true;
                 self.log_def(id);

@@ -1366,10 +1366,7 @@ impl Checker<'_> {
         let mut slots: HashMap<gcsl2_runtime::ir::Slot, SlotAt> = HashMap::new();
         // A request that links no program needs only what each slot is: one
         // of each kind stands for all.
-        let unlinked = self
-            ._declared
-            .as_ref()
-            .is_some_and(|declared| declared.unlinked);
+        let unlinked = self.unlinked();
         let mut kinds: HashMap<(bool, bool), SlotAt> = HashMap::new();
         for &(slot, fails, step) in &answer.slots {
             if unlinked && let Some(at) = kinds.get(&(fails, step)) {

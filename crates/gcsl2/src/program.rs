@@ -10,7 +10,7 @@ use gcsl2_runtime::ir::OpId;
 use gcsl2_runtime::{CodeIdentities, Graph, HostData, Issue, LazyValue, RawAnswer, RawCall};
 
 use crate::request::{Answer, Call, Fulfil, Handle, Pending, Request, Want};
-use crate::session::FileChecked;
+use crate::session::{FileChecked, FileRequest};
 use crate::{
     Diagnostic, FileId, Files, HostType, IntoOperation, Jobs, MarkId, Mismatch, Need,
     OperationSignature, Options, Order, RtType, Session, SourceMap, Span, Value,
@@ -326,7 +326,7 @@ impl Program {
         finish: impl FnOnce(Loaded) -> T,
     ) -> std::io::Result<T> {
         let mut session = Session::one_request(load.files, &load.options, sources, mode);
-        let checked = session.file_checked(load.jobs, path, false, load.module_name);
+        let checked = session.file_checked(load.jobs, path, FileRequest::Run(load.module_name));
         session.add_files(sources);
         let mut checked = checked?;
         let request = checked._request.take();

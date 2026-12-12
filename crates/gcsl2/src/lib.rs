@@ -260,7 +260,7 @@ pub fn check_file(
     path: &Path,
 ) -> std::io::Result<CheckedFile> {
     let mut session = Session::once(host, options, sources);
-    let checked = session.file_checked(jobs, path, false, None);
+    let checked = session.file_checked(jobs, path, session::FileRequest::Check);
     session.add_files(sources);
     let checked = checked?;
     Ok(CheckedFile {
@@ -289,7 +289,7 @@ pub fn analyze_file(
     path: &Path,
 ) -> std::io::Result<Analysis> {
     let mut session = Session::once(host, options, sources);
-    let checked = session.file_checked(jobs, path, true, None);
+    let checked = session.file_checked(jobs, path, session::FileRequest::Analyze);
     session.add_files(sources);
     let session::FileChecked {
         diagnostics,

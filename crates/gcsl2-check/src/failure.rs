@@ -898,16 +898,14 @@ impl Checker<'_> {
     pub(crate) fn needs_message(&self) -> bool {
         self.recorder.is_some()
             || self.builder.needs_message()
-            || self.linked.values().any(|(_, answer)| {
-                answer
-                    .body
-                    .as_ref()
-                    .is_some_and(|body| body.part.needs_message())
-            })
+            || self
+                .linked
+                .values()
+                .any(|(_, answer)| answer.computation.needs_message && answer.result.is_ok())
             || self
                 .linked_units
                 .values()
-                .any(|(unit, _)| unit.part.as_ref().is_some_and(|part| part.needs_message()))
+                .any(|(unit, _)| unit.needs_message)
     }
 
     /// Makes the body that gives an error's message, with `message()`,

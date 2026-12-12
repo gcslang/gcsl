@@ -2852,7 +2852,7 @@ impl Checker<'_> {
         // Checking a module still needs the type and any unverified reads.
         // Only a linked body needs the default object's shape and slots.
         // Retaining all those prefixes in the builder costs quadratic space.
-        if self.entry_file.is_some() || self._declared.as_ref().is_none_or(|d| !d.unlinked) {
+        if !self.unlinked() {
             self.this_default(fields, &ty, span);
         }
         let this = This {
