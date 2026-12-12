@@ -96,6 +96,29 @@ review`.
 
 `cargo test` also runs the tests that hold each stage to its stack again
 with optimizations, as real builds are, through `cargo test --release` in
-`target/optimized` (`crates/gcsl2/tests/optimized.rs`). That takes about
-17 seconds the first time and after a change to the parser, and under a
-second when nothing has changed.
+`target/optimized` (`crates/gcsl2/tests/optimized.rs`).
+
+## Measuring changes
+
+Use a release build for timings. These commands generate a fresh fixture
+in the build directory. Pick an unused directory for each new fixture.
+
+```sh
+cargo build --release --locked -p gcsl2-cli
+python3 tools/bench.py target/release/gcsl2
+RUSTFLAGS="--cfg gcsl2_uncounted" cargo build --release --locked -p gcsl2 --examples
+target/release/examples/scale gen "$PWD/target/m1000" 1000
+target/release/examples/session "$PWD/target/m1000" 1 10
+python3 tools/bench_lsp.py --member target/m1000/pkgs/p0500/a.gcsl target/release/gcsl2
+target/release/examples/diagnostics
+target/release/examples/host 8000 1600 3
+target/release/examples/churn same
+target/release/examples/churn new
+```
+
+Both Python scripts take a second executable for alternating comparisons
+and check their results. The editor benchmark uses JSON-RPC over stdio.
+Add `--watched` to exercise file watcher registration. The two churn
+processes report resident memory on Linux. Run the session example
+separately with `--features count-computations` to see how many definitions
+were checked and reused. Keep instrumentation out of timing comparisons.
