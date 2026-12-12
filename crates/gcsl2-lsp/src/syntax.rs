@@ -18,12 +18,13 @@ pub(crate) fn symbols(
     encoding: Encoding,
     hierarchical: bool,
 ) -> DocumentSymbolResponse {
-    let symbols = outline(&document.syntax(), &document.lines(), encoding);
+    let tree = document.syntax();
+    let lines = document.lines();
     if hierarchical {
-        return DocumentSymbolResponse::Nested(symbols);
+        return DocumentSymbolResponse::Nested(outline(&tree, &lines, encoding));
     }
 
-    DocumentSymbolResponse::Flat(flatten_symbols(symbols, &document.uri))
+    DocumentSymbolResponse::Flat(flat_symbols(&tree, &lines, &document.uri, encoding, false))
 }
 
 pub(crate) fn workspace_symbols(
@@ -32,34 +33,56 @@ pub(crate) fn workspace_symbols(
     uri: &Uri,
     encoding: Encoding,
 ) -> Vec<SymbolInformation> {
-    flatten_symbols(outline(tree, &Lines::new(text), encoding), uri)
+    flat_symbols(tree, &Lines::new(text), uri, encoding, true)
 }
 
 #[allow(deprecated)] // The symbol type still requires initialization of this field.
-fn flatten_symbols(symbols: Vec<DocumentSymbol>, uri: &Uri) -> Vec<SymbolInformation> {
-    fn flatten(
-        symbols: Vec<DocumentSymbol>,
-        uri: &Uri,
-        container: Option<&str>,
-        result: &mut Vec<SymbolInformation>,
-    ) {
-        for symbol in symbols {
-            result.push(SymbolInformation {
-                name: symbol.name.clone(),
-                kind: symbol.kind,
-                tags: symbol.tags,
-                deprecated: None,
-                location: Location::new(uri.clone(), symbol.selection_range),
-                container_name: container.map(str::to_owned),
-            });
-            if let Some(children) = symbol.children {
-                flatten(children, uri, Some(&symbol.name), result);
-            }
-        }
+fn flat_symbols(
+    tree: &SyntaxNode,
+    lines: &Lines<'_>,
+    uri: &Uri,
+    encoding: Encoding,
+    workspace: bool,
+) -> Vec<SymbolInformation> {
+    enum Parent {
+        Listed(usize),
+        Local(SyntaxNode),
     }
 
-    let mut flat = Vec::new();
-    flatten(symbols, uri, None, &mut flat);
+    let mut flat: Vec<SymbolInformation> = Vec::new();
+    let mut parents: Vec<(TextRange, Parent)> = Vec::new();
+    for node in tree.descendants() {
+        let range = node.text_range();
+        while parents
+            .last()
+            .is_some_and(|(parent, _)| !parent.contains_range(range))
+        {
+            parents.pop();
+        }
+        // File outlines include local bindings. Workspace search skips
+        // them, but a nested declaration may still need a local's name
+        // as its container. Read it only when that happens.
+        if workspace && node.kind() == K::Binding && !parents.is_empty() {
+            parents.push((range, Parent::Local(node)));
+            continue;
+        }
+        let Some((name, kind, selection)) = declaration(&node) else {
+            continue;
+        };
+        let container_name = parents.iter().rev().find_map(|(_, parent)| match parent {
+            Parent::Listed(i) => Some(flat[*i].name.clone()),
+            Parent::Local(node) => declaration(node).map(|(name, _, _)| name),
+        });
+        parents.push((range, Parent::Listed(flat.len())));
+        flat.push(SymbolInformation {
+            name,
+            kind,
+            tags: None,
+            deprecated: None,
+            location: Location::new(uri.clone(), lines.range(selection, encoding)),
+            container_name,
+        });
+    }
     flat
 }
 
@@ -184,6 +207,11 @@ fn named(
     names: Vec<Name>,
     kind: SymbolKind,
 ) -> Option<(String, SymbolKind, TextRange)> {
+    if prefix.is_none()
+        && let [name] = names.as_slice()
+    {
+        return Some((name.text()?, kind, name.token().text_range()));
+    }
     let start = prefix
         .as_ref()
         .and_then(|names| names.first())
@@ -311,4 +339,75 @@ fn selection(lines: &Lines<'_>, encoding: Encoding, token: SyntaxToken) -> Selec
         }));
     }
     *parent.expect("the selected token supplies a range")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The nested outline is an independent reference for both flat views.
+    #[allow(deprecated)] // The symbol type still requires initialization of this field.
+    fn flattened(symbols: Vec<DocumentSymbol>, uri: &Uri) -> Vec<SymbolInformation> {
+        fn flatten(
+            symbols: Vec<DocumentSymbol>,
+            uri: &Uri,
+            container: Option<&str>,
+            result: &mut Vec<SymbolInformation>,
+        ) {
+            for symbol in symbols {
+                result.push(SymbolInformation {
+                    name: symbol.name.clone(),
+                    kind: symbol.kind,
+                    tags: symbol.tags,
+                    deprecated: None,
+                    location: Location::new(uri.clone(), symbol.selection_range),
+                    container_name: container.map(str::to_owned),
+                });
+                if let Some(children) = symbol.children {
+                    flatten(children, uri, Some(&symbol.name), result);
+                }
+            }
+        }
+
+        let mut flat = Vec::new();
+        flatten(symbols, uri, None, &mut flat);
+        flat
+    }
+
+    #[test]
+    fn flat_symbols_preserve_the_outline_and_local_container_names_during_edits() {
+        let source = concat!(
+            "fn outer() {\r\n",
+            "    let box = { label = \"📦\"; fn inner() { 1 } }\r\n",
+            "    box\r\n",
+            "}\r\n",
+            "type Box = { n: Int }\n",
+            "impl Box { fn get(): Int { this.n } }\n",
+            "fn io.run() { let { n } = Box{ n = 1 }; n }\n",
+        );
+        let uri: Uri = "file:///project/pkg.gcsl".parse().unwrap();
+        for end in (0..=source.len()).filter(|&i| source.is_char_boundary(i)) {
+            let document = Document::new(uri.clone(), source[..end].to_owned(), 1);
+            let tree = document.syntax();
+            let lines = document.lines();
+            for encoding in [Encoding::Utf8, Encoding::Utf16] {
+                let mut expected = flattened(outline(&tree, &lines, encoding), &uri);
+                assert_eq!(
+                    flat_symbols(&tree, &lines, &uri, encoding, false),
+                    expected,
+                    "flat document at {end}",
+                );
+                expected.retain(|symbol| {
+                    symbol.kind != SymbolKind::VARIABLE || symbol.container_name.is_none()
+                });
+                let workspace = workspace_symbols(&tree, &document.text, &uri, encoding);
+                assert_eq!(workspace, expected, "workspace at {end}");
+                if end == source.len() {
+                    assert!(workspace.iter().any(|symbol| {
+                        symbol.name == "inner" && symbol.container_name.as_deref() == Some("box")
+                    }));
+                }
+            }
+        }
+    }
 }

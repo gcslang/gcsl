@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use gcsl2::{Files, Sequential, Target};
 use lsp_server::{Connection, ErrorCode, Request, RequestId, Response};
-use lsp_types::{SymbolInformation, SymbolKind, WorkspaceSymbolParams};
+use lsp_types::{SymbolInformation, WorkspaceSymbolParams};
 
 use crate::analysis::{Document, Documents, Job, session};
 use crate::source::{Encoding, file_uri};
@@ -203,16 +203,9 @@ fn collect(disk: Arc<dyn Files>, job: Job, encoding: Encoding) -> Index {
     }
     symbols
         .into_iter()
-        .filter_map(|symbol| {
-            // File outlines include local bindings. In project search those
-            // would drown out declarations people can jump to across files.
-            if symbol.kind == SymbolKind::VARIABLE && symbol.container_name.is_some() {
-                return None;
-            }
-            Some(Entry {
-                name: symbol.name.to_lowercase(),
-                symbol,
-            })
+        .map(|symbol| Entry {
+            name: symbol.name.to_lowercase(),
+            symbol,
         })
         .collect()
 }
