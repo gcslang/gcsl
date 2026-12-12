@@ -1002,6 +1002,35 @@ fn a_cycle_of_exports_does_not_invent_a_definition() {
 }
 
 #[test]
+fn a_qualified_enum_member_identifies_its_family_and_member_separately() {
+    const UTIL: &str = "/proj/util/a.gcsl";
+    let a = clean(&[
+        (
+            UTIL,
+            "type Shape = enum\ntype Shape::Circle = { radius: Int }",
+        ),
+        ("/proj/api/a.gcsl", "export util as `under space`"),
+        (
+            MOD,
+            "import api
+type Shape = enum
+type Shape::Circle = { diameter: Int }
+value: api.`under space`.Shape::Circle = api.`under space`.Shape::Circle{ radius = 1 }",
+        ),
+    ]);
+    let shape = a.symbol(UTIL, "type Shape =", "Shape");
+    let circle = a.symbol(UTIL, "type Shape::Circle", "Circle");
+    assert_ne!(shape, a.symbol(MOD, "type Shape =", "Shape"));
+    for context in [
+        "value: api.`under space`.Shape::Circle",
+        "= api.`under space`.Shape::Circle{",
+    ] {
+        assert_eq!(a.at(MOD, context, "Shape"), (shape, Access::Read));
+        assert_eq!(a.at(MOD, context, "Circle"), (circle, Access::Read));
+    }
+}
+
+#[test]
 fn qualified_generic_type_paths_resolve_through_aliases_and_reexports() {
     const UTIL: &str = "/proj/util/a.gcsl";
     let a = clean(&[

@@ -1105,6 +1105,11 @@ impl Checker<'_> {
         let full = names.join("::");
         match self.unit_binding(unit, &full, false) {
             Some(id) if !self.imported.contains_key(&id) => {
+                if self.recorder.is_some()
+                    && let [family, _] = segments.as_slice()
+                {
+                    self.note_qualified_family(self.span(family.syntax()), id);
+                }
                 self.note_occurrence(span, id, crate::facts::Access::Read);
                 Some((id, full, span))
             }

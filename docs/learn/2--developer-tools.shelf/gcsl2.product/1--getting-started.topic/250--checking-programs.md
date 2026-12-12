@@ -136,6 +136,8 @@ the signature when you close the call.
   In `import item as value from lib`, use `gd` on `item` or `value` to
   find the original definition, or on `lib` to open the directory's
   first file. The editor highlights `value` separately from `item`.
+  In `util.Shape::Circle`, use `gd` on `Shape` for the enum or on
+  `Circle` for its member.
   For a field in a plain object, `gd` goes to where it was written. If a
   value can come from several places, Clackatoo lists the possibilities.
 - `gy` goes to the definition of a name's type. For an imported value,

@@ -1979,6 +1979,20 @@ impl Checker<'_> {
         }
     }
 
+    /// In `util.Shape::Circle`, `Shape` refers to the family of the resolved
+    /// member, even if there is another `Shape` in the current scope.
+    pub(crate) fn note_qualified_family(&mut self, span: Span, member: BindingId) {
+        if let Some(TypeBinding::Decl(def)) = &self.scopes.bindings[member.0].ty_binding
+            && let Some(family) = def.family()
+            && let Some(key) = decl_key(family)
+            && let Some((recorder, owner)) = self.recording()
+        {
+            recorder
+                .occurrences
+                .insert(span, (Target::Key(key), Access::Read, owner));
+        }
+    }
+
     /// Notes that `span` names the member `name` of the implicit enum
     /// `family`, which is not declared.
     pub(crate) fn note_implicit_member(&mut self, span: Span, member: &Arc<crate::TypeDef>) {
