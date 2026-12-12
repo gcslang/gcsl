@@ -731,6 +731,54 @@ fn only_an_ordered_map_or_filter_can_run_a_lambda_that_changes_bindings() {
 }
 
 #[test]
+fn a_retained_callback_cannot_take_a_forwarded_callers_state() {
+    // A retained callback is called after the wrapper has returned, with
+    // no state input. Forwarding a call-only parameter used to let this
+    // compile and panic the first time the list was read.
+    for body in [
+        "xs.map(f)",
+        "xs.map(n => f(n))",
+        "let map = xs.map; map(f)",
+        "let map = xs.map; map(n => f(n))",
+        "List.map(xs, f)",
+        "let map = List<Int>.map; map(xs, f)",
+    ] {
+        let text = format!(
+            "fn relay(xs: List<Int>, f: (Int): Int): List<Int> {{ {body} }}
+let mut seen = 0
+let result = relay([1], n => {{ seen += 1; n }})
+[seen, result]"
+        );
+        let shown = failure(&text);
+        assert!(shown.contains("`f` can only be called"), "{body}: {shown}");
+        assert!(!shown.contains("#state"), "{body}: {shown}");
+    }
+    for text in [
+        "fn relay(xs: List<Int>, f: (Int): Bool) { xs.filter(f) }\nrelay([1], n => n > 0)",
+        "fn relay(f: (Int): Int) { { a = 1 }.mapValues(f) }\nrelay(n => n * 2)",
+        "fn relay(f: (Int): Int) { let m = { a = 1 }.mapValues; m(f) }\nrelay(n => n * 2)",
+    ] {
+        let shown = failure(text);
+        assert!(shown.contains("`f` can only be called"), "{text}: {shown}");
+    }
+    let text = "fn relay(xs: List<Int>, escaping f: (Int): Int): List<Int> { xs.map(f) }
+relay([1], n => n + 1)";
+    assert_eq!(value(text), "[2]");
+}
+
+#[test]
+fn a_custom_lazy_primitive_must_declare_its_callback_escaping() {
+    let shown = failure(
+        r#"let extern "builtin" fn listPulled<S,T>(state: S, step: (S): [T, S]?): List<T>
+listPulled(1, (_n: Int) => none)"#,
+    );
+    assert!(
+        shown.contains("declare the callback parameter `escaping`"),
+        "{shown}"
+    );
+}
+
+#[test]
 fn looking_at_a_list_finds_its_length_and_identity() {
     let program = load("xs = [1 + 2, 4 + 5, 6, 7]\nfound = xs.filter(x => x > 0)\ncopy = [...xs]");
     let root = request(&program, Want::Look(program.root()));

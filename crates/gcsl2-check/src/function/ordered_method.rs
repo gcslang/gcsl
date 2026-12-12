@@ -111,6 +111,46 @@ impl Checker<'_> {
         true
     }
 
+    /// A lambda that calls a call-only parameter also captures its hidden
+    /// state. Diagnose the source parameter instead of the generated name.
+    pub(super) fn report_retained_parameter(
+        &mut self,
+        changed: &[(BindingId, Ty)],
+        span: Span,
+    ) -> bool {
+        let Some(binding) = self
+            .scopes
+            .scopes
+            .iter()
+            .rev()
+            .flat_map(|scope| &scope.params)
+            .map(|(id, _)| &self.scopes.bindings[id.0])
+            .find(|binding| {
+                binding
+                    .call_only
+                    .is_some_and(|state| changed.iter().any(|(id, _)| *id == state))
+            })
+        else {
+            return false;
+        };
+        let name = quoted(&binding.name);
+        self.report(
+            Diagnostic::error(
+                format!("{name} can only be called by code that runs in place"),
+                span,
+            )
+            .with_label(
+                binding.name_span,
+                format!("{name} is a call-only parameter"),
+            )
+            .with_note("this method can keep the lambda and call it after returning")
+            .with_help(format!(
+                "to let the lambda keep {name}, mark the parameter `escaping`"
+            )),
+        );
+        true
+    }
+
     pub(super) fn report_retained_changes(&mut self, changed: &[(BindingId, Ty)], span: Span) {
         for (id, _) in changed {
             let binding = &self.scopes.bindings[id.0];

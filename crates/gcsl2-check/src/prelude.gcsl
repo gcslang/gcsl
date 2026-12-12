@@ -992,7 +992,7 @@ let extern "builtin" fn listTake<T>(list: List<T>, count: Int): List<T>
 let extern "builtin" fn listChunk<T>(list: List<T>, size: Int): List<List<T>>
 let extern "builtin" fn listWindows<T>(list: List<T>, size: Int): List<List<T>>
 let extern "builtin" fn listNext<T>(list: List<T>): [T, List<T>]?
-let extern "builtin" fn listPulled<T>(iterator: Any, pull: (Iterator<T>): [T, Iterator<T>]?): List<T>
+let extern "builtin" fn listPulled<T>(iterator: Any, escaping pull: (Iterator<T>): [T, Iterator<T>]?): List<T>
 
 # A list computes only as much as is asked of it: these methods give lists
 # whose items, and whose length, are found as they are needed. The list
@@ -1001,11 +1001,11 @@ let extern "builtin" fn listPulled<T>(iterator: Any, pull: (Iterator<T>): [T, It
 impl<T> List<T> {
     # Gives a list of `f` of each item. Its length is the list's, and each
     # item is computed when it is needed.
-    extern "builtin" fn map<U>(f: (T): U): List<U>
+    extern "builtin" fn map<U>(escaping f: (T): U): List<U>
 
     # Gives the items that pass `test`. Each item is tested at most once,
     # when the list is needed as far as it.
-    extern "builtin" fn filter(test: (T): Bool): List<T>
+    extern "builtin" fn filter(escaping test: (T): Bool): List<T>
 
     # Gives the first item, or the first that passes `test`.
     fn first(test: ((T): Bool)? = none): T? {

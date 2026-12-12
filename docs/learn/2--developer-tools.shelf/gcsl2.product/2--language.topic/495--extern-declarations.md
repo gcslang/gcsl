@@ -39,6 +39,10 @@ takes or gives a value of any type, as in `fn listNext<T>(list: List<T>):
 [T, List<T>]?`. A call of a primitive given a callable throws what the
 callable throws.
 
+The primitives `map`, `filter`, `mapValues`, and `listPulled` keep their
+callback to run later. If you declare one of them yourself, mark that
+parameter [`escaping`](~gcsl2/language/functions#callable-parameters).
+
 ```gcsl
 import "builtins"
 builtins.listLength([10, 20, 30])

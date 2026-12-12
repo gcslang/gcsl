@@ -399,7 +399,7 @@ let fn joined(parts: List<String>, separator: String): String {
 let extern "builtin" fn listNext<T>(list: List<T>): [T, List<T>]?
 let extern "builtin" fn listSkip<T>(list: List<T>, count: Int): List<T>
 let extern "builtin" fn listTake<T>(list: List<T>, count: Int): List<T>
-let extern "builtin" fn listPulled<S, T>(state: S, step: (S): [T, S]?): List<T>
+let extern "builtin" fn listPulled<S, T>(state: S, escaping step: (S): [T, S]?): List<T>
 let extern "builtin" fn objectReplacing(pairs: List<Any>): Object
 let extern "builtin" fn isKey(value: Any): Bool
 # The keys `unique` has kept, a list of objects, each at least twice the

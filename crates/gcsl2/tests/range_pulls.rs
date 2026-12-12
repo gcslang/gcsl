@@ -93,7 +93,7 @@ fn custom_preludes_keep_their_own_iterator_behavior() {
 fn custom_pulls_and_distinct_ranges_are_dispatched() {
     for (source, expected) in [
         (
-            r#"let extern "builtin" fn listPulled<S,T>(state: S, step: (S): [T,S]?): List<T>
+            r#"let extern "builtin" fn listPulled<S,T>(state: S, escaping step: (S): [T,S]?): List<T>
 fn pullNext(_r: Range): [Int, Range]? { none }
 listPulled(0..3, pullNext)"#,
             "[]",
@@ -126,7 +126,7 @@ fn linked_helpers_keep_their_own_dispatch() {
             .with_file("/proj/mod.gcsl", "")
             .with_file(
                 "/proj/lib/iter.gcsl",
-                r#"let extern "builtin" fn listPulled<S,T>(state: S, step: (S): [T,S]?): List<T>
+                r#"let extern "builtin" fn listPulled<S,T>(state: S, escaping step: (S): [T,S]?): List<T>
 fn pullNext(_r: Range): [Int, Range]? { none }
 fn own(r: Range): List<Int> { listPulled(r, pullNext) }
 fn native(r: Range): List<Int> { [...r] }"#,

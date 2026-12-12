@@ -69,7 +69,7 @@ impl Object {
 
     # Gives an object of the same keys, each holding `f` of its value,
     # computed when it is needed.
-    extern "builtin" fn mapValues<U>(f: (Any): U): Object
+    extern "builtin" fn mapValues<U>(escaping f: (Any): U): Object
 
     # Gives an object of the same values, each under `f` of its key. Throws
     # `Error::DuplicateKey` if two keys give one.

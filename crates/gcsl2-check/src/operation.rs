@@ -502,8 +502,29 @@ impl Checker<'_> {
                     || fits_primitive(input, param)
             }) && fits_primitive(&ty.result, &result)
         };
+        // A lazy primitive keeps its second input to call later, with
+        // only an item or iterator state. It cannot accept a call-only
+        // callback that needs the caller's hidden mutable state. Check
+        // the declaration so aliases have the right convention too.
+        let retains_callback = matches!(
+            builtin,
+            Builtin::ListMap | Builtin::ListFilter | Builtin::ListPulled | Builtin::ObjectMapValues
+        );
+        if retains_callback && arity == 2 && ty.params.last().is_some_and(|p| !p.escaping) {
+            self.report(
+                Diagnostic::error(
+                    format!("the primitive `{name}` keeps its callback to call later"),
+                    at,
+                )
+                .with_help("declare the callback parameter `escaping`"),
+            );
+            return None;
+        }
         if arity != params.len()
-            || ty.params.iter().any(|param| param.rest || param.escaping)
+            || ty.params.iter().enumerate().any(|(index, param)| {
+                param.rest
+                    || (param.escaping && !(retains_callback && index + 1 == ty.params.len()))
+            })
             || !fits
         {
             let params = params

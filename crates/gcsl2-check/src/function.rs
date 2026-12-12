@@ -3838,14 +3838,19 @@ impl Checker<'_> {
             }
             let retained = provisional && callback.is_some() && !ordered_callback;
             if retained && let (StateArg::Changes(changed), Some(at)) = (&state, given_span) {
-                self.report_retained_changes(changed, at);
-                fine = false;
+                if self.report_retained_parameter(changed, at) {
+                    fine = false;
+                } else if callee_operation.is_none() {
+                    self.report_retained_changes(changed, at);
+                    fine = false;
+                }
             }
             // A host runs a callable it is given by a request of its own, and
             // a primitive of the runtime, such as a list's `filter`, keeps it
             // to call later, so a change it made to its caller's bindings
             // could not come back.
-            if let Some(provider) = callee_operation
+            if fine
+                && let Some(provider) = callee_operation
                 && let (StateArg::Changes(changed), Some(at)) = (&state, given_span)
                 && !ordered_callback
             {

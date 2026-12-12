@@ -190,6 +190,19 @@ Changing a binding alone doesn't make a lambda ordered. Without the
 `print`, this `takeWhile` could keep the lambda to run later. The checker
 then rejects the change to `seen`.
 
+When you pass an unordered callback on to `map`, `filter`, or an object's
+`mapValues`, mark your
+[parameter `escaping`](~gcsl2/language/functions#callable-parameters).
+The method can keep it after your function returns. The same rule applies
+if you first store the method in a binding.
+
+```gcsl
+fn transform(xs: List<Int>, escaping f: (Int): Int): List<Int> {
+    xs.map(f)
+}
+transform([1, 2, 3], n => n * 2)    # [2, 4, 6]
+```
+
 An ordered `map` or `filter` over an endless iterator never finishes. If
 you need only a prefix, use `take` before the ordered operation. If you
 store a method as a function, its declared parameter types apply.
