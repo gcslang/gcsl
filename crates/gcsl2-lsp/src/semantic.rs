@@ -1,5 +1,6 @@
 //! LSP features backed by GCSL 2's recorded analysis.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use gcsl2::diagnostics::FileId;
@@ -295,22 +296,31 @@ impl View<'_> {
                 })
                 .collect(),
         };
+        // A field in a union can have thousands of declarations in a
+        // single imported file. Parse its URI and scan its lines once.
+        let mut files = HashMap::new();
+        let mut seen = HashSet::new();
         let mut locations = Vec::new();
+        let many = spans.len() > 16;
         for span in spans {
-            let source = self.sources.file(span.file);
-            let Ok(uri) = source.name().parse::<Uri>() else {
+            let file = files.entry(span.file).or_insert_with(|| {
+                let source = self.sources.file(span.file);
+                let uri = source.name().parse::<Uri>().ok()?;
+                file_path(&uri)?;
+                let lines = (span.file != self.file).then(|| Lines::new(source.text()));
+                Some((uri, lines))
+            });
+            let Some((uri, lines)) = file.as_ref() else {
                 continue;
             };
-            if file_path(&uri).is_none() {
-                continue;
-            }
-            let range = if span.file == self.file {
-                self.lines.range(span.range, self.encoding)
+            let lines = lines.as_ref().unwrap_or(&self.lines);
+            let location = Location::new(uri.clone(), lines.range(span.range, self.encoding));
+            let first = if many {
+                seen.insert(location.clone())
             } else {
-                Lines::new(source.text()).range(span.range, self.encoding)
+                !locations.contains(&location)
             };
-            let location = Location::new(uri, range);
-            if !locations.contains(&location) {
+            if first {
                 locations.push(location);
             }
         }

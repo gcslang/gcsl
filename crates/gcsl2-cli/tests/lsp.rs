@@ -1100,6 +1100,41 @@ fn go_to_definition_offers_every_source_of_a_plain_object_field() {
 }
 
 #[test]
+fn definitions_keep_source_order_across_many_imported_rows() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let lib = dir.join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    std::fs::write(dir.join("mod.gcsl"), "").unwrap();
+    let source = lib.join("data.gcsl");
+    let rows = (0..40)
+        .map(|n| format!("{{ tag = \"📦\"; value = {n} }}"))
+        .collect::<Vec<_>>()
+        .join(",\r\n");
+    std::fs::write(&source, format!("xs = [\r\n{rows}\r\n]")).unwrap();
+    let path = dir.join("app.gcsls");
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&path, "import lib\nlet i: Int = 0\nlib.xs[i].value");
+    let locations = server.request(
+        2,
+        "textDocument/definition",
+        json!({"textDocument":{"uri":uri(&path)}, "position":{"line":2,"character":11}}),
+    );
+    let locations = locations.as_array().unwrap();
+    assert_eq!(locations.len(), 40);
+    let column = "{ tag = \"📦\"; ".encode_utf16().count();
+    for (index, location) in locations.iter().enumerate() {
+        assert_eq!(location["uri"], uri(&source));
+        assert_eq!(
+            location["range"]["start"],
+            json!({"line":index+1,"character":column})
+        );
+    }
+    server.stop(3);
+}
+
+#[test]
 fn completion_uses_the_current_scope_and_keeps_the_rest_of_the_file() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();
