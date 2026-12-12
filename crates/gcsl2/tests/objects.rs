@@ -37,6 +37,32 @@ fn values(cases: &[(&str, &str)]) {
 }
 
 #[test]
+fn wide_views_keep_runtime_order_and_hide_unlisted_names_and_other_keys() {
+    for count in [31, 32, 64] {
+        let fields = (0..count)
+            .map(|i| format!("f{i} = {i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let schema = (0..count)
+            .rev()
+            .map(|i| format!("f{i}: Int"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let source = format!(
+            r#"let v: Any = {{ hidden = true; {fields}; [77] = "secret" }}
+match v {{
+    {{ {schema} }} => [v.len(), v.keys()[0], v.get("f1"), v.has("hid" + "den"), v.has(70 + 7)]
+    else => []
+}}"#
+        );
+        assert_eq!(
+            value(&source),
+            format!(r#"[{count}, "f0", 1, false, false]"#)
+        );
+    }
+}
+
+#[test]
 fn wide_objects_keep_field_positions_through_spreads_and_computed_keys() {
     let fields = (0..48)
         .map(|i| format!("x{i} = {i}"))

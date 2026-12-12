@@ -31,7 +31,7 @@ use crate::{Checker, Ty, Typed};
 /// Which keys a read through a computed key, or a loop over an object of
 /// type `object`, can find: those it lists, and those its types for other
 /// fields take.
-pub(crate) fn key_filter(object: &ObjectTy) -> KeyFilter {
+fn key_filter(object: &ObjectTy) -> KeyFilter {
     let mut keys: Vec<Key> = object
         .fields()
         .iter()
@@ -53,12 +53,62 @@ pub(crate) fn key_filter(object: &ObjectTy) -> KeyFilter {
     KeyFilter { keys, tests }
 }
 
+/// Reuse the same ordered list of names for repeated operations on a
+/// wide record. The runtime also remembers which filters keep it whole.
+pub(crate) fn shared_filter(object: &ObjectTy) -> Arc<KeyFilter> {
+    let make = || Arc::new(key_filter(object));
+    match object.named_filter() {
+        Some(filter) => filter.get_or_init(make).clone(),
+        None => make(),
+    }
+}
+
+/// All keys visible through at least one member, in member order.
+pub(crate) fn member_filter(objects: &[Arc<ObjectTy>]) -> Arc<KeyFilter> {
+    if let [object] = objects {
+        return shared_filter(object);
+    }
+    let mut filter = KeyFilter::default();
+    for object in objects {
+        let more = key_filter(object);
+        filter.keys.extend(more.keys);
+        filter.tests.extend(more.tests);
+    }
+    Arc::new(filter)
+}
+
+#[test]
+fn only_plain_records_share_the_filter_of_their_names() {
+    let fields = (0..64).map(|i| (format!("p{i}").into(), Ty::Int)).collect();
+    let object = Arc::new(ObjectTy::new(fields));
+    let filter = shared_filter(&object);
+    assert!(Arc::ptr_eq(
+        &filter,
+        &member_filter(std::slice::from_ref(&object))
+    ));
+    let mut reversed = object.fields().to_vec();
+    reversed.reverse();
+    let other = Arc::new(object.with_fields(reversed));
+    assert!(shared_filter(&other).keys[0].is("p63"));
+    let both = member_filter(&[object.clone(), other]);
+    assert!(both.keys[0].is("p0"));
+    assert!(both.keys[64].is("p63"));
+    let open = ObjectTy::keyed(
+        vec![],
+        object.fields().to_vec(),
+        vec![],
+        vec![(Ty::String, Ty::Int)],
+    );
+    assert!(open.named_filter().is_none());
+    assert_eq!(shared_filter(&open).tests.len(), 1);
+}
+
 /// The keys a key looked for in an object of type `object` can find, as
 /// [`key_filter`] gives them, or `None` if it finds every key, as for
 /// `Object`.
 pub(crate) fn finding_filter(object: &ObjectTy) -> Option<Arc<KeyFilter>> {
-    let filter = key_filter(object);
-    (!filter.tests.iter().any(Option::is_none)).then(|| Arc::new(filter))
+    let filter = shared_filter(object);
+    (!filter.tests.iter().any(Option::is_none)).then_some(filter)
 }
 
 /// The member of `ty` that keeps a value of it from being a key, if one
@@ -397,17 +447,11 @@ impl Checker<'_> {
             return Typed::ERROR;
         };
         let key_node = self.key_by(key_node, key_span);
-        let mut filter = KeyFilter::default();
-        for object in &objects {
-            let more = key_filter(object);
-            filter.keys.extend(more.keys);
-            filter.tests.extend(more.tests);
-        }
         let node = self.add(
             NodeKind::Lookup {
                 object: object.node,
                 key: key_node,
-                filter: Arc::new(filter),
+                filter: member_filter(&objects),
                 optional,
             },
             span,

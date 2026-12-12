@@ -3569,18 +3569,16 @@ impl<'p> Machine<'p> {
                 let Value::Object(object) = value.plain_ref() else {
                     unreachable!("the checker guarantees an object");
                 };
-                if object
-                    .shape()
-                    .kept_whole(filter, |key| finds(program, filter, key))
-                {
+                let names = object.shape().fields();
+                let keeps = view_filter(program, filter, names.len());
+                if object.shape().kept_whole(filter, &keeps) {
                     return Ok(value);
                 }
-                let names = object.shape().fields();
                 let original = Lazy::done(Value::Object(object.clone()));
                 let (names, fields): (Vec<FieldName>, Vec<Lazy>) = names
                     .iter()
                     .zip(object.fields())
-                    .filter(|(name, _)| finds(program, filter, &name.key))
+                    .filter(|(name, _)| keeps(&name.key))
                     .map(|(name, field)| {
                         let bound = Lazy::bind(
                             field.clone(),
@@ -5178,6 +5176,32 @@ fn pulled_items(iterate: Iterate, value: Value, pull: Function) -> Items {
             next: 0,
             stream: false,
         },
+    }
+}
+
+/// A narrowed view tests many fields against the same list. Build the
+/// index only if the shape needs checking, and reuse it when projecting
+/// a proper subset. Other keys still compare by the language's rules.
+fn view_filter<'a>(
+    program: &'a Program,
+    filter: &'a KeyFilter,
+    fields: usize,
+) -> impl Fn(&Key) -> bool + 'a {
+    let wide = fields >= 16 && filter.keys.len() >= 32 && filter.tests.is_empty();
+    let names = std::cell::OnceCell::new();
+    move |key| {
+        if wide
+            && let Some(index) = names.get_or_init(|| {
+                filter
+                    .keys
+                    .iter()
+                    .map(Key::as_name)
+                    .collect::<Option<std::collections::HashSet<_>>>()
+            })
+        {
+            return key.as_name().is_some_and(|name| index.contains(name));
+        }
+        finds(program, filter, key)
     }
 }
 

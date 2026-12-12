@@ -24,6 +24,14 @@ def records(n):
     yield "dynamic", f"let xs = {rows}\nlet i: Int = 0\nxs[i].a", "0"
     fields = "; ".join(f"v{i} = {i}" for i in range(n))
     yield "wide", f"let record = {{ {fields} }}\nrecord.v{n-1}", str(n - 1)
+    # Force each method call, both on the complete object and on a
+    # narrowed view whose field order differs from the runtime object.
+    calls = " + ".join(["record.len()"] * 64)
+    yield "view", f"let record = {{ {fields} }}\n{calls}", str(64 * n)
+    visible = (n + 1) // 2
+    subset = "; ".join(f"v{i}: Int" for i in reversed(range(visible)))
+    narrowed = f"match record {{ {{ {subset} }} => {calls}; else => -1 }}"
+    yield "narrowed", f"let record: Any = {{ {fields} }}\n{narrowed}", str(64 * visible)
     schema = 'fn ensure<T: { name: String }>(item: T): T { item }\n'
     pkg = f'let pkg = {{ name = "core"; flags = 1; deps = ["a", "b"]; {fields} }}\n'
     calls = ", ".join(["ensure(pkg).flags"] * n)
@@ -171,6 +179,9 @@ def catalogue(directory, recipes):
     # Check a miss as well, with a key whose absence is decided at run time.
     probe = code + 'let absent: String = "missing"\n' + f"[{calls}, packages.has(absent)]"
     yield "membership", probe, json.dumps([True] * len(probes) + [False])
+    gets = ", ".join(f"packages.get({json.dumps(key)}) is None" for key in probes)
+    probe = code + 'let absent: String = "missing"\n' + f"[{gets}, packages.get(absent) is None]"
+    yield "get", probe, json.dumps([False] * len(probes) + [True])
     reads = ",\n".join(f"packages[{json.dumps(key)}].version" for key in keys)
     yield "versions", code + f"[{reads}]", json.dumps(versions)
 

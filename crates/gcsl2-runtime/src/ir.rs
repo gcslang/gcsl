@@ -1459,10 +1459,12 @@ impl NodeKind {
                     }
                 }
             }
-            NodeKind::Lookup { filter, .. } => *filter = Arc::new(retabled_filter(filter, types)),
+            NodeKind::Lookup { filter, .. } | NodeKind::View { filter, .. } => {
+                retable_filter(filter, types);
+            }
             NodeKind::Loop(looping) => {
                 if let Some(keys) = &mut looping.keys {
-                    *keys = Arc::new(retabled_filter(keys, types));
+                    retable_filter(keys, types);
                 }
             }
             NodeKind::Contains { by, keys, .. } => {
@@ -1470,7 +1472,7 @@ impl NodeKind {
                     by.tests = retabled_tests(&by.tests, types).into();
                 }
                 if let Some(keys) = keys {
-                    *keys = Arc::new(retabled_filter(keys, types));
+                    retable_filter(keys, types);
                 }
             }
             NodeKind::EqualBy { by, .. }
@@ -1483,7 +1485,6 @@ impl NodeKind {
                     by.tests = retabled_tests(&by.tests, types).into();
                 }
             }
-            NodeKind::View { filter, .. } => *filter = Arc::new(retabled_filter(filter, types)),
             NodeKind::Coerce(_, coercion) => {
                 *coercion = Arc::new(coercion.retabled(types, coercions));
             }
@@ -1777,15 +1778,18 @@ fn retabled_tests(tests: &[TypeTest], types: &[u32]) -> Vec<TypeTest> {
     tests.iter().map(|test| test.retabled(types)).collect()
 }
 
-/// `filter`, with its tests retabled: see [`Fragment::retabled`].
-fn retabled_filter(filter: &KeyFilter, types: &[u32]) -> KeyFilter {
-    KeyFilter {
-        keys: filter.keys.clone(),
-        tests: filter
-            .tests
-            .iter()
-            .map(|tests| tests.as_deref().map(|tests| retabled_tests(tests, types)))
-            .collect(),
+/// The keys themselves need no translation. Keep sharing the filter
+/// when it contains no tests to retable.
+fn retable_filter(filter: &mut Arc<KeyFilter>, types: &[u32]) {
+    if !filter.tests.is_empty() {
+        *filter = Arc::new(KeyFilter {
+            keys: filter.keys.clone(),
+            tests: filter
+                .tests
+                .iter()
+                .map(|tests| tests.as_deref().map(|tests| retabled_tests(tests, types)))
+                .collect(),
+        });
     }
 }
 

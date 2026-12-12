@@ -2915,19 +2915,14 @@ impl Checker<'_> {
         let Some(members) = crate::object::object_members(&object.ty) else {
             return object.node;
         };
-        let mut filter = gcsl2_runtime::KeyFilter::default();
-        for member in &members {
-            let more = crate::keys::key_filter(member);
-            filter.keys.extend(more.keys);
-            filter.tests.extend(more.tests);
-        }
+        let filter = crate::keys::member_filter(&members);
         if members.is_empty() || filter.tests.iter().any(Option::is_none) {
             return object.node;
         }
         self.add(
             NodeKind::View {
                 object: object.node,
-                filter: Arc::new(filter),
+                filter,
             },
             span,
         )

@@ -705,7 +705,7 @@ impl Checker<'_> {
                         .chain(object.keyed_fields().iter().map(|(_, ty)| ty.clone()))
                         .chain(object.rests().iter().map(|(_, ty)| ty.clone())),
                 );
-                object_keys = Some(Arc::new(crate::keys::key_filter(&object)));
+                object_keys = Some(crate::keys::shared_filter(&object));
                 // A function in the object is given bound to it, as a read
                 // gives it, where a value can be one.
                 let bind = crate::block::has_function(&values);

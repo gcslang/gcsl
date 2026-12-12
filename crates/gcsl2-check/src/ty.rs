@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gcsl2_diagnostics::Span;
 use gcsl2_runtime::ir::{CallShape, NumKind, ParamShape, TypeTest};
-use gcsl2_runtime::{FieldName, Int, Mark, MarkId, Shape, Value};
+use gcsl2_runtime::{FieldName, Int, KeyFilter, Mark, MarkId, Shape, Value};
 use gcsl2_syntax::name;
 
 mod union;
@@ -904,18 +904,24 @@ pub struct ObjectTy {
 /// separate index for origins, which may be absent, reordered or retained
 /// for fields a narrowed type no longer has.
 #[derive(Clone)]
-struct NameIndex(Option<Arc<OnceLock<Box<[usize]>>>>);
+struct NameIndex(Option<Arc<WideNames>>);
+
+#[derive(Default)]
+struct WideNames {
+    order: OnceLock<Box<[usize]>>,
+    filter: OnceLock<Arc<KeyFilter>>,
+}
 
 impl NameIndex {
     const MIN_FIELDS: usize = 32;
 
     fn new(len: usize) -> Self {
-        Self((len >= Self::MIN_FIELDS).then(|| Arc::new(OnceLock::new())))
+        Self((len >= Self::MIN_FIELDS).then(Arc::default))
     }
 
     /// Stable order keeps equal names in their original source order.
     fn order<T>(&self, entries: &[(Arc<str>, T)]) -> Option<&[usize]> {
-        Some(self.0.as_ref()?.get_or_init(|| {
+        Some(self.0.as_ref()?.order.get_or_init(|| {
             let mut order: Vec<_> = (0..entries.len()).collect();
             order.sort_by_key(|&i| &entries[i].0);
             order.into_boxed_slice()
@@ -1178,6 +1184,13 @@ impl ObjectTy {
     /// Whether it lists nothing but named fields.
     pub fn is_plain(&self) -> bool {
         self.spreads.is_empty() && self.keyed.is_empty() && self.rests.is_empty()
+    }
+
+    /// Only a plain object's filter is determined by its ordered field
+    /// names alone. No type tests or per-program table indices can escape.
+    pub(crate) fn named_filter(&self) -> Option<&OnceLock<Arc<KeyFilter>>> {
+        let names = self.field_index.0.as_ref()?;
+        self.is_plain().then_some(&names.filter)
     }
 
     /// A plain record of uniquely named, unmarked data. Passing it to a
