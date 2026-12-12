@@ -1522,6 +1522,38 @@ impl ObjectTy {
         (&*self.fields[i].0 == name).then_some(&self.fields[i].1)
     }
 
+    /// Rewrite the types in the record's order. This preserves
+    /// field names, so the existing index and origins are still valid.
+    /// Substituting a spread instead needs to merge its fields.
+    fn rewritten(&self, walk: &mut Rewriting<'_>) -> Self {
+        let fields = self
+            .fields
+            .iter()
+            .map(|(name, ty)| (name.clone(), walk.apply(ty)))
+            .collect();
+        let spreads = self.spreads.iter().map(|ty| walk.apply(ty)).collect();
+        let mut pairs = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
+            pairs
+                .iter()
+                .map(|(key, ty)| (walk.apply(key), walk.apply(ty)))
+                .collect()
+        };
+        Self {
+            field_index: self.field_index.clone(),
+            data_record: OnceLock::new(),
+            fields,
+            spreads,
+            keyed: pairs(&self.keyed),
+            rests: pairs(&self.rests),
+            definitions: self
+                .definitions
+                .iter()
+                .map(|(key, ty)| (key.clone(), walk.apply(ty)))
+                .collect(),
+            origins: self.origins.clone(),
+        }
+    }
+
     /// Copy the record only if a field changes. Preserve ordered keys,
     /// spreads, declarations and field origins in that case.
     fn widened(&self, walk: &mut Widening) -> Option<Self> {
@@ -2520,6 +2552,9 @@ impl Ty {
             Ty::Var(var) => replacement(&var.id).unwrap_or_else(|| self.clone()),
             Ty::List(element) => Ty::List(Arc::new(each(element))),
             Ty::Tuple(items) => Ty::Tuple(items.iter().map(each).collect()),
+            Ty::Object(object) if object.spreads.is_empty() => {
+                Ty::Object(Arc::new(object.rewritten(walk)))
+            }
             Ty::Object(object) => {
                 let fields: Vec<(Arc<str>, Ty)> = object
                     .fields
@@ -2637,34 +2672,7 @@ impl Ty {
             Ty::List(element) => Ty::List(Arc::new(each(element))),
             Ty::Tuple(items) => Ty::Tuple(items.iter().map(each).collect()),
             Ty::Union(members) => Ty::Union(members.iter().map(each).collect()),
-            Ty::Object(object) => {
-                let fields = object
-                    .fields
-                    .iter()
-                    .map(|(name, ty)| (name.clone(), each(ty)))
-                    .collect();
-                let spreads = object.spreads.iter().map(&mut each).collect();
-                let mut pairs = |pairs: &[(Ty, Ty)]| -> Vec<(Ty, Ty)> {
-                    pairs
-                        .iter()
-                        .map(|(key, ty)| (each(key), each(ty)))
-                        .collect()
-                };
-                Ty::Object(Arc::new(ObjectTy {
-                    field_index: object.field_index.clone(),
-                    data_record: OnceLock::new(),
-                    fields,
-                    spreads,
-                    keyed: pairs(&object.keyed),
-                    rests: pairs(&object.rests),
-                    definitions: object
-                        .definitions
-                        .iter()
-                        .map(|(key, ty)| (key.clone(), each(ty)))
-                        .collect(),
-                    origins: object.origins.clone(),
-                }))
-            }
+            Ty::Object(object) => Ty::Object(Arc::new(object.rewritten(walk))),
             Ty::Function(function) => Ty::Function(Arc::new(FnTy {
                 type_params: function.type_params.clone(),
                 params: function
@@ -4415,6 +4423,35 @@ mod tests {
             right.operational(),
             Ty::written_union([string("source"), int(1)])
         );
+    }
+
+    #[test]
+    fn record_substitution_keeps_duplicates_origins_and_hidden_definitions() {
+        let span = Span::new(gcsl2_diagnostics::FileId::from_index(0), Default::default());
+        let id = DeclId::At(span, Role::Param);
+        let param = Ty::Var(Arc::new(TypeVar::new(id.clone(), "T".into())));
+        let place = crate::facts::SymbolKey::BuiltIn("name".into());
+        let origins: Origins = Arc::from([("name".into(), Arc::from([place]))]);
+        let row = |ty: Ty| {
+            Ty::Object(Arc::new(
+                ObjectTy::keyed(
+                    vec![],
+                    vec![("name".into(), ty.clone()), ("name".into(), Ty::String)],
+                    vec![(ty.clone(), ty.clone())],
+                    vec![(string("optional"), ty.clone())],
+                )
+                .with_origins(Some(origins.clone()))
+                .with_definitions(vec![("test@run".into(), ty)]),
+            ))
+        };
+        let made = row(param).substitute(&HashMap::from([(id, int(7))]));
+        assert_eq!(made, row(int(7)));
+        let Ty::Object(made) = made else { panic!() };
+        assert_eq!(made.field("name"), Some((0, &int(7))));
+        assert_eq!(made.last_field("name"), Some(&Ty::String));
+        assert_eq!(made.optional_fields(), vec![("optional".into(), int(7))]);
+        assert_eq!(made.field_origins("name"), Some(&origins[0].1));
+        assert_eq!(made.definition("test@run"), Some(&int(7)));
     }
 
     #[test]
