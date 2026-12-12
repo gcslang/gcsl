@@ -28,14 +28,13 @@ impl Ty {
             _ => {}
         }
         walk.narrow(self, pattern, |walk| {
-            // A scalar intersection ends in a simplified union. Repeating
-            // the same scalar pairs cannot affect it. Keep every path for
-            // records and nominal types, whose origins and marks matter.
+            // Each pair is intersected independently. Repeating the same
+            // alias cannot change the simplified union of simple results.
             let members = self.test_members();
             let parts = pattern.test_members();
             let (members, parts) = if (matches!(members, Cow::Owned(_))
                 || matches!(parts, Cow::Owned(_)))
-                && !members.iter().chain(parts.iter()).all(narrowing_scalar)
+                && !members.iter().chain(parts.iter()).all(simple_alternative)
             {
                 (self.members(), pattern.members())
             } else {
@@ -112,11 +111,12 @@ impl Ty {
         })
     }
 
-    /// Only collapse repeated paths when the result is a simplified
-    /// union of scalars, as for scalar subtraction or literal equality.
-    fn narrowing_members(&self) -> Cow<'_, [Ty]> {
+    /// For independent alternatives narrowed into a simplified union.
+    /// Do not use this for a sequence of object patterns to subtract:
+    /// each subtraction acts on the result of the preceding one.
+    pub(crate) fn narrowing_members(&self) -> Cow<'_, [Ty]> {
         let members = self.test_members();
-        if matches!(members, Cow::Owned(_)) && !members.iter().all(narrowing_scalar) {
+        if matches!(members, Cow::Owned(_)) && !members.iter().all(simple_alternative) {
             return self.members();
         }
         members
@@ -215,6 +215,17 @@ impl<'a> LiteralPattern<'a> {
         };
         Some(open || self.exact.contains(&key))
     }
+}
+
+/// A repeated application of the same alias to a plain row of scalars
+/// has the same field origins and gives the same narrowed fields. Keep
+/// different declarations, arguments and their first appearances in
+/// order. Open rows and nominal values still use every path.
+fn simple_alternative(ty: &Ty) -> bool {
+    narrowing_scalar(ty)
+        || matches!(ty, Ty::Object(row)
+            if row.is_plain() && row.definitions().is_empty()
+                && row.fields().iter().all(|(_, ty)| narrowing_scalar(ty)))
 }
 
 fn narrowing_scalar(ty: &Ty) -> bool {

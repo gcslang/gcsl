@@ -2396,6 +2396,20 @@ shape = { width = 2; fn double() { this.width * 2 } }
 }
 
 #[test]
+fn narrowing_keeps_every_field_origin_for_repeated_aliases() {
+    let a = one(r#"type A<T> = { n: T }
+type B<T> = { n: T }
+type Input = A<Int> | B<Int> | A<Int> | A<String>
+fn f(x: Input) { if x.n is Int { x.n + 1 } else { x.n + "!" } }
+[f({ n = 1 }), f({ n = "hi" })]"#);
+    assert_eq!(
+        a.goes_to(MOD, "x.n + 1", "n"),
+        [format!("{MOD}:1:15"), format!("{MOD}:2:15")]
+    );
+    assert_eq!(a.goes_to(MOD, r#"x.n + "!""#, "n"), [format!("{MOD}:1:15")]);
+}
+
+#[test]
 fn fields_are_followed_across_definitions_and_directories() {
     let files: &[(&str, &str)] = &[
         (

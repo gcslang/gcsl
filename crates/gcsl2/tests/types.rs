@@ -1623,6 +1623,19 @@ fn repeated_alias_receivers_keep_later_methods_and_fields() {
 }
 
 #[test]
+fn simple_alias_rows_keep_both_arms_of_a_discriminant_test() {
+    let source = r#"type Row<Tag, Value> = { kind: Tag; value: Value }
+type Input = Row<"a", Int> | Row<"a", Int> | Row<"b", String>
+fn positive(x: Input) { if x.kind == "a" { x.value + 1 } else { x.value + "!" } }
+fn negative(x: Input) { if x.kind != "a" { x.value + "!" } else { x.value + 1 } }
+fn pattern(x: Input) { match x { { kind: "a" } => x.value + 1; else => x.value + "!" } }
+let a = { kind = "a"; value = 1 }
+let b = { kind = "b"; value = "hi" }
+[positive(a), positive(b), negative(a), negative(b), pattern(a), pattern(b)]"#;
+    assert_eq!(value(source), r#"[2, "hi!", 2, "hi!", 2, "hi!"]"#);
+}
+
+#[test]
 fn scalar_alias_unions_keep_integer_choices_and_strip_marks_as_usual() {
     values(&[
         (

@@ -1039,7 +1039,7 @@ fn narrow_path(ty: &Ty, path: &[String], narrow: &dyn Fn(&Ty) -> Ty) -> Ty {
     let Some((first, rest)) = path.split_first() else {
         return narrow(ty);
     };
-    let all = ty.members();
+    let all = ty.narrowing_members();
     let members = all.iter().filter_map(|member| match member {
         Ty::Object(object) => {
             let Some((index, field)) = object.field(first) else {
