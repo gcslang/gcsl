@@ -3090,6 +3090,43 @@ impl Checker<'_> {
                 unattached,
             });
         }
+        // In `import item as value from lib`, only `value` binds a
+        // name. The other two spellings read declarations. Resolve them
+        // once, using the same path targets as completion, including
+        // imports inside bodies that have not been checked yet.
+        for (path, target) in self.modules.targets() {
+            // A bare `import lib` already declares `lib` at this span.
+            // A longer path like `lib/tools` is not itself a local name.
+            if occurrences.contains_key(&SpanKey::of(path)) {
+                continue;
+            }
+            let Some(import) = self.import_at(path) else {
+                continue;
+            };
+            let mut read = |span: Span, symbol: SymbolKey| {
+                occurrences
+                    .entry(SpanKey::of(span))
+                    .or_insert(OccurrenceFact {
+                        span,
+                        symbol,
+                        access: Access::Read,
+                    });
+            };
+            if let Some(directory) = &units[target.index()].directory {
+                read(path, directory.clone());
+            }
+            for item in import.items() {
+                if item.alias().is_none() || item.kind().is_some() || item.members().is_some() {
+                    continue;
+                }
+                if let Some(source) = item.name()
+                    && let Some(name) = source.text()
+                    && let Some(symbol) = self.shared_name(target, &name)
+                {
+                    read(Span::new(path.file, source.syntax().text_range()), symbol);
+                }
+            }
+        }
         let mut impls = Vec::with_capacity(self.impls.len());
         for info in self.impls.iter() {
             let implements = info.trait_def.as_ref().and_then(|def| decl_key(def));
@@ -3124,6 +3161,37 @@ impl Checker<'_> {
             });
         }
         (units, impls)
+    }
+
+    fn import_at(&self, path: Span) -> Option<gcsl2_syntax::ast::Import> {
+        let root = self.try_root(path.file)?;
+        if !root.text_range().contains_range(path.range) {
+            return None;
+        }
+        root.covering_element(path.range)
+            .parent()?
+            .ancestors()
+            .find_map(gcsl2_syntax::ast::Import::cast)
+    }
+
+    /// Stop at the first written name, including a re-export's alias.
+    /// Only `export *` forwards the name without declaring it. Its public
+    /// entry points to the path, so follow that path, bounding cycles.
+    fn shared_name(&self, mut unit: crate::module::UnitId, name: &str) -> Option<SymbolKey> {
+        for _ in 0..self.units.len() {
+            let (name, &span) = self.units[unit.index()].public.get_key_value(name)?;
+            if let Some(next) = self.modules.target(span)
+                && self.import_at(span)?.star().is_some()
+            {
+                unit = next;
+                continue;
+            }
+            return Some(SymbolKey::At {
+                span: SpanKey::of(span),
+                name: name.clone(),
+            });
+        }
+        None
     }
 }
 

@@ -1002,6 +1002,80 @@ same = util.Pair<Int> == lib.Duo<Int>",
 }
 
 #[test]
+fn an_import_reads_the_shared_name_and_declares_the_alias() {
+    const LIB: &str = "/proj/lib/api.gcsl";
+    const RELAY: &str = "/proj/relay/api.gcsl";
+    let a = clean(&[
+        (LIB, "item = 2"),
+        (RELAY, "export item as shown from lib"),
+        ("/proj/all/api.gcsl", "export * from relay"),
+        (
+            MOD,
+            "import lib as pkg\nimport shown as value from all\nresult = value + pkg.item",
+        ),
+    ]);
+    let item = a.symbol(LIB, "item = 2", "item");
+    let shown = a.symbol(RELAY, "as shown", "shown");
+    let value = a.symbol(MOD, "as value", "value");
+    assert_eq!(a.at(RELAY, "export item", "item"), (item, Access::Read));
+    assert_eq!(a.at(MOD, "import shown", "shown"), (shown, Access::Read));
+    assert_eq!(a.at(MOD, "as value", "value"), (value, Access::Declaration));
+    assert_eq!(a.at(MOD, "value + pkg", "value"), (value, Access::Read));
+    assert_eq!(a.analysis.definition(value), item);
+    let file = a.file(MOD);
+    assert_eq!(a.analysis.occurrences_of(file, value).count(), 2);
+    assert_eq!(a.analysis.occurrences_of(file, shown).count(), 1);
+    assert_eq!(a.analysis.occurrences_of(file, item).count(), 1);
+    let pkg = a.symbol(MOD, "as pkg", "pkg");
+    let directory = a.analysis.definition(pkg);
+    assert_eq!(a.analysis.symbol(directory).role, Role::Directory);
+    assert_eq!(a.at(MOD, "import lib", "lib"), (directory, Access::Read));
+    assert_eq!(a.at(RELAY, "from lib", "lib"), (directory, Access::Read));
+    assert_eq!(a.at(MOD, "pkg.item", "pkg"), (pkg, Access::Read));
+}
+
+#[test]
+fn directory_paths_go_to_the_directory_without_hiding_local_declarations() {
+    let a = clean(&[
+        (MOD, "import lib\nimport lib/tools\nx = lib.one + tools.two"),
+        ("/proj/lib/api.gcsl", "one = 1"),
+        ("/proj/lib/tools/package.gcsl", "two = 2"),
+    ]);
+    let binding = a.symbol(MOD, "lib.one", "lib");
+    assert_eq!(
+        a.at(MOD, "import lib", "lib"),
+        (binding, Access::Declaration)
+    );
+    let tools = a.symbol(MOD, "tools.two", "tools");
+    let directory = a.analysis.definition(tools);
+    assert_eq!(
+        a.at(MOD, "lib/tools", "lib/tools"),
+        (directory, Access::Read)
+    );
+    assert_eq!(a.declared(directory), ["/proj/lib/tools/package.gcsl:1:1"]);
+}
+
+#[test]
+fn an_import_of_a_missing_name_has_no_source_occurrence() {
+    let a = module_with(
+        &[
+            (MOD, "import absent as value from lib\nresult = value"),
+            ("/proj/lib/api.gcsl", "let absent = 2"),
+        ],
+        &Sequential,
+    );
+    assert!(!a.analysis.diagnostics.is_empty());
+    let at = a.find(MOD, "import absent", "absent");
+    assert!(
+        a.analysis
+            .occurrence_at(at.file, at.range.start())
+            .is_none()
+    );
+    let directory = a.symbol(MOD, "from lib", "lib");
+    assert_eq!(a.analysis.symbol(directory).role, Role::Directory);
+}
+
+#[test]
 fn imports_and_exports_across_directories() {
     let a = clean(&[
         ("/proj/mod.gcsl", "base = 1"),

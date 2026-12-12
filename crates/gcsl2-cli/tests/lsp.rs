@@ -843,6 +843,44 @@ fn semantic_requests_resolve_imports_types_and_uses() {
 }
 
 #[test]
+fn imported_source_names_and_aliases_highlight_separately() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let root = dir.join("mod.gcsl");
+    let api = dir.join("lib/api.gcsl");
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&root, "import item as value from lib\nresult = value");
+    server.open(&api, "type Box = { n: Int }\nitem = Box{ n = 1 }");
+    let at = |character| json!({"textDocument":{"uri":uri(&root)},"position":{"line":0,"character":character}});
+    let source = server.request(2, "textDocument/definition", at(8));
+    assert_eq!(source[0]["uri"], uri(&api));
+    assert_eq!(source[0]["range"]["start"], json!({"line":1,"character":0}));
+    assert_eq!(server.request(3, "textDocument/definition", at(16)), source);
+    let directory = server.request(4, "textDocument/definition", at(27));
+    assert_eq!(directory[0]["uri"], uri(&api));
+    assert_eq!(
+        directory[0]["range"]["start"],
+        json!({"line":0,"character":0})
+    );
+    let highlights = server.request(5, "textDocument/documentHighlight", at(8));
+    assert_eq!(highlights.as_array().unwrap().len(), 1);
+    assert_eq!(highlights[0]["kind"], 2);
+    let highlights = server.request(6, "textDocument/documentHighlight", at(16));
+    assert_eq!(highlights.as_array().unwrap().len(), 2);
+    assert_eq!(highlights[0]["kind"], 3);
+    assert_eq!(highlights[1]["kind"], 2);
+    let symbols = server.request(7, "workspace/symbol", json!({"query":"item"}));
+    assert_eq!(symbols.as_array().unwrap().len(), 1);
+    assert_eq!(symbols[0]["location"], source[0]);
+    assert_eq!(
+        server.request(8, "workspace/symbol", json!({"query":"value"})),
+        json!([])
+    );
+    server.stop(9);
+}
+
+#[test]
 fn type_definition_tracks_unsaved_and_broken_edits_to_imported_values() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();
