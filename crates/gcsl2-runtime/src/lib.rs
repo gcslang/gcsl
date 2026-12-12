@@ -395,6 +395,23 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_of_forced_root_slots_still_releases_its_recipes() {
+        let mut builder = ProgramBuilder::new();
+        let one = int(&mut builder, 1);
+        let mut slot = builder.slot(one);
+        for _ in 0..crate::value_identity::DEPTH {
+            let previous = builder.add(NodeKind::Load(SlotRef::local(slot)), span(0));
+            slot = builder.slot(previous);
+        }
+        let last = builder.global(BodyId::ROOT, slot);
+        let root = builder.add(NodeKind::Load(SlotRef::local(slot)), span(0));
+        let graph = Graph::new(builder.finish(root));
+        assert!(graph.global(last).origin().is_none());
+        crate::eval::Machine::global(&graph, last).run().unwrap();
+        assert!(graph.global(last).origin().is_some());
+    }
+
+    #[test]
     fn long_chains_of_slots_do_not_overflow_the_stack() {
         let mut builder = ProgramBuilder::new();
         let zero = int(&mut builder, 0);
@@ -537,6 +554,61 @@ mod tests {
             );
         }
         inner
+    }
+
+    #[test]
+    fn a_length_keeps_the_identity_of_a_discarded_buffer() {
+        let mut builder = ProgramBuilder::new();
+        let text = builder.add(
+            NodeKind::Const(Value::String("x".repeat(512 * 1024).into())),
+            span(0),
+        );
+        let source = builder.slot(text);
+        let load = builder.add(NodeKind::Load(SlotRef::local(source)), span(0));
+        let len = builder.add(NodeKind::Builtin(Builtin::StringLength, load), span(0));
+        let slot = builder.slot(len);
+        let result = builder.global(BodyId::ROOT, slot);
+        let root = builder.add(NodeKind::Load(SlotRef::local(slot)), span(0));
+        let program = std::sync::Arc::new(builder.finish(root));
+        let graph = Graph::new(program.clone());
+        let value = LazyValue(graph.global(result));
+        let length = crate::eval::Machine::global(&graph, result).run().unwrap();
+        assert_eq!(length.to_string(), "524288");
+        {
+            let mut state = value.0.lock();
+            let lazy::Made::Kept(lazy::Kept::Slot { env, .. }) = state.made() else {
+                panic!("the length kept its recipe");
+            };
+            assert!(env[0].computed().is_none());
+        }
+        let fresh = Graph::new(program);
+        assert_eq!(
+            graph.identity(&value),
+            fresh.identity(&LazyValue(fresh.global(result)))
+        );
+    }
+
+    #[test]
+    fn a_deep_static_list_does_not_force_an_identity_while_building_its_outer_slot() {
+        let mut builder = ProgramBuilder::new();
+        let list = nested_list(&mut builder, crate::value_identity::DEPTH as usize * 2);
+        let slot = builder.slot(list);
+        let outer = builder.global(BodyId::ROOT, slot);
+        let root = builder.add(NodeKind::Load(SlotRef::local(slot)), span(0));
+        let program = std::sync::Arc::new(builder.finish(root));
+        let graph = Graph::new(program.clone());
+        let value = LazyValue(graph.global(outer));
+        crate::eval::Machine::global(&graph, outer).run().unwrap();
+        assert!(value.0.computed().is_some());
+        assert!(value.0.origin().is_none());
+
+        // Asking after evaluation must still give the pending recipe's hash.
+        let fresh = Graph::new(program);
+        assert_eq!(
+            graph.identity(&value),
+            fresh.identity(&LazyValue(fresh.global(outer)))
+        );
+        assert!(value.0.origin().is_some());
     }
 
     #[test]

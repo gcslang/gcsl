@@ -299,12 +299,12 @@ fn deepest<'a>(inputs: impl Iterator<Item = &'a Lazy>) -> u32 {
 }
 
 impl Kept {
-    /// How many recipes deep it is: one more than the deepest of its
-    /// inputs.
-    fn depth(&self) -> u32 {
+    /// Finish keeping the recipe after evaluation. Release any large
+    /// temporary inputs we alone retain and count the remaining depth.
+    fn finish(&mut self) -> u32 {
         1 + match self {
             Kept::Entry => 0,
-            Kept::Slot { env, .. } => deepest(env.iter()),
+            Kept::Slot { env, .. } => env.finish_recipe(),
             Kept::Coerce { source, .. } => deepest(source.iter()),
             Kept::Other(state) => state.inputs_depth(),
         }
@@ -396,7 +396,8 @@ struct Cell {
     /// Its value, once computed, which is read without taking the lock: a
     /// load, with no write, so that threads reading values they share do
     /// not contend for them. It is set before the state becomes
-    /// [`State::Done`].
+    /// [`State::Done`]. A slot retained only as an input to a kept
+    /// recipe may later discard the buffer. See [`Lazy::release_payload`].
     done: OnceLock<Value>,
     /// The contents at depths a host has actually needed to fingerprint.
     contents: OnceLock<Box<Contents>>,
@@ -499,7 +500,8 @@ pub(crate) enum State {
         waited: bool,
         doom: Option<Arc<EvalError>>,
     },
-    /// Computed: its value is the cell's.
+    /// Computed. Only a private input to a kept slot recipe can have
+    /// discarded its value.
     Done,
     /// Computing it failed, with this error, which needing it again gives.
     Failed(Arc<EvalError>),
@@ -676,16 +678,22 @@ impl Lazy {
         context: Context,
         fails: bool,
     ) -> Self {
-        Self::new(
-            State::Pending {
-                fragment,
-                body,
-                slot,
-                env,
-            },
-            context,
-            fails,
-        )
+        let state = State::Pending {
+            fragment,
+            body,
+            slot,
+            env,
+        };
+        // A root run has no inputs or outer captures. Its pending slots
+        // hold only earlier pending slots in the same static body, never
+        // history from a loop or a call. Count their recipes when they
+        // finish, like any other slot. Counting the unforced chain here
+        // can trigger hashing just to look at one field of a deep object.
+        if body == BodyId::ROOT {
+            Self::made(state, OnceLock::new(), context, fails)
+        } else {
+            Self::new(state, context, fails)
+        }
     }
 
     /// A value that stands in for an argument left out, until the default
@@ -889,6 +897,25 @@ impl Lazy {
         self.computed().cloned()
     }
 
+    /// A kept slot takes its inputs only by how they were made. Exclusive
+    /// access to both the environment and this cell rules out any reader
+    /// of the value, even one holding a weak reference. A value made
+    /// computed without a saved origin still needs its contents.
+    fn release_payload(&mut self) {
+        if self.computed().is_some_and(large_payload)
+            && let Some(cell) = Arc::get_mut(&mut self.0)
+        {
+            let locked = cell
+                .state
+                .get_mut()
+                .expect("a lazy value's lock is never poisoned");
+            if !matches!(locked.made, Made::Unknown) {
+                debug_assert!(matches!(locked.state, State::Done));
+                cell.done.take();
+            }
+        }
+    }
+
     /// The run computing it, if it is being computed.
     pub(crate) fn running_by(&self) -> Option<RunId> {
         match &*self.lock() {
@@ -989,7 +1016,7 @@ impl Lazy {
         // known: when it was forced, they might not have been.
         let (kept, deep) = match old.made() {
             Made::Kept(kept) => {
-                let depth = kept.depth();
+                let depth = kept.finish();
                 (depth, depth > crate::value_identity::DEPTH)
             }
             _ => (0, false),
@@ -1048,6 +1075,18 @@ fn held_depth(value: &Value) -> u32 {
         Value::Object(object) => object.held_depth(),
         Value::List(list) => list.held_depth(),
         _ => 0,
+    }
+}
+
+/// Limit the extra ownership checks to sizeable buffers. Only a bare
+/// buffer can be released here. Even a mark may own other values whose
+/// destructors must not run while the consumer's lock is held.
+fn large_payload(value: &Value) -> bool {
+    const LARGE: usize = 256 * 1024;
+    match value {
+        Value::String(text) => text.len() >= LARGE,
+        Value::Bytes(bytes) => bytes.len() >= LARGE,
+        _ => false,
     }
 }
 
@@ -1167,6 +1206,25 @@ pub(crate) struct Env {
 pub(crate) struct Captured(Option<Arc<[Lazy]>>);
 
 impl Captured {
+    /// A small result such as a length should not retain a large
+    /// temporary string just to be able to identify the result later.
+    /// Check for these as we count the depths of the inputs. The slots
+    /// are now held by a kept recipe, which needs only their origins.
+    fn finish_recipe(&mut self) -> u32 {
+        let mut depth = 0;
+        let mut large = false;
+        for input in self.iter() {
+            depth = depth.max(input.depth());
+            large |= input.computed().is_some_and(large_payload);
+        }
+        if large && let Some(inputs) = self.0.as_mut().and_then(Arc::get_mut) {
+            for input in inputs {
+                input.release_payload();
+            }
+        }
+        depth
+    }
+
     /// Takes them out, to be dropped one at a time, as [`dismantle`]
     /// drops a chain: those that nothing else holds, and none if others
     /// hold them too, which let them go when they are done.
@@ -1181,6 +1239,41 @@ impl Captured {
 impl From<Arc<[Lazy]>> for Captured {
     fn from(values: Arc<[Lazy]>) -> Self {
         Self(Some(values))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_private_buffer_with_an_independent_origin_can_be_freed() {
+        let bytes = Lazy::done(Value::Bytes(vec![42; 512 * 1024].into()));
+        let text = Lazy::done(Value::String("x".repeat(512 * 1024).into()));
+        let mut inputs: Captured = [bytes, text].into_iter().collect();
+        inputs.finish_recipe();
+        assert!(inputs.iter().all(|input| input.computed().is_some()));
+
+        let hash = [7; 32];
+        for input in inputs.iter() {
+            input.keep_origin(hash);
+        }
+        let shared = inputs.clone();
+        inputs.finish_recipe();
+        assert!(shared.iter().all(|input| input.computed().is_some()));
+        drop(shared);
+
+        let weak = inputs[0].downgrade();
+        let strong = inputs[1].clone();
+        inputs.finish_recipe();
+        assert!(weak.upgrade().unwrap().computed().is_some());
+        assert!(strong.computed().is_some());
+        drop((weak, strong));
+        inputs.finish_recipe();
+        for input in inputs.iter() {
+            assert!(input.computed().is_none());
+            assert_eq!(input.origin(), Some(hash));
+        }
     }
 }
 

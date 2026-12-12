@@ -11,9 +11,10 @@
 //! A recipe holds its inputs alive, and so the values they hold. So that
 //! a long loop does not hold every value it made, a value counts how many
 //! recipes deep what it holds goes ([`crate::lazy::Lazy::depth`]): one more
-//! than its inputs, which a value waiting to be computed counts when it is
-//! made and a computed one when it is finished, and the deepest of a
-//! computed value's parts. A value finished more than [`DEPTH`] deep has
+//! than its inputs, counted when it is made and again when it is finished,
+//! and the deepest of a computed value's parts. Root slots start at zero
+//! because their initial captures are all uncomputed slots from the same
+//! static body. A value finished more than [`DEPTH`] deep has
 //! its fingerprint found at once, and counts none after: the depth of its
 //! parts is forgotten, which is an approximation, but each part is bounded
 //! on its own. A code's identity is found once for each
