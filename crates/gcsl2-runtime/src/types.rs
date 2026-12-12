@@ -297,7 +297,7 @@ struct Copies {
 // Key the allocation, not the slot referring to it. Otherwise each
 // repeated substitution could double the number of copies of a child.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum Branch {
+pub(crate) enum Branch {
     Tuple(*const [RtType]),
     Union(*const [RtType]),
     Object(*const RtObject),
@@ -330,7 +330,7 @@ impl RtType {
         self.rewrite(Rewrite::Retable(types), &mut Copies::default())
     }
 
-    fn branch(&self) -> Option<Branch> {
+    pub(crate) fn branch(&self) -> Option<Branch> {
         Some(match self {
             Self::Tuple(items) => Branch::Tuple(Arc::as_ptr(items)),
             Self::Union(items) => Branch::Union(Arc::as_ptr(items)),

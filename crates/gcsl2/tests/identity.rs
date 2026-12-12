@@ -161,6 +161,28 @@ fn made_identity_survives_evaluation_and_contents_match_by_value() {
 }
 
 #[test]
+fn callable_identity_includes_the_signature_an_open_type_test_can_observe() {
+    let of = |param: &str, result: &str| {
+        let source = format!("fn f(_x: {param}): {result} {{ 1 }}\nf");
+        identity(&source, "f", 0)
+    };
+    assert_ne!(of("Int", "Int"), of("String", "Int"));
+    assert_ne!(of("Int", "Int"), of("Int", "Any"));
+}
+
+#[test]
+fn a_shared_return_type_has_a_stable_identity_without_expanding_every_path() {
+    use std::fmt::Write;
+
+    let mut source = String::from("type Leaf = distinct Int\nfn f() {\nlet x0 = Leaf{ 1 }\n");
+    for i in 0..32 {
+        writeln!(source, "let x{} = {{ left = x{i}; right = x{i} }}", i + 1).unwrap();
+    }
+    source.push_str("x32\n}\nf");
+    assert_eq!(identity(&source, "f", 0), identity(&source, "f", 1));
+}
+
+#[test]
 fn a_callback_conversion_is_part_of_its_contents_identity() {
     let contents = |ty: &str| {
         let program = load_values(

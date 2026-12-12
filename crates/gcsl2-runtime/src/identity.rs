@@ -91,13 +91,13 @@ use crate::ir::{
     ListSource, NodeId, NodeKind, NumKind, Operation, Program, Slot, SlotRef, TypeTest,
 };
 use crate::key::{Key, KeyFilter};
-use crate::types::{RtType, TypeDefKind};
+use crate::types::{Branch, RtType, TypeDefKind};
 use crate::value::{MarkId, Value};
 
 /// The version of the encoding, its first byte: a change to the encoding
 /// changes it, so that no identity of the old encoding is taken for one of
 /// the new.
-const VERSION: u8 = 5;
+const VERSION: u8 = 6;
 
 /// A fingerprint: BLAKE3, of 256 bits, whose first bit says whether it is
 /// local to the graph that made it.
@@ -642,7 +642,7 @@ impl CodeIdentities {
                 work.push(Work::Node(root));
             }
         }
-        Frame {
+        let mut frame = Frame {
             item,
             out,
             work,
@@ -650,7 +650,22 @@ impl CodeIdentities {
             types: Vec::new(),
             coercions: Vec::new(),
             local: false,
+        };
+        // A test against Type<T> can distinguish otherwise identical
+        // bodies by the callable signatures they retain.
+        if let Item::Body(fragment, body) = item {
+            let code = program.fragment(fragment).body(body);
+            flag(&mut frame.out, code.needs_instance());
+            number(&mut frame.out, code.host_params().len());
+            for param in code.host_params() {
+                self.rt_type(&mut frame, param);
+            }
+            flag(&mut frame.out, code.host_result().is_some());
+            if let Some(result) = code.host_result() {
+                self.rt_type(&mut frame, result);
+            }
         }
+        frame
     }
 
     /// The body `up` bodies out from `body` of `fragment`, if it is known.
@@ -1559,6 +1574,23 @@ impl CodeIdentities {
     /// parameters are given, and, the first time in this encoding, its
     /// meaning.
     fn rt_type(&mut self, frame: &mut Frame, ty: &RtType) {
+        self.encode_type(frame, ty, &mut HashMap::new());
+    }
+
+    // An inferred signature can have exponentially more paths than
+    // distinct types. Hash each branch by its contents, whether shared
+    // or not. Its allocation only identifies work we can reuse.
+    fn encode_type(&mut self, frame: &mut Frame, ty: &RtType, done: &mut HashMap<Branch, Hash>) {
+        let branch = ty.branch();
+        let mut outer = None;
+        if let Some(key) = branch {
+            frame.out.push(22);
+            if let Some(hash) = done.get(&key) {
+                frame.out.extend_from_slice(hash);
+                return;
+            }
+            outer = Some((std::mem::take(&mut frame.out), frame.types.len()));
+        }
         match ty {
             RtType::Any => frame.out.push(0),
             RtType::Never => frame.out.push(1),
@@ -1575,13 +1607,13 @@ impl CodeIdentities {
             }
             RtType::List(item) => {
                 frame.out.push(9);
-                self.rt_type(frame, item);
+                self.encode_type(frame, item, done);
             }
             RtType::Tuple(items) => {
                 frame.out.push(10);
                 number(&mut frame.out, items.len());
                 for item in items.iter() {
-                    self.rt_type(frame, item);
+                    self.encode_type(frame, item, done);
                 }
             }
             RtType::Object(object) => {
@@ -1590,12 +1622,12 @@ impl CodeIdentities {
                 for (key, written, field) in &object.fields {
                     self.key(frame, key);
                     text(&mut frame.out, written);
-                    self.rt_type(frame, field);
+                    self.encode_type(frame, field, done);
                 }
                 number(&mut frame.out, object.rests.len());
                 for (key, value) in &object.rests {
-                    self.rt_type(frame, key);
-                    self.rt_type(frame, value);
+                    self.encode_type(frame, key, done);
+                    self.encode_type(frame, value, done);
                 }
             }
             RtType::Callable(callable) => {
@@ -1603,15 +1635,15 @@ impl CodeIdentities {
                 call_shape(&mut frame.out, &callable.shape);
                 number(&mut frame.out, callable.params.len());
                 for param in &callable.params {
-                    self.rt_type(frame, param);
+                    self.encode_type(frame, param, done);
                 }
-                self.rt_type(frame, &callable.result);
+                self.encode_type(frame, &callable.result, done);
             }
             RtType::Union(members) => {
                 frame.out.push(13);
                 number(&mut frame.out, members.len());
                 for member in members.iter() {
-                    self.rt_type(frame, member);
+                    self.encode_type(frame, member, done);
                 }
             }
             RtType::Named(named) => {
@@ -1619,7 +1651,7 @@ impl CodeIdentities {
                 text(&mut frame.out, &self.program.type_def(named.def).name);
                 number(&mut frame.out, named.args.len());
                 for arg in &named.args {
-                    self.rt_type(frame, arg);
+                    self.encode_type(frame, arg, done);
                 }
                 match frame.types.iter().position(|def| *def == named.def) {
                     Some(at) => {
@@ -1640,7 +1672,7 @@ impl CodeIdentities {
                                 text(&mut frame.out, &program.type_def(*family).name);
                             }
                         }
-                        self.rt_type(frame, &def.target);
+                        self.encode_type(frame, &def.target, done);
                     }
                 }
             }
@@ -1655,24 +1687,33 @@ impl CodeIdentities {
                     text(&mut frame.out, "");
                     number(&mut frame.out, member.family as usize);
                 }
-                self.rt_type(frame, &member.payload);
+                self.encode_type(frame, &member.payload, done);
             }
             RtType::AnyCallable => frame.out.push(19),
             RtType::StringMap(values) => {
                 frame.out.push(20);
-                self.rt_type(frame, values);
+                self.encode_type(frame, values, done);
             }
             RtType::Type(bound) => {
                 frame.out.push(16);
-                self.rt_type(frame, bound);
+                self.encode_type(frame, bound, done);
             }
             RtType::Exact(exact) => {
                 frame.out.push(17);
-                self.rt_type(frame, exact);
+                self.encode_type(frame, exact, done);
             }
             RtType::Param(index) => {
                 frame.out.push(18);
                 number(&mut frame.out, *index as usize);
+            }
+        }
+        if let (Some(key), Some((out, declarations))) = (branch, outer) {
+            let hash = std::mem::replace(&mut frame.out, out).finish(false);
+            frame.out.extend_from_slice(&hash);
+            // A declaration encoded for the first time is a reference
+            // on subsequent visits. Only cache the latter form.
+            if declarations == frame.types.len() {
+                done.insert(key, hash);
             }
         }
     }
