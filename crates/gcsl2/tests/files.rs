@@ -80,7 +80,8 @@ fn missing_operations_fail_directly_or_when_a_wrapper_runs() {
 
 #[test]
 fn file_hashes_match_the_bytes_across_multiple_reads() {
-    check(r#"
+    check(
+        r#"
         let f = root.file("payload")
         let contents = "abcd".repeat(20000)
         f.write(contents)
@@ -89,12 +90,14 @@ fn file_hashes_match_the_bytes_across_multiple_reads() {
         assert f.hash("blake3") == contents.hash("blake3")
         assert f.hash("sha1") == contents.hash("sha1")
         assert f.hash("md5") == contents.hash("md5")
-    "#);
+    "#,
+    );
 }
 
 #[test]
 fn ordered_reads_finish_before_defer_and_captured_handles_close() {
-    check(r#"
+    check(
+        r#"
         let f = root.file("payload")
         f.write("first\nsecond\n")
         fn open(file: File) -> { first: String?; later: () -> String? } {
@@ -105,7 +108,8 @@ fn ordered_reads_finish_before_defer_and_captured_handles_close() {
         let result = open(f)
         assert result.first == "first"
         assert (try result.later()) is Error::Io
-    "#);
+    "#,
+    );
 }
 
 #[test]
