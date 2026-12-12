@@ -603,6 +603,39 @@ fn an_imported_function_put_in_another_object_reads_its_own_fields() {
     );
 }
 
+/// An imported definition and its caller can be at the same depth in
+/// separate directories. The caller's object may lack the field the
+/// definition reads, or give it a different value.
+#[test]
+fn sibling_directories_do_not_share_receivers() {
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        (
+            "/proj/lib/a.gcsl",
+            "defkind test<R>(_name: String, body: () -> R) -> R { body() }
+size = 1
+fn boots(): Int { size }
+test shoes() { size }",
+        ),
+        (
+            "/proj/client/a.gcsl",
+            "import lib
+size = 9
+fn read() -> [Int, Int] { [lib.boots(), lib.test@shoes()] }",
+        ),
+        (
+            "/proj/bare/a.gcsl",
+            "import lib
+fn read() -> [Int, Int] { [lib.boots(), lib.test@shoes()] }",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import client\nimport bare\n[client.read(), bare.read()]",
+        ),
+    ];
+    assert_eq!(value(&files, "/proj/main.gcsl"), "[[1, 1], [1, 1]]");
+}
+
 /// A directory's field that names one of its functions, as `g = boots`, is
 /// one of its functions: a spread of the directory's object rebinds it, and
 /// put in another object it reads the directory's fields.

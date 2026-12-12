@@ -1827,6 +1827,9 @@ impl Checker<'_> {
         let this = self
             .this()
             .filter(|this| this.scope == def_scope && self.scopes.scopes[def_scope].object)
+            // Sibling directories occupy the same position on different
+            // scope stacks. A call across an import keeps its own receiver.
+            .filter(|_| self.unit_at(def_scope) == self.defs[id.0].unit)
             .filter(|_| self.defs[id.0].provider.is_none())
             .map(|this| this.slot);
         let mut node = self.def_function(id, body, this, span);
