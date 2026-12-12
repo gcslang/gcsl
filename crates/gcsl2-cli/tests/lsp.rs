@@ -1978,6 +1978,98 @@ fn completion_replaces_one_name_and_keeps_existing_separators() {
 }
 
 #[test]
+fn completing_a_dot_in_a_kinded_name_preserves_the_chosen_meaning() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    let definitions = concat!(
+        "defkind test<R>(_name: String, body: () -> R) -> R { body() }\n",
+        "test tools() { 1 }\n",
+        "test tools.fast() { 2 }\n",
+        "test `wide key`.slow() { 3 }\n",
+    );
+    for snippets in [false, true] {
+        let mut server = Server::start(dir);
+        server.request(
+            1,
+            "initialize",
+            json!({"capabilities":{
+                "textDocument":{"completion":{"completionItem":{"snippetSupport":snippets}}}
+            }}),
+        );
+        server.notify("initialized", json!({}));
+        server.open(&path, definitions);
+        let mut applied = String::from(definitions);
+        let mut id = 1;
+        for (line, label, expected) in [
+            ("a = test@tools.", "tools.fast", "a = test@tools.fast"),
+            (
+                "b = test@tools.fast.",
+                "debugString",
+                "b = test@tools.fast. debugString",
+            ),
+            (
+                "c = test@tools. ",
+                "debugString",
+                "c = test@tools. debugString",
+            ),
+            (
+                "d = (test@tools).",
+                "debugString",
+                "d = (test@tools).debugString",
+            ),
+            (
+                "e = test@`wide key`.",
+                "`wide key.slow`",
+                "e = test@`wide key.slow`",
+            ),
+        ] {
+            id += 1;
+            server.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument":{"uri":uri(&path),"version":id},
+                    "contentChanges":[{"text":format!("{definitions}{line}")}]
+                }),
+            );
+            let menu = server.request(
+                id,
+                "textDocument/completion",
+                json!({
+                    "textDocument":{"uri":uri(&path)},
+                    "position":{"line":definitions.lines().count(),"character":line.len()}
+                }),
+            );
+            let item = menu["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["label"] == label)
+                .unwrap_or_else(|| panic!("missing {label} at {line}: {menu}"));
+            let edit = &item["textEdit"];
+            let start = edit["range"]["start"]["character"].as_u64().unwrap() as usize;
+            let end = edit["range"]["end"]["character"].as_u64().unwrap() as usize;
+            let mut result = line.to_owned();
+            result.replace_range(start..end, edit["newText"].as_str().unwrap());
+            assert_eq!(result, expected);
+            applied.push_str(&format!("{result}()\n"));
+        }
+        server.stop(id + 1);
+        std::fs::write(&path, applied).unwrap();
+        let checked = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+            .args(["check", "--color", "never", "."])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            checked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+    }
+}
+
+#[test]
 fn completion_inserts_string_choices_and_follows_open_union_edits() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

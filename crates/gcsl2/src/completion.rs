@@ -1058,15 +1058,17 @@ impl Analysis {
                 let dot = at.before.as_ref().expect("matched above");
                 let found = self.after_dot(file, offset, dot);
                 // In `test@dev.` the parser leaves the trailing dot outside
-                // the key until the next name is typed. If the prefix isn't
-                // already a receiver with members, continue the key.
+                // the key until the next name is typed. A longer definition
+                // takes precedence even when `test@dev` is itself callable.
                 if dot.kind() == SyntaxKind::Dot
                     && dot.text_range().end() == offset
-                    && found.as_ref().is_none_or(|(_, members)| members.is_empty())
                     && let Some(last) = dot.prev_token().filter(|token| token.kind().is_name())
                     && let Some(separator) = path_separator(&last)
+                    && let Some(keys) = self.after_kind(file, offset, &separator)
+                    && (found.as_ref().is_none_or(|(_, members)| members.is_empty())
+                        || has_longer_key(&separator, &keys.candidates))
                 {
-                    return self.after_kind(file, offset, &separator).unwrap_or(empty);
+                    return keys;
                 }
                 found
             }
@@ -2073,6 +2075,23 @@ fn path_separator(token: &SyntaxToken) -> Option<SyntaxToken> {
         .take_while(|element| element.text_range().end() <= token.text_range().start())
         .find(|element| element.kind() == SyntaxKind::At)?
         .into_token()
+}
+
+/// A glued dot continues a definition's name. A separate dot reads a
+/// member of the callable value instead.
+fn has_longer_key(separator: &SyntaxToken, candidates: &[Candidate]) -> bool {
+    use gcsl2_syntax::ast::Expr;
+    let name = match separator.parent().and_then(Expr::cast) {
+        Some(Expr::KindedName(name)) => name.name(),
+        Some(Expr::KindedField(field)) => field.name(),
+        _ => None,
+    };
+    name.is_some_and(|mut name| {
+        name.push('.');
+        candidates
+            .iter()
+            .any(|candidate| candidate.name.starts_with(&name))
+    })
 }
 
 fn property_open(token: &SyntaxToken) -> bool {

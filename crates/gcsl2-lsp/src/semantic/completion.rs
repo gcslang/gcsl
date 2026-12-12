@@ -43,6 +43,14 @@ pub(super) fn complete(
     let typed = suggestions.typed.range;
     let start = usize::from(typed.start());
     let (prefix, query, folded) = search.unwrap_or_else(|| pattern(typed));
+    // A dotted key may quote individual components. Match the name as
+    // stored, then keep the typed spelling for the editor's own filter.
+    let unquoted_path =
+        (suggestions.place == Place::Kinded && query.contains('`')).then(|| query.replace('`', ""));
+    let (query, folded) = match unquoted_path.as_deref() {
+        Some(name) => (name, name.to_lowercase()),
+        None => (query, folded),
+    };
     let before = source[..start].rsplit(['\n', '\r']).next().unwrap_or("");
     let context = edit_context(parse, typed, &suggestions.place);
     let after = source[usize::from(context.next)..].trim_start_matches([' ', '\t']);
@@ -143,10 +151,16 @@ pub(super) fn complete(
                     after,
                     prefix.starts_with('`'),
                     key.filter(|_| name.contains('@')).unwrap_or(range),
-                    context.import,
+                    &context,
                 ),
                 Offer::Keyword(keyword) => keyword.item(range, snippets),
             };
+            if unquoted_path.is_some()
+                && let Offer::Candidate(_, name) = offer
+                && let Some(rest) = name.strip_prefix(query)
+            {
+                item.filter_text = Some(format!("{prefix}{rest}"));
+            }
             item.sort_text = Some(format!("{index:03}"));
             item
         })
@@ -169,6 +183,7 @@ struct EditContext {
     key: Option<TextRange>,
     next: TextSize,
     import: bool,
+    separate_member: bool,
 }
 
 fn closed_name(token: &SyntaxToken) -> bool {
@@ -218,6 +233,7 @@ fn edit_context(parse: &gcsl2::Parse, typed: TextRange, place: &Place) -> EditCo
         key: None,
         next: typed.end(),
         import: matches!(place, Place::ImportName { .. }),
+        separate_member: false,
     };
     let root = parse.syntax();
     let token_at = |offset| {
@@ -227,6 +243,19 @@ fn edit_context(parse: &gcsl2::Parse, typed: TextRange, place: &Place) -> EditCo
         root.covering_element(TextRange::at(offset, 1.into()))
             .into_token()
     };
+    if let Place::Member { receiver } = place
+        && let Some(dot) = token_at(receiver.range.end())
+        && dot.kind() == K::Dot
+        && dot.text_range().end() == typed.start()
+        && matches!(
+            root.covering_element(receiver.range).kind(),
+            K::KindedName | K::KindedField
+        )
+    {
+        // Gluing a name to this dot would extend the definition key.
+        // Insert a space to read the member on the function itself.
+        edit.separate_member = true;
+    }
     if *place == Place::Kinded {
         // The typed prefix starts immediately after @, even for a
         // dotted name. Do not shorten it if the last quote is missing.
@@ -306,7 +335,7 @@ fn candidate_item(
     after: &str,
     quoted: bool,
     range: Range,
-    import: bool,
+    context: &EditContext,
 ) -> CompletionItem {
     let keyword = candidate.origin == Origin::Keyword;
     let receiver = name == "this" && candidate.role == Some(Role::Parameter) && !quoted;
@@ -324,9 +353,9 @@ fn candidate_item(
             .map(gcsl2_syntax::name::display)
             .collect::<Vec<_>>()
             .join("::");
-        format!("{kind}@{}", definition_spelling(definition, import))
+        format!("{kind}@{}", definition_spelling(definition, context.import))
     } else if *place == Place::Kinded {
-        definition_spelling(name, import)
+        definition_spelling(name, context.import)
     } else {
         gcsl2_syntax::name::display(name).into_owned()
     };
@@ -336,7 +365,9 @@ fn candidate_item(
         _ => ("", true),
     };
     let label = format!("{spelling}{suffix}");
-    let insertion = if already_written {
+    let insertion = if context.separate_member {
+        format!(" {spelling}")
+    } else if already_written {
         spelling
     } else {
         format!("{label} ")
