@@ -2,10 +2,10 @@
 //! runtime representation of the requested type.
 use std::sync::Arc;
 
-use super::{computed_fits, thrown, values_equal};
-use crate::ir::Program;
-use crate::types::{RtObject, RtType, TypeDefKind};
-use crate::{EvalError, Float, Mark, Marked, Value};
+use super::{Lazy, Machine, Task, call_inputs, computed_fits, thrown, values_equal};
+use crate::ir::{GlobalId, Program};
+use crate::types::{DataConstructor, RtObject, RtType, TypeDefKind};
+use crate::{EvalError, Float, Key, Mark, Marked, Value};
 use gcsl2_diagnostics::Span;
 
 pub(super) struct Mismatch {
@@ -37,16 +37,114 @@ impl Mismatch {
     }
 }
 
-pub(super) fn decode(
+// Check the whole structure before starting any calls. In particular,
+// testing a losing member of a union must never run its constructors.
+enum Action {
+    Push(Value),
+    Mark(Mark),
+    List(usize),
+    Object(Vec<Key>),
+    Construct {
+        function: GlobalId,
+        path: String,
+        expected: String,
+    },
+}
+
+pub(super) struct Plan {
+    span: Span,
+    actions: std::vec::IntoIter<Action>,
+}
+
+impl Plan {
+    /// A failed call keeps its original error as the cause. A successful
+    /// call leaves its result on the machine's ordinary value stack.
+    pub(super) fn failure(&self, program: &Program, error: EvalError) -> EvalError {
+        let Some(Action::Construct { path, expected, .. }) = self.actions.as_slice().first() else {
+            unreachable!("suspended at a constructor")
+        };
+        let Some(thrown) = error.error.as_ref() else {
+            return error;
+        };
+        let mut mismatch = Mismatch {
+            path: path.clone(),
+            expected: expected.clone(),
+            found: format!("constructor threw {thrown}"),
+        }
+        .error(program, self.span);
+        mismatch.cause = Some(Arc::new(error));
+        mismatch
+    }
+}
+
+impl Machine<'_> {
+    pub(super) fn decode_data(&mut self, span: Span) -> Result<(), EvalError> {
+        let allow_extra = super::boolean(self.pop());
+        let Value::Type(ty) = self.pop().plain() else {
+            unreachable!("the target is a type")
+        };
+        let value = self.pop();
+        let actions = decode(self.program, &value, &ty, allow_extra)
+            .map_err(|error| error.error(self.program, span))?;
+        self.build_data(Plan {
+            span,
+            actions: actions.into_iter(),
+        });
+        Ok(())
+    }
+
+    pub(super) fn construct_data(&mut self, span: Span) -> Result<(), EvalError> {
+        let Value::Function(function) = self.pop().plain() else {
+            unreachable!("a constructor global holds a function")
+        };
+        // A function at the top of a directory can also have its own
+        // synthetic receiver. Let it take the usual default.
+        let input = Lazy::done(self.pop());
+        let inputs = call_inputs(self.program, &function, std::iter::once(Some(input)));
+        self.start_call(&function, inputs, span)
+    }
+
+    pub(super) fn resume_data(&mut self, mut plan: Plan) {
+        let _completed = plan.actions.next();
+        self.build_data(plan);
+    }
+
+    fn build_data(&mut self, mut plan: Plan) {
+        while let Some(action) = plan.actions.as_slice().first() {
+            if let Action::Construct { function, .. } = action {
+                let function = self.graph.global(*function);
+                let span = plan.span;
+                self.tasks.push(Task::ResumeData(Box::new(plan)));
+                self.tasks.push(Task::ConstructData(span));
+                self.force(&function);
+                return;
+            }
+            let value = match plan.actions.next().expect("looked at above") {
+                Action::Push(value) => value,
+                Action::Mark(mark) => Value::Marked(Arc::new(Marked::new(mark, self.pop(), None))),
+                Action::List(count) => Value::list(self.values.drain(self.values.len() - count..)),
+                Action::Object(keys) => {
+                    let values = self.values.drain(self.values.len() - keys.len()..);
+                    Value::object(keys.into_iter().zip(values))
+                }
+                Action::Construct { .. } => unreachable!("handled above"),
+            };
+            self.values.push(value);
+        }
+    }
+}
+
+fn decode(
     program: &Program,
     value: &Value,
     ty: &RtType,
     allow_extra: bool,
-) -> Result<Value, Mismatch> {
+) -> Result<Vec<Action>, Mismatch> {
     // A reader already produced a complete tree. With the format-neutral
     // recursive Data type there are no constructors or projections, so
     // validate once with the iterative type tester and keep the tree.
     if let RtType::Named(named) = ty
+        && program.data_constructor(named.def).is_none()
         && matches!(program.type_def(named.def).kind, TypeDefKind::Alias)
         && let RtType::Union(members) = &program.type_def(named.def).target
         && let [
@@ -64,28 +162,31 @@ pub(super) fn decode(
         && named.args.is_empty()
         && computed_fits(program, value.clone(), ty.clone())
     {
-        return Ok(value.clone());
+        return Ok(vec![Action::Push(value.clone())]);
     }
-    Decoder {
+    let mut decoder = Decoder {
         program,
         allow_extra,
-    }
-    .convert(value, ty, "$", 0)
+        actions: Vec::new(),
+    };
+    decoder.convert(value, ty, "$", 0)?;
+    Ok(decoder.actions)
 }
 
 struct Decoder<'a> {
     program: &'a Program,
     allow_extra: bool,
+    actions: Vec<Action>,
 }
 
 impl Decoder<'_> {
     fn convert(
-        &self,
+        &mut self,
         value: &Value,
         ty: &RtType,
         path: &str,
         depth: usize,
-    ) -> Result<Value, Mismatch> {
+    ) -> Result<(), Mismatch> {
         use RtType as T;
         let mismatch = || Mismatch {
             path: path.to_owned(),
@@ -115,24 +216,30 @@ impl Decoder<'_> {
             | (T::Int, Value::Int(_))
             | (T::Float, Value::Float(_))
             | (T::String, Value::String(_))
-            | (T::None, Value::None) => Ok(value.clone()),
+            | (T::None, Value::None) => {
+                self.actions.push(Action::Push(value.clone()));
+                Ok(())
+            }
             (T::Float, Value::Int(n)) => n
                 .to_f64()
                 .ok()
                 .and_then(Float::new)
                 .map(Value::Float)
+                .map(|v| self.actions.push(Action::Push(v)))
                 .ok_or_else(mismatch),
             (T::Literal(want), _)
                 if std::mem::discriminant(want) == std::mem::discriminant(value)
                     && values_equal(want, value) =>
             {
-                Ok(value.clone())
+                self.actions.push(Action::Push(value.clone()));
+                Ok(())
             }
             (T::Union(members), _) => {
                 let mut best = None;
+                let start = self.actions.len();
                 for member in members.iter() {
                     match self.convert(value, member, path, depth + 1) {
-                        Ok(value) => return Ok(value),
+                        Ok(()) => return Ok(()),
                         Err(error)
                             if error.path.len()
                                 > best
@@ -143,49 +250,62 @@ impl Decoder<'_> {
                         }
                         Err(_) => {}
                     }
+                    self.actions.truncate(start);
                 }
                 Err(best.unwrap_or_else(mismatch))
             }
             (T::Named(named), _) => {
+                if let Some(constructor) = self.program.data_constructor(named.def) {
+                    let DataConstructor::Checked { function, input } = constructor else {
+                        return Err(Mismatch {
+                            found: "no usable document constructor".into(),
+                            ..mismatch()
+                        });
+                    };
+                    let input = input.substitute(&named.args);
+                    self.convert(value, &input, path, depth + 1)?;
+                    self.actions.push(Action::Construct {
+                        function: *function,
+                        path: path.to_owned(),
+                        expected: ty.to_string(),
+                    });
+                    return Ok(());
+                }
                 let def = self.program.type_def(named.def);
                 let mark = match &def.kind {
                     TypeDefKind::Alias => None,
                     TypeDefKind::Distinct(mark) if !def.sealed => Some(mark),
                     _ => return Err(mismatch()),
                 };
-                let payload = self.convert(value, &self.program.payload(named), path, depth + 1)?;
-                Ok(match mark {
-                    None => payload,
-                    Some(id) => Value::Marked(Arc::new(Marked::new(
-                        Mark {
-                            id: id.clone(),
-                            shown: def.name.clone(),
-                        },
-                        payload,
-                        None,
-                    ))),
-                })
+                self.convert(value, &self.program.payload(named), path, depth + 1)?;
+                if let Some(id) = mark {
+                    self.actions.push(Action::Mark(Mark {
+                        id: id.clone(),
+                        shown: def.name.clone(),
+                    }));
+                }
+                Ok(())
             }
             (T::List(_) | T::Tuple(_), Value::List(items)) => {
                 let items = items.finished().expect("a complete document");
                 if matches!(ty,T::Tuple(types) if types.len() != items.len()) {
                     return Err(mismatch());
                 }
-                let mut made = Vec::with_capacity(items.len());
                 for (i, item) in items.iter().enumerate() {
                     let target = match ty {
                         T::List(element) => element.as_ref(),
                         T::Tuple(types) => &types[i],
                         _ => unreachable!(),
                     };
-                    made.push(self.convert(
+                    self.convert(
                         item.computed().expect("complete item"),
                         target,
                         &format!("{path}[{i}]"),
                         depth + 1,
-                    )?);
+                    )?;
                 }
-                Ok(Value::list(made))
+                self.actions.push(Action::List(items.len()));
+                Ok(())
             }
             (T::Object(row), Value::Object(object)) => self.object(row, object, path, depth),
             _ => Err(mismatch()),
@@ -193,17 +313,17 @@ impl Decoder<'_> {
     }
 
     fn object(
-        &self,
+        &mut self,
         row: &RtObject,
         object: &crate::Object,
         path: &str,
         depth: usize,
-    ) -> Result<Value, Mismatch> {
+    ) -> Result<(), Mismatch> {
         let mut made = Vec::with_capacity(row.fields.len());
         let mut listed = vec![false; object.shape().fields().len()];
         for (key, written, ty) in &row.fields {
             let child = format!("{path}.{}", key.as_name().unwrap_or(written));
-            let field = match object.shape().position(key) {
+            match object.shape().position(key) {
                 Some(at) => {
                     listed[at] = true;
                     self.convert(
@@ -213,7 +333,9 @@ impl Decoder<'_> {
                         depth + 1,
                     )?
                 }
-                None if self.program.type_fits(&RtType::None, ty) => Value::None,
+                None if self.program.type_fits(&RtType::None, ty) => {
+                    self.actions.push(Action::Push(Value::None))
+                }
                 None => {
                     return Err(Mismatch {
                         path: child,
@@ -222,7 +344,7 @@ impl Decoder<'_> {
                     });
                 }
             };
-            made.push((key.clone(), field));
+            made.push(key.clone());
         }
         for (at, field) in object.shape().fields().iter().enumerate() {
             if listed[at] {
@@ -242,8 +364,10 @@ impl Decoder<'_> {
                 });
             };
             let raw = object.fields()[at].computed().expect("complete field");
-            made.push((field.key.clone(), self.convert(raw, ty, &child, depth + 1)?));
+            self.convert(raw, ty, &child, depth + 1)?;
+            made.push(field.key.clone());
         }
-        Ok(Value::object(made))
+        self.actions.push(Action::Object(made));
+        Ok(())
     }
 }

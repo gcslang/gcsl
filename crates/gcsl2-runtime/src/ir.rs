@@ -2133,6 +2133,8 @@ pub struct Program {
     listed: Box<[ListedDefinition]>,
     coercions: Vec<Coercion>,
     types: Vec<crate::types::TypeDef>,
+    /// Only declarations with an attached function, in stable name order.
+    pub(crate) data_constructors: Box<[(u32, crate::types::DataConstructor)]>,
     /// The operations its code calls, which [`NodeKind::Operation`]
     /// refers to.
     operations: Vec<Operation>,
@@ -2316,6 +2318,27 @@ impl Program {
     /// as a value refers to.
     pub fn type_def(&self, index: u32) -> &crate::types::TypeDef {
         &self.types[index as usize]
+    }
+
+    /// Installs constructors after linking. Definition globals and type
+    /// indices belong to this program, never to a reusable fragment.
+    pub fn set_data_constructors(
+        &mut self,
+        mut entries: Vec<(u32, crate::types::DataConstructor)>,
+    ) {
+        entries.sort_by(|(a, _), (b, _)| self.type_def(*a).name.cmp(&self.type_def(*b).name));
+        self.data_constructors = entries.into_boxed_slice();
+    }
+
+    pub(crate) fn data_constructor(&self, index: u32) -> Option<&crate::types::DataConstructor> {
+        let name = &self.type_def(index).name;
+        let start = self
+            .data_constructors
+            .partition_point(|(id, _)| &self.type_def(*id).name < name);
+        self.data_constructors[start..]
+            .iter()
+            .take_while(|(id, _)| &self.type_def(*id).name == name)
+            .find_map(|(id, ctor)| (*id == index).then_some(ctor))
     }
 
     /// The type declarations of the table, each at its index.
@@ -3718,6 +3741,7 @@ impl ProgramBuilder {
             listed: Box::default(),
             coercions: self.coercions,
             types: self.types,
+            data_constructors: Box::default(),
             operations: self.operations,
             pure_operation: None,
             error_family: self.error_family,

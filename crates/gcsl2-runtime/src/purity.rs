@@ -321,6 +321,23 @@ impl Walk<'_> {
 
     fn value(&mut self, (body, node): Node) {
         let kind = &self.program.fragment(body.0).node(node).kind;
+        if let NodeKind::BuiltinMany(crate::Builtin::DataDecode, _) = kind {
+            // The target may only be known at runtime. As with an
+            // ordinary call, even a pure-looking reader can need its
+            // host through the selected constructor.
+            for (_, ctor) in &self.program.data_constructors {
+                if let crate::types::DataConstructor::Checked { function, .. } = ctor {
+                    let global = self.program.global(*function);
+                    self.invoke_slot(
+                        ((global.fragment, BodyId::ROOT), global.slot),
+                        Args {
+                            supplied: Some(vec![None]),
+                            ..Args::default()
+                        },
+                    );
+                }
+            }
+        }
         if let NodeKind::BuiltinMany(crate::Builtin::InspectExplain, inputs) = kind {
             self.todo.push(Need::Invoke(
                 (body, inputs[0]),

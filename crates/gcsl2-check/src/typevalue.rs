@@ -19,8 +19,8 @@ use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::Value;
 use gcsl2_runtime::ir::NodeKind;
 use gcsl2_runtime::types::{
-    InspectedImpl, InspectedTrait, RtCallable, RtImplicit, RtNamed, RtObject, RtType, TypeDef,
-    TypeDefKind,
+    DataConstructor, InspectedImpl, InspectedTrait, RtCallable, RtImplicit, RtNamed, RtObject,
+    RtType, TypeDef, TypeDefKind,
 };
 use gcsl2_syntax::ast::Expr;
 
@@ -65,6 +65,119 @@ enum Unavailable {
 }
 
 impl Checker<'_> {
+    /// Library functions are normally checked on demand. A document
+    /// reader can call one without the program ever naming it as a
+    /// function, so have those bodies ready before linking fragments.
+    pub(crate) fn prepare_data_constructors(&mut self) -> bool {
+        use crate::function::{DefId, DefState};
+        if !(0..self.defs.len()).rev().any(|index| {
+            let def = &self.defs[index];
+            def.provider == Some(crate::operation::Provider::Builtin)
+                && matches!(def.state, DefState::Checked { .. })
+                && &*self.def_name(DefId(index)) == "dataDecode"
+        }) {
+            return false;
+        }
+        for index in 0..self.defs.len() {
+            let def = &self.defs[index];
+            if def.is_attached()
+                && def.form == crate::function::DefForm::Function
+                && def.unit().is_some_and(|unit| self.modules.is_library(unit))
+                && matches!(def.state, DefState::Unchecked)
+            {
+                self.ensure_checked(DefId(index), None);
+            }
+        }
+        true
+    }
+
+    /// Resolve against the final program. A reusable answer may have
+    /// numbered its globals and its input's type declarations differently.
+    pub(crate) fn data_constructors(&mut self) -> Vec<(u32, DataConstructor)> {
+        let mut constructors = Vec::new();
+        let mut cursor = 0;
+        // An input can itself introduce further declarations.
+        while let Some(def) = self.rt_decls.get(cursor).cloned() {
+            cursor += 1;
+            let Some(&at) = def.constructor.get() else {
+                continue;
+            };
+            let index = self.rt_defs[def.id()].index;
+            let ctor = self
+                .data_constructor(&def, at)
+                .unwrap_or(DataConstructor::Unavailable);
+            constructors.push((at, index, ctor));
+        }
+        // Keep declarations with the same name in source order even when
+        // the fragments that use them were linked in another order.
+        constructors.sort_by_key(|(at, _, _)| (at.file.index(), at.range.start()));
+        constructors
+            .into_iter()
+            .map(|(_, index, ctor)| (index, ctor))
+            .collect()
+    }
+
+    fn data_constructor(
+        &mut self,
+        target: &Arc<crate::ty::TypeDef>,
+        at: Span,
+    ) -> Option<DataConstructor> {
+        let id = *self.def_at.get(&at)?;
+        let def = &self.defs[id.0];
+        let crate::function::DefState::Checked { ty, .. } = &def.state else {
+            return None;
+        };
+        let [param] = ty.params.as_slice() else {
+            return None;
+        };
+        if !def.is_top_level()
+            || ty.ordered
+            || param.rest
+            || param.call_only()
+            || !matches!(target.kind, DefKind::Distinct | DefKind::Alias)
+            || target.params.len() != ty.type_params.len()
+        {
+            return None;
+        }
+        // Invert a result like Pair<A, B>. A specialized result or a
+        // tighter bound would not be valid for every requested instance.
+        let mut params = Params::new();
+        if target.params.is_empty() {
+            if !ty
+                .result
+                .fits(&Ty::Named(Arc::new(NamedTy::new(target.clone(), vec![]))))
+            {
+                return None;
+            }
+        } else {
+            let Ty::Named(named) = &ty.result else {
+                return None;
+            };
+            if named.def.id() != target.id() || named.args.len() != target.params.len() {
+                return None;
+            }
+            for (index, arg) in named.args.iter().enumerate() {
+                let Ty::Var(var) = arg else { return None };
+                if var.bound() != Ty::Any {
+                    return None;
+                }
+                params.insert(var.id().clone(), u32::try_from(index).ok()?);
+            }
+            if !ty
+                .type_params
+                .iter()
+                .all(|var| params.contains_key(var.id()))
+            {
+                return None;
+            }
+        }
+        let input = self.rt_type(&param.ty.clone(), &params)?;
+        Some(DataConstructor::Checked {
+            function: self.def_global(id),
+            input,
+        })
+    }
+
     /// Build inspection metadata only at final link, where every unit's
     /// declarations and the local types in separate answers are available.
     /// An enum member need not be used as a value to be discoverable.

@@ -1320,6 +1320,24 @@ impl CodeIdentities {
             NodeKind::BuiltinMany(builtin, operands) => {
                 out.push(49);
                 text(out, builtin.name());
+                if *builtin == crate::Builtin::DataDecode {
+                    // Its target can be a dynamic type value. Any of the
+                    // linked constructors can affect the result, even if
+                    // the reader's own source has not changed.
+                    number(out, program.data_constructors.len());
+                    for (id, constructor) in &program.data_constructors {
+                        text(&mut frame.out, &program.type_def(*id).name);
+                        match constructor {
+                            crate::types::DataConstructor::Unavailable => frame.out.push(0),
+                            crate::types::DataConstructor::Checked { function, input } => {
+                                frame.out.push(1);
+                                self.rt_type(frame, input);
+                                let global = program.global(*function);
+                                self.read(frame, global.fragment, BodyId::ROOT, global.slot);
+                            }
+                        }
+                    }
+                }
                 next.extend(operands.iter().copied().map(Work::Node));
             }
             NodeKind::Fail(kind) => {

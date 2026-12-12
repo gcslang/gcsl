@@ -2007,6 +2007,7 @@ impl Checker<'_> {
         let has_listed = self.check_listed_units(entry);
         let typed = self.entry_value.take().unwrap_or(Typed::ERROR);
         self.check_standard_replacements();
+        let reads_documents = !self.unlinked() && self.prepare_data_constructors();
         if self._declared.as_ref().is_some_and(|d| d.command_debug)
             && typed.node.is_some()
             && self.diagnostics.error_count() == 0
@@ -2090,9 +2091,13 @@ impl Checker<'_> {
                 }
                 let inspect = self.modules.inspects();
                 let members = inspect.then(|| self.inspected_members());
+                let constructors = reads_documents.then(|| self.data_constructors());
                 let traits = self.runtime_traits(inspect);
                 operations = self.take_operation_places();
                 let mut program = self.builder.finish_linked(node, linked);
+                if let Some(constructors) = constructors {
+                    program.set_data_constructors(constructors);
+                }
                 program.set_listed_definitions(listed);
                 if let Some(members) = members {
                     program.set_inspected_types(members, traits);

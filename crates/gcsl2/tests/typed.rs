@@ -1011,6 +1011,47 @@ dataDecode<Int>(1, String, false)"#,
 }
 
 #[test]
+fn a_deferred_constructor_resumes_once_per_item_in_document_order() {
+    let mut bindings = Bindings::new();
+    bindings.defer_all();
+    let p = program(load(
+        bindings,
+        r#"
+import "json"
+extern fn next(n: Int): Int
+type Item = distinct Int
+fn Item(n: Int): Item { Item{ next(n) } }
+fn read(): List<Item> { json.parse("[1,2]", into = List<Item>) }
+[read, read()]
+"#,
+    ));
+    let result = drive(p.test_request(Want::Look(p.root()))).unwrap();
+    let Some(View::List(result)) = result.view() else {
+        panic!("expected a list")
+    };
+    let read = drive(p.test_request(Want::Look(result[0].clone()))).unwrap();
+    let Some(View::Callable(read)) = read.view() else {
+        panic!("expected a function")
+    };
+    assert_eq!(read.is_pure(), Some(false));
+    for n in [1, 2] {
+        let Stop::Waiting(calls) = p.test_request(Want::Look(result[1].clone())).run() else {
+            panic!("the constructor needs a host operation")
+        };
+        let [pending] = calls.as_slice() else {
+            panic!("one constructor at a time")
+        };
+        let call = pending.deferred_call().unwrap();
+        assert_eq!(call.operation().name.as_ref(), "test:next");
+        let arg = drive(p.test_request(Want::Look(call.args()[0].clone()))).unwrap();
+        assert_eq!(i64::from_gcsl(&arg).unwrap(), n);
+        pending.take_fulfil().unwrap().value(Value::from(n + 10));
+    }
+    let made = drive(p.test_request(Want::Look(result[1].clone()))).unwrap();
+    assert_eq!(show(&made), "[Item{ 11 }, Item{ 12 }]");
+}
+
+#[test]
 fn a_host_cannot_omit_the_witness_of_a_specialized_reader() {
     let program = program(load(
         Bindings::new(),

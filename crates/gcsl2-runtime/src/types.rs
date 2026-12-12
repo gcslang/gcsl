@@ -141,6 +141,22 @@ pub struct RtImplicit {
     pub payload: RtType,
 }
 
+/// How a document reader can use a type's attached function. A declared
+/// but unusable constructor must never fall back to a raw payload.
+#[derive(Clone, Debug)]
+pub enum DataConstructor {
+    /// A single ordinary input. Its type parameters are numbered as in
+    /// the declaration of the result type, not in the function body.
+    Checked {
+        /// The function in the final program's globals.
+        function: crate::ir::GlobalId,
+        /// What the document must supply.
+        input: RtType,
+    },
+    /// The function is not callable with a single document value.
+    Unavailable,
+}
+
 /// A type declaration in the program's table.
 #[derive(Clone, Debug)]
 pub struct TypeDef {

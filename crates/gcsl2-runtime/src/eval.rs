@@ -318,7 +318,10 @@ enum Task {
     /// fail; if it does, the strand gives up the work above `awaiter`, which
     /// waits for the step, and fails there, as if it had waited for the
     /// step in order. `values` is how many values there were below it.
-    Overtaking { awaiter: Awaiter, values: usize },
+    Overtaking {
+        awaiter: Awaiter,
+        values: usize,
+    },
     /// Finish a `try` whose result is on the top of the value stack, and
     /// which has settled it, once the steps it waits for have finished. A
     /// failure that unwinds to this is caught here if it is this `try`'s.
@@ -378,6 +381,11 @@ enum Task {
     /// Apply a node's operation to its operands' values, which are on the
     /// top of the value stack.
     Apply(NodeId),
+    /// Validate a complete document, then assemble it around checked
+    /// constructor calls on this strand.
+    DecodeData(Span),
+    ConstructData(Span),
+    ResumeData(Box<data::Plan>),
     /// Apply after reaching the end of a list. The preceding `Reach`
     /// finished the walk, so there is no need to seek the end again.
     ApplyReached(NodeId),
@@ -473,7 +481,9 @@ enum Task {
     Lookup(NodeId),
     /// Take a type and a value off the value stack, and push whether the
     /// value is of the type.
-    TestType { check_signatures: bool },
+    TestType {
+        check_signatures: bool,
+    },
     /// Go on with a test of a value's type, whose next value is on the top
     /// of the value stack, to be tested against the type.
     TestValue(Box<TypeTesting>, RtType),
@@ -1377,6 +1387,9 @@ impl<'p> Machine<'p> {
                 }
                 Task::Restore(context) => self.context = context,
                 Task::RestoreEntry(entry) => self.entry = entry,
+                Task::ResumeData(plan) if !error.is_abort() => {
+                    error = plan.failure(self.program, error);
+                }
                 // A step whose call failed, computed before a call that
                 // failure overtook, failed: the work above what waits for
                 // the step is given up, and the failure goes on from there,
@@ -1549,6 +1562,9 @@ impl<'p> Machine<'p> {
     fn step(&mut self, task: Task) -> Result<(), EvalError> {
         match task {
             Task::Eval(id) => self.eval(id),
+            Task::DecodeData(span) => self.decode_data(span)?,
+            Task::ConstructData(span) => self.construct_data(span)?,
+            Task::ResumeData(plan) => self.resume_data(*plan),
             Task::Apply(id) if self.apply_waits(id) => {}
             Task::Apply(id) | Task::ApplyReached(id) => {
                 let value = self.apply(id)?;
@@ -3049,7 +3065,11 @@ impl<'p> Machine<'p> {
                 self.tasks.push(Task::Eval(inputs[0]));
             }
             NodeKind::BuiltinMany(builtin, arguments) => {
-                self.tasks.push(Task::Apply(id));
+                self.tasks.push(if *builtin == crate::Builtin::DataDecode {
+                    Task::DecodeData(code.node(id).span)
+                } else {
+                    Task::Apply(id)
+                });
                 for (index, argument) in arguments.iter().enumerate().rev() {
                     if builtin.need(index) == Need::Complete {
                         self.tasks.push(Task::Complete);
@@ -3824,15 +3844,6 @@ impl<'p> Machine<'p> {
             ) => {
                 let value = self.pop();
                 Ok(self.inspect_type(*builtin, value))
-            }
-            NodeKind::BuiltinMany(crate::Builtin::DataDecode, _) => {
-                let allow_extra = boolean(self.pop());
-                let Value::Type(ty) = self.pop().plain() else {
-                    unreachable!("the target is a type")
-                };
-                let value = self.pop();
-                data::decode(self.program, &value, &ty, allow_extra)
-                    .map_err(|error| error.error(self.program, node.span))
             }
             NodeKind::BuiltinMany(crate::Builtin::InspectImplements, _) => {
                 let (trait_ty, ty) = (self.pop(), self.pop());

@@ -161,6 +161,23 @@ fn made_identity_survives_evaluation_and_contents_match_by_value() {
 }
 
 #[test]
+fn a_document_read_depends_on_the_code_of_the_constructor_it_can_call() {
+    let source = |offset| {
+        format!(
+            r#"
+import "json"
+type Count = distinct Int
+fn Count(n: Int): Count {{ Count{{ n + {offset} }} }}
+fn read(): Count {{ json.parse("1", into = Count) }}
+read
+"#
+        )
+    };
+    assert_eq!(loaded_identity(&source(1)), loaded_identity(&source(1)));
+    assert_ne!(loaded_identity(&source(1)), loaded_identity(&source(2)));
+}
+
+#[test]
 fn callable_identity_includes_the_signature_an_open_type_test_can_observe() {
     let of = |param: &str, result: &str| {
         let source = format!("fn f(_x: {param}): {result} {{ 1 }}\nf");
