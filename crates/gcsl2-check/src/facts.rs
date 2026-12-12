@@ -3746,6 +3746,15 @@ impl Texts {
         function: &FnTy,
         defaults: Option<&Vec<Option<Arc<str>>>>,
     ) -> Signature {
+        // Type parameters and the names in a throws clause are shown
+        // directly, unlike parameter names also used to match arguments.
+        fn shown_name(name: &Arc<str>) -> Arc<str> {
+            match gcsl2_syntax::name::display(name) {
+                std::borrow::Cow::Borrowed(_) => name.clone(),
+                std::borrow::Cow::Owned(quoted) => quoted.into(),
+            }
+        }
+
         let params: Vec<Param> = function
             .params
             .iter()
@@ -3771,7 +3780,8 @@ impl Texts {
                     .map(|&index| {
                         params
                             .get(index)
-                            .and_then(|param| param.name.clone())
+                            .and_then(|param| param.name.as_ref())
+                            .map(shown_name)
                             .unwrap_or_else(|| index.to_string().into())
                     })
                     .collect(),
@@ -3783,7 +3793,7 @@ impl Texts {
                 .map(|var| {
                     let bound = var.bound();
                     if bound == Ty::Any {
-                        var.name.clone()
+                        shown_name(&var.name)
                     } else {
                         self.intern(format!(
                             "{}: {bound}",

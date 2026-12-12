@@ -89,6 +89,9 @@ the surrounding expressions and statements.
 
 Hover shows the type or signature under the cursor and the documentation
 written above its declaration. In Clackatoo, press `K` to open it.
+For `fn tools.build`, hover over `build` to see the comment above the
+function. Hover and signature help keep names such as `` `build id` ``
+in backticks.
 On an assignment target, hover shows the type the assignment gives the
 binding.
 

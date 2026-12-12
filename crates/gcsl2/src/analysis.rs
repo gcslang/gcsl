@@ -196,6 +196,14 @@ pub struct Symbol {
 }
 
 impl Symbol {
+    /// The name as written at its first declaration, including any
+    /// backticks and dotted or enum path, but excluding the kind. None
+    /// for a synthetic name or a declaration with no matching source.
+    pub fn written_name<'a>(&self, sources: &'a SourceMap) -> Option<&'a str> {
+        let span = *self.declared.first()?;
+        written_name(sources.file(span.file).text(), span, &self.name)
+    }
+
     /// The kind written before this definition's name, if any.
     pub fn kind(&self) -> Option<Span> {
         self.head.as_ref()?.kind
@@ -1275,6 +1283,32 @@ pub(crate) fn last_by_key<T, K: Ord>(facts: &mut Vec<T>, key: impl Fn(&T) -> K) 
     });
 }
 
+/// A declaration span covers just the last name in a path. Follow
+/// the checker's spelling backwards from it, taking quoted names as
+/// whole parts even when they themselves contain dots or colons.
+fn written_name<'a>(text: &'a str, span: Span, name: &str) -> Option<&'a str> {
+    let mut name = name.split_once('@').map_or(name, |(_, name)| name);
+    let end = usize::from(span.range.end());
+    let mut prefix = text.get(..usize::from(span.range.start()))?;
+    let mut part = text.get(prefix.len()..end)?;
+    loop {
+        let plain = part.strip_prefix('`').and_then(|p| p.strip_suffix('`'));
+        name = name.strip_suffix(plain.unwrap_or(part))?;
+        if name.is_empty() {
+            return Some(&text[prefix.len()..end]);
+        }
+        let separator = if name.ends_with('.') { "." } else { "::" };
+        name = name.strip_suffix(separator)?;
+        let before = prefix.trim_end().strip_suffix(separator)?.trim_end();
+        if let Some(quoted) = before.strip_suffix('`') {
+            (prefix, part) = before.split_at(quoted.rfind('`')?);
+        } else {
+            part = name.rsplit(['.', ':']).next()?;
+            prefix = before.strip_suffix(part)?;
+        }
+    }
+}
+
 /// The comment lines written directly above the line where `span`
 /// starts in `text`, without their `#`s: a symbol's
 /// documentation. Only a name that its line starts with, after words such
@@ -1284,16 +1318,17 @@ pub(crate) fn last_by_key<T, K: Ord>(facts: &mut Vec<T>, key: impl Fn(&T) -> K) 
 /// `This`, declared at its trait's name, is not what the trait's comment
 /// is about either.
 fn documentation(text: &str, span: Span, name: &str, start: Option<Span>) -> Option<String> {
-    if !text
-        .get(usize::from(span.range.start())..usize::from(span.range.end()))
-        .is_some_and(|written| name.ends_with(written))
-    {
+    let end = usize::from(span.range.end());
+    // A comment above `fn dev.peios.build` describes `build`, not the
+    // namespace shared by every declaration starting with `dev`.
+    if text.get(end..)?.starts_with('.') {
         return None;
     }
+    let written = written_name(text, span, name)?;
     // Search back only as far as the first punctuation. A wide object
     // on a line can have thousands of fields, none of which should scan
     // all the fields before it to find the start of the line.
-    let prefix = &text[..usize::from(start.unwrap_or(span).range.start())];
+    let prefix = &text[..start.map_or(end - written.len(), |span| usize::from(span.range.start()))];
     let before_words =
         |s: &str| s.rfind(|c: char| c == '\n' || !(c.is_alphabetic() || c.is_whitespace()));
     let mut boundary = before_words(prefix)?;

@@ -183,10 +183,11 @@ impl View<'_> {
                 .as_deref()
                 .or(definition.documentation.as_deref());
             let ty = self.analysis.type_at(occurrence.span);
+            let name = || symbol.written_name(self.sources).unwrap_or(&symbol.name);
             let label = if occurrence.access == Access::Write {
                 ty.map_or_else(
-                    || symbol.name.to_string(),
-                    |ty| format!("{}: {}", symbol.name, ty.full),
+                    || name().to_owned(),
+                    |ty| format!("{}: {}", name(), ty.full),
                 )
             } else if let Some(signature) =
                 symbol.signature.as_ref().or(definition.signature.as_ref())
@@ -198,12 +199,12 @@ impl View<'_> {
                     label.push('\n');
                 }
                 let head = signature_head(symbol, definition);
-                label.push_str(&signature_label(Some(head), signature).0);
+                label.push_str(&signature_label(Some((head, self.sources)), signature).0);
                 label
             } else if let Some(ty) = ty.or(symbol.ty.as_ref()).or(definition.ty.as_ref()) {
-                format!("{}: {}", symbol.name, ty.full)
+                format!("{}: {}", name(), ty.full)
             } else {
-                symbol.name.to_string()
+                name().to_owned()
             };
             (label, documentation, occurrence.span)
         } else {
@@ -253,7 +254,7 @@ impl View<'_> {
                 self.analysis.symbol(self.analysis.definition(id)),
             )
         });
-        let (label, parameters) = signature_label(head, signature);
+        let (label, parameters) = signature_label(head.map(|s| (s, self.sources)), signature);
         let active = found
             .parameter
             .filter(|&index| index < parameters.len())
@@ -445,17 +446,27 @@ fn signature_head<'a>(symbol: &'a Symbol, definition: &'a Symbol) -> &'a Symbol 
 }
 
 fn signature_label(
-    symbol: Option<&Symbol>,
+    head: Option<(&Symbol, &SourceMap)>,
     signature: &Signature,
 ) -> (String, Vec<ParameterInformation>) {
-    let mut label = symbol.map_or_else(String::new, |symbol| match symbol.role {
-        Role::StaticFunction => format!("static fn {}", symbol.name),
-        Role::Kind => format!("defkind {}", symbol.name),
-        Role::Property if symbol.repeated() => format!("property repeated {}", symbol.name),
-        Role::Property => format!("property {}", symbol.name),
-        Role::Function if symbol.kind().is_some() => symbol.name.replacen('@', " ", 1),
-        Role::Function | Role::Method | Role::ImportedName => format!("fn {}", symbol.name),
-        _ => format!("{}: ", symbol.name),
+    let mut label = head.map_or_else(String::new, |(symbol, sources)| {
+        let written = symbol.written_name(sources);
+        if let Some(kind) = symbol.kind() {
+            let kind = &sources.file(kind.file).text()[kind.range];
+            return written.map_or_else(
+                || symbol.name.replacen('@', " ", 1),
+                |name| format!("{kind} {name}"),
+            );
+        }
+        let name = written.unwrap_or(&symbol.name);
+        match symbol.role {
+            Role::StaticFunction => format!("static fn {name}"),
+            Role::Kind => format!("defkind {name}"),
+            Role::Property if symbol.repeated() => format!("property repeated {name}"),
+            Role::Property => format!("property {name}"),
+            Role::Function | Role::Method | Role::ImportedName => format!("fn {name}"),
+            _ => format!("{name}: "),
+        }
     });
     if !signature.type_params.is_empty() {
         label.push('<');
@@ -481,7 +492,7 @@ fn signature_label(
             label.push_str("...");
         }
         if let Some(name) = &param.name {
-            label.push_str(name);
+            label.push_str(&gcsl2_syntax::name::display(name));
             if !param.ty.full.is_empty() {
                 label.push_str(": ");
             }
@@ -497,7 +508,7 @@ fn signature_label(
         });
     }
     label.push(')');
-    if symbol.is_some_and(|symbol| symbol.role == Role::Property) {
+    if head.is_some_and(|(symbol, _)| symbol.role == Role::Property) {
         return (label, parameters);
     }
     if !signature.result.full.is_empty() {

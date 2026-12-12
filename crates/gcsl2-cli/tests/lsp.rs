@@ -1078,6 +1078,51 @@ fn a_malformed_buffer_does_not_stop_editor_requests() {
 }
 
 #[test]
+fn hover_and_signature_help_show_quoted_names_and_their_own_documentation() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("mod.gcsl");
+    let text = concat!(
+        "# Look up a version.\n",
+        "fn `my tools`.`read.1`(`build id`: Int): Int { `build id` }\n",
+        "result = `my tools`.`read.1`(42)\n",
+        "defkind test<R>(_name: String, body: () -> R) -> R { body() }\n",
+        "# Test a build.\n",
+        "test `check build`() { 1 }\n",
+        "checked = test@`check build`()",
+    );
+    std::fs::write(&path, text).unwrap();
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    server.open(&path, text);
+    let at = |line, character| {
+        json!({
+            "textDocument":{"uri":uri(&path)},
+            "position":{"line":line,"character":character},
+        })
+    };
+    let label = "fn `my tools`.`read.1`(`build id`: Int): Int";
+    let hover = server.request(2, "textDocument/hover", at(2, 22));
+    let markup = hover["contents"]["value"].as_str().unwrap();
+    assert!(
+        markup.contains(label) && markup.ends_with("Look up a version."),
+        "{markup}"
+    );
+    let help = server.request(3, "textDocument/signatureHelp", at(2, 30));
+    let signature = &help["signatures"][0];
+    assert_eq!(signature["label"], label);
+    assert_eq!(signature["documentation"], "Look up a version.");
+    assert_eq!(signature["parameters"][0]["label"], "`build id`: Int");
+    let hover = server.request(4, "textDocument/hover", at(6, 18));
+    let markup = hover["contents"]["value"].as_str().unwrap();
+    assert!(
+        markup.contains("test `check build`()") && markup.ends_with("Test a build."),
+        "{markup}"
+    );
+    server.stop(5);
+}
+
+#[test]
 fn a_kinded_call_has_two_targets_and_completes_just_the_definition_name() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

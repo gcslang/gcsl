@@ -285,6 +285,50 @@ fn outer(): Int { x + 1 }
 }
 
 #[test]
+fn a_comment_above_a_path_documents_the_name_declared_at_its_end() {
+    let a = one("# Compiles a recipe.
+fn tools.build(`source file`: String): String { `source file` }
+# A version.
+tools.version = 1
+# A library.
+type tools.Library = { name: String }
+# Job status.
+type Status = enum
+# Finished.
+type Status :: Done = { count: Int }
+# A compiler.
+`build tool` = 42
+# Looks up a version.
+fn `my tools`.`read.1`(): Int { 1 }
+# An alias.
+type `the type` = Int");
+    for (written, name, doc) in [
+        ("tools", "tools", None),
+        ("tools.build", "build", Some("Compiles a recipe.")),
+        ("tools.version", "version", Some("A version.")),
+        ("tools.Library", "Library", Some("A library.")),
+        ("Status", "Status", Some("Job status.")),
+        ("Status :: Done", "Done", Some("Finished.")),
+        ("`build tool`", "`build tool`", Some("A compiler.")),
+        ("`my tools`", "`my tools`", None),
+        (
+            "`my tools`.`read.1`",
+            "`read.1`",
+            Some("Looks up a version."),
+        ),
+        ("`the type`", "`the type`", Some("An alias.")),
+    ] {
+        let symbol = a.analysis.symbol(a.symbol(MOD, written, name));
+        assert_eq!(symbol.written_name(&a.sources), Some(written));
+        assert_eq!(symbol.documentation.as_deref(), doc, "{written}");
+    }
+    let param = a
+        .analysis
+        .symbol(a.symbol(MOD, "`source file`:", "`source file`"));
+    assert_eq!(param.documentation, None);
+}
+
+#[test]
 fn a_comment_above_a_wide_record_only_documents_the_binding() {
     let fields = (0..256)
         .map(|i| format!("field{i} = {i}"))
@@ -1858,6 +1902,29 @@ fn arguments_that_are_wrong_fill_nothing() {
         help(&format!("{f}x = f(1, b = 2, ‸)")).as_deref(),
         Some("f(a: Int, b: Int = 2, ...rest: Int): Int; 1 -> a; b = 2 -> b")
     );
+}
+
+#[test]
+fn signature_text_quotes_names_without_changing_argument_keys() {
+    let a = one(
+        "fn echo<`some type`>(`a value`: `some type`): `some type` { `a value` }
+fn read(`get x`: () -> Int) -> Int { `get x`() }",
+    );
+    let echo = a
+        .analysis
+        .symbol(a.symbol(MOD, "fn echo", "echo"))
+        .signature
+        .as_ref()
+        .unwrap();
+    assert_eq!(&*echo.type_params[0], "`some type`");
+    assert_eq!(echo.params[0].name.as_deref(), Some("a value"));
+    let read = a
+        .analysis
+        .symbol(a.symbol(MOD, "fn read", "read"))
+        .signature
+        .as_ref()
+        .unwrap();
+    assert_eq!(&*read.throws.as_ref().unwrap().params[0], "`get x`");
 }
 
 #[test]
