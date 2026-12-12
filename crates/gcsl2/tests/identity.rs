@@ -266,6 +266,47 @@ impl Operation for Count {
 }
 
 #[test]
+fn unordered_keys_include_held_definitions_without_requiring_their_values() {
+    let text = "extern fn inspectArg(arg: Any): Int
+        defkind test<R>(_name: String, body: () -> R) -> R { body() }
+        let suite = { size = 2; test boots() { 1 // 0 } }
+        let copy = { ...suite }
+        let other = { ...suite; test boots() { 3 } }
+        [suite.test@boots, other.test@boots, inspectArg(suite), inspectArg(copy), inspectArg(other)]";
+    for need in [Need::Look, Need::Parts(&Need::Look), Need::Complete] {
+        for eager in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut bindings = Bindings::new();
+            bindings.operation(
+                "identity:inspectArg",
+                Count {
+                    need: [need],
+                    calls: calls.clone(),
+                },
+            );
+            let program = load_values(text, bindings);
+            let root = request(&program, Want::Look(program.root()));
+            let View::List(items) = root.view().unwrap() else {
+                panic!("a list")
+            };
+            if eager {
+                for item in &items[..2] {
+                    request(&program, Want::Look(item.clone()));
+                }
+            }
+            for (item, expected) in items[2..].iter().zip([1, 1, 2]) {
+                request(&program, Want::Look(item.clone()));
+                assert_eq!(
+                    calls.load(Ordering::Relaxed),
+                    expected,
+                    "{need:?}, eager {eager}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn unordered_sharing_uses_the_binding_depth_even_after_deeper_evaluation() {
     let text = "extern fn inspectArg(arg: Any): Int\n\
         let a = [1 + 2]\nlet b = [0 + 3]\nlet c = [1 + 2]\n\

@@ -651,19 +651,15 @@ impl ValueIdentities {
                 recipe
                     .inputs
                     .extend(object.fields().iter().cloned().map(|input| (input, part)));
-                // Its definitions of other kinds, which are not fields but
-                // are what it holds.
+                // Held definitions are not fields. Even a complete request
+                // leaves them lazy, so use their recipes at every depth,
+                // including when another request already read one.
                 recipe.count(object.definitions().len());
-                for (key, _) in object.definitions() {
+                for (key, definition) in object.definitions() {
                     recipe.hash.write(b"d");
                     recipe.text(key.as_bytes());
+                    recipe.input(definition);
                 }
-                recipe.inputs.extend(
-                    object
-                        .definitions()
-                        .iter()
-                        .map(|(_, input)| (input.clone(), part)),
-                );
             }
             Value::Function(function) => {
                 recipe.hash.write(b"c");
