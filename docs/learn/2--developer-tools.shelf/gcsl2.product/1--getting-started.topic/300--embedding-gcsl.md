@@ -252,7 +252,7 @@ assert!(matches!(request.run(), Stop::Waiting(_)));
 ```
 
 `kind_key` names the module that declared the kind, even when a test
-uses a kind imported from a library. It contains just the kind's name
+uses a kind imported from a library. It contains only the kind's name
 if that module has no name. For a keyed kind such as `Tool::C gcc()`,
 `kind_name` is `Tool` and `member` holds the runtime type of `Tool::C`.
 The definition's `place` points to its name. Its [properties](~gcsl2/language/properties)
@@ -260,9 +260,9 @@ have their arguments as objects. A repeated property gives a list of
 those objects in source order.
 
 The listing covers the files merged into the loaded file's directory,
-or just the file if it stands alone. It includes declarations private
+or only the file if it stands alone. It includes declarations private
 to a file. Two such declarations can have the same name, so use their
-places to tell them apart. Ordinary functions, imports, re-exports and
+places to tell them apart. Ordinary functions, imports, re-exports, and
 definitions inside objects don't add entries.
 
 To list a library or another loaded directory, pass its directory path
