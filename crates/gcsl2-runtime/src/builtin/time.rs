@@ -1,4 +1,6 @@
 //! Exact time quantities. Round only when crossing into whole nanoseconds.
+pub(super) mod instant;
+
 use std::fmt::Write;
 
 use num_bigint::BigInt;
@@ -46,6 +48,20 @@ pub(super) fn parse_duration(args: &[Value]) -> Answer {
     Ok(duration(string(&args[0])).map_or(Value::None, Value::Int))
 }
 
+// Callers have already checked the digits. Each significant decimal place
+// after the first needs at least three bits, so reject impossible inputs
+// before allocating a large integer.
+fn decimal(digits: &str) -> Option<Int> {
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(Int::from(0));
+    }
+    if digits.len() as u64 > crate::MAX_INT_BITS / 3 + 1 {
+        return None;
+    }
+    Int::from_digits(digits, 10).ok()
+}
+
 fn duration(text: &str) -> Option<Int> {
     let mut rest = text.strip_prefix(['-', '+']).unwrap_or(text);
     let mut total = Int::from(0);
@@ -57,7 +73,7 @@ fn duration(text: &str) -> Option<Int> {
         if end == 0 {
             return None;
         }
-        let whole = Int::from_digits(&rest[..end], 10).ok()?;
+        let whole = decimal(&rest[..end])?;
         rest = &rest[end..];
         let mut fraction = None;
         if let Some(tail) = rest.strip_prefix('.') {

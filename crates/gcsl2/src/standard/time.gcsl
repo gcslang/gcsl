@@ -7,6 +7,8 @@ type Instant = distinct { nanoseconds: Int }
 let extern "builtin" fn scaleNanos(nanos: Int, factor: Int | Float, divide: Bool): Int
 let extern "builtin" fn parseDuration(text: String): Int?
 let extern "builtin" fn showDuration(nanos: Int): String
+let extern "builtin" fn parseInstant(text: String): Int?
+let extern "builtin" fn showInstant(nanos: Int): String
 
 impl Duration {
     static fn milliseconds(n: Int | Float): Duration {
@@ -81,11 +83,24 @@ impl Divide<Duration, Float> for Duration {
 }
 
 impl Instant {
+    static fn parse(text: String): Instant throws Error::Parse {
+        let n = parseInstant(text) ?? (throw Error::Parse{ text = text; expected = "a timestamp with a UTC offset" })
+        Instant{ nanoseconds = n }
+    }
+
     static fn fromUnix(seconds: Int | Float): Instant {
         Instant{ nanoseconds = scaleNanos(1000000000, seconds, false) }
     }
 
     fn unix(): Float { this.nanoseconds / 1000000000 }
+}
+
+impl ToString for Instant {
+    fn toString(): String { showInstant(this.nanoseconds) }
+}
+
+impl ToData for Instant {
+    fn toData(): Data { showInstant(this.nanoseconds) }
 }
 
 impl Comparable for Instant {

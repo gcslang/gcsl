@@ -98,7 +98,8 @@ fn standard_types_convert_even_inside_an_object_without_opening_a_file() {
         r#"
 import File, Dir from "fs"
 import Path from "path"
-import Duration from "time"
+import Duration, Instant from "time"
+assert json.write(Instant.fromUnix(0)) == "\"1970-01-01T00:00:00Z\""
 let info = { entries = [Path("a"), File("b"), Dir("c")]; wait = Duration.milliseconds(250) }
 assert json.write(info) == r"""{"entries":["a","b","c"],"wait":0.25}"""
 assert Path("a").toData() == "a"

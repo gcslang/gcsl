@@ -47,6 +47,21 @@ two durations gives their ratio as a `Float`.
 duration to move an instant. Subtract one instant from another to get
 the duration between them.
 
+`Instant.parse(text)` reads a calendar date and time with a UTC offset.
+Use `Z` for UTC or give a signed offset such as `+05`, `+0530` or
+`+05:30`. Interpolation gives the same instant in UTC.
+
+```gcsl
+import Instant from "time"
+
+let t = Instant.parse("1970-01-01T05:30:00.000000001+05:30")
+assert "{t}" == "1970-01-01T00:00:00.000000001Z"
+```
+
+Give the year as four digits, or use a sign and at least four digits
+for an extended year. Invalid dates, missing offsets, leap seconds and
+fractions smaller than a whole nanosecond throw `Error::Parse`.
+
 ## The host clock
 
 Import `"time"` to read the clock with `time.now()` or wait with

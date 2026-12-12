@@ -93,6 +93,10 @@ primitives! {
     ]), &[0], json::write;
     /// Check and convert a decoded document against its target type.
     DataDecode: "dataDecode"(Any, type_arg(), Bool) -> Any, &[0], by_machine;
+    /// Read a timestamp with a UTC offset, keeping the fractional second.
+    ParseInstant: "parseInstant"(StringType) -> optional(IntType), &[], time::instant::read;
+    /// A UTC timestamp for an exact number of nanoseconds since the epoch.
+    ShowInstant: "showInstant"(IntType) -> StringType, &[], time::instant::display;
     /// A number of nanoseconds scaled once, rounding to the nearest nanosecond.
     ScaleNanos: "scaleNanos"(IntType, RtType::union([IntType, FloatType]), Bool) -> IntType,
         &[], time::scale;

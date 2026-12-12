@@ -40,6 +40,14 @@ order. A missing field that allows `none` gets that value. An optional
 key can be absent. Extra fields are an error unless you pass
 `allowExtra = true`, which discards them.
 
+For a distinct type with a constructor, the reader checks the document
+against the constructor's input type. It runs constructors only after
+choosing a matching structure, so a discarded union member runs no
+constructor. A constructor must be a top-level, unordered function with
+one input that returns the requested type. This also works for a generic
+constructor whose type arguments follow from that type. An unsupported
+constructor or one that throws gives `Error::Mismatch` at the input path.
+
 ## Write a document
 
 `json.write(value)` gives one line in the object's field order.
@@ -51,7 +59,8 @@ be nonnegative and can add up to 64 MiB of spaces to the document.
 A distinct value normally contributes its payload. Implement `ToData`
 from `"data"` to choose what to write, including for a value inside
 another object or list. Bytes become base64 text. A duration gives its
-length in seconds. A path, file, or directory gives its path as text
+length in seconds. An instant gives its timestamp in UTC.
+A path, file, or directory gives its path as text
 without accessing the file system.
 
 ```gcsl

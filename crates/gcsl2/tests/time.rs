@@ -36,6 +36,43 @@ fn check(source: &str) {
 }
 
 #[test]
+fn timestamps_normalize_offsets_and_keep_nanoseconds_on_both_sides_of_1970() {
+    check(
+        r#"
+        let epoch = Instant.fromUnix(0)
+        assert Instant.parse("1969-12-31T19:00:00-05:00") == epoch
+        assert Instant.parse("1970-01-01T05:30:00+0530") == epoch
+        assert Instant.parse("1970-01-01T05:00:00+05") == epoch
+        let last = epoch - Duration.parse("1ns")
+        assert "{last}" == "1969-12-31T23:59:59.999999999Z"
+        assert Instant.parse("{last}") == last
+        let leap = Instant.parse("2000-03-01T00:00:00.12+01:30")
+        assert "{leap}" == "2000-02-29T22:30:00.12Z"
+        for y in ["0000", "0001", "0100", "-0001", "+10000"] {
+            let date = "{y}-01-01T00:00:00Z"
+            assert "{Instant.parse(date)}" == date
+        }
+        let future = Instant.fromUnix(2 ** 100) + Duration.parse("1ns")
+        assert Instant.parse("{future}") == future
+    "#,
+    );
+}
+
+#[test]
+fn instants_require_calendar_dates_and_an_offset() {
+    check(
+        r#"
+        for text in ["1900-02-29T12:00:00Z", "2026-04-31T12:00:00Z", "2026-01-01T00:00:00",
+            "2026-01-01T24:00:00Z", "1970-01-01T00:00:00+00:60", "2026-01-01T00:00:00+00:",
+            "2000-01-01T00:00:00.0000000001Z", "1970-01-01T12:00:00+🙂", ""] {
+            assert (try Instant.parse(text)) is Error::Parse
+        }
+        assert Duration.seconds(0).nanoseconds == 0
+    "#,
+    );
+}
+
+#[test]
 fn exact_durations_round_trip_and_distinguish_instants() {
     check(
         r#"
