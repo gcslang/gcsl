@@ -38,6 +38,7 @@ use gcsl2_syntax::ast::{
     AssignOp, Assignment, Binding, Expr, ExprStmt, ListPatternItem, NameRef, Pattern, PrefixOp,
     Spread, Stmt, TypeAnnotation,
 };
+use gcsl2_syntax::green::GreenRef;
 use gcsl2_syntax::{SyntaxKind, SyntaxToken, name};
 
 use crate::expr::{Operand, Operands, quoted};
@@ -1187,7 +1188,7 @@ impl Checker<'_> {
                 }
             } else if files.is_none() && Some(index) == value_index {
                 value = Some(typed);
-            } else if typed.node.is_some() && !stmt.has_error() && !purposeful {
+            } else if typed.node.is_some() && !purposeful && !stmt.has_error() {
                 let previous_end = match selection {
                     Selection::Single { previous_end, .. } => previous_end,
                     _ => index
@@ -3122,12 +3123,12 @@ impl Checker<'_> {
 
     /// A name used in an expression.
     pub(crate) fn name_ref(&mut self, name_ref: &NameRef) -> Typed {
-        let Some(name) = name_ref.text() else {
+        let Some(name) = GreenRef::of(name_ref.syntax()).name() else {
             return Typed::ERROR;
         };
         let span = self.span(name_ref.syntax());
-        let Some((id, found)) = self.lookup(&name) else {
-            self.unknown_name(name_ref, &name);
+        let Some((id, found)) = self.lookup(name) else {
+            self.unknown_name(name_ref, name);
             return Typed::ERROR;
         };
         self.note_mention(id, span);
@@ -3137,7 +3138,7 @@ impl Checker<'_> {
             self.note_imported_use(span, id);
             return typed;
         }
-        self.read_binding(id, Some(found), &name, span)
+        self.read_binding(id, Some(found), name, span)
     }
 
     /// A read, at `span`, of binding `id`, named `name`, found in scope
