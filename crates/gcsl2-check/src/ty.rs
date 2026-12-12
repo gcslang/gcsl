@@ -1887,38 +1887,46 @@ pub(crate) fn callable_note(value: &Ty, expected: &Ty) -> Option<&'static str> {
 /// Whether a value of type `ty` can be, or hold, a lambda checked at each
 /// call.
 pub(crate) fn has_lambda(ty: &Ty) -> bool {
-    has_lambda_in(ty, &mut Vec::new(), &mut Visits::default())
+    LambdaSearch::default().visit(ty)
 }
 
-/// [`has_lambda`], with the aliases that refer to themselves already
-/// looked inside in `seen`: what one holds when it comes round again, it
-/// held the first time.
-fn has_lambda_in(ty: &Ty, seen: &mut Vec<Ty>, visits: &mut Visits) -> bool {
-    if visits.repeated(ty) {
-        return false;
-    }
-    if let Ty::Named(named) = ty
-        && named.def.is_alias()
-    {
-        if named.def.is_recursive() {
-            if seen.contains(ty) {
-                return false;
-            }
-            seen.push(ty.clone());
+/// This diagnostic search opens aliases. Their fresh payloads can have
+/// different addresses on each path, so identify a repeated application
+/// by declaration and arguments. The borrowed input keeps each key alive.
+#[derive(Default)]
+struct LambdaSearch {
+    visits: usize,
+    shared: HashSet<SharedType>,
+    recursive: Vec<Ty>,
+}
+
+impl LambdaSearch {
+    fn visit(&mut self, ty: &Ty) -> bool {
+        self.visits += 1;
+        if self.visits > 32
+            && let Some(key) = SharedType::for_conversion(ty)
+            && !self.shared.insert(key)
+        {
+            return false;
         }
-        return has_lambda_in(named.payload(), seen, visits);
-    }
-    match ty {
-        Ty::Lambda(_) => true,
-        Ty::Union(members) | Ty::Tuple(members) => members
-            .iter()
-            .any(|member| has_lambda_in(member, seen, visits)),
-        Ty::List(element) => has_lambda_in(element, seen, visits),
-        Ty::Object(object) => object
-            .fields()
-            .iter()
-            .any(|(_, field)| has_lambda_in(field, seen, visits)),
-        _ => false,
+        match ty {
+            Ty::Named(named) if named.def.is_alias() => {
+                if named.def.is_recursive() {
+                    if self.recursive.contains(ty) {
+                        return false;
+                    }
+                    self.recursive.push(ty.clone());
+                }
+                self.visit(named.payload())
+            }
+            Ty::Lambda(_) => true,
+            Ty::Union(members) | Ty::Tuple(members) => {
+                members.iter().any(|member| self.visit(member))
+            }
+            Ty::List(element) => self.visit(element),
+            Ty::Object(object) => object.fields().iter().any(|(_, field)| self.visit(field)),
+            _ => false,
+        }
     }
 }
 
@@ -4209,6 +4217,37 @@ mod tests {
         let def = Arc::new(TypeDef::new(id, "Choice".into(), vec![], DefKind::Alias));
         def.set_target(ty);
         Ty::Named(Arc::new(NamedTy::new(def, Vec::new())))
+    }
+
+    #[test]
+    fn lambda_diagnostics_follow_shared_aliases_and_still_check_late_arguments() {
+        let span = Span::new(gcsl2_diagnostics::FileId::from_index(0), Default::default());
+        let t = Arc::new(TypeVar::new(DeclId::At(span, Role::Param), "T".into()));
+        let def = Arc::new(TypeDef::new(
+            DeclId::At(span, Role::Type),
+            "Id".into(),
+            vec![t.clone()],
+            DefKind::Alias,
+        ));
+        def.set_target(Ty::Var(t));
+        def.check_recursion();
+        let wrap = |ty| Ty::Named(Arc::new(NamedTy::new(def.clone(), vec![ty])));
+        let shared = (1..32).fold(wrap(Ty::Int), |ty, i| {
+            alias(Ty::written_union([ty.clone(), ty]), i)
+        });
+        let mut search = LambdaSearch::default();
+        assert!(!search.visit(&shared));
+        assert!(search.visits < 500);
+        let lambda = Ty::Lambda(Arc::new(LambdaTy {
+            id: (Default::default(), gcsl2_runtime::ir::BodyId::ROOT),
+            shown: "() => …".into(),
+            shape: Arc::new(CallShape {
+                params: Vec::new(),
+                ordered: false,
+            }),
+        }));
+        let last = wrap(object(&[("callback", lambda)]));
+        assert!(has_lambda(&Ty::written_union([shared, last])));
     }
 
     #[test]
