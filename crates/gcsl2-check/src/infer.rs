@@ -562,7 +562,7 @@ fn unify_in(
             let (open, fixed): (Vec<&Ty>, Vec<&Ty>) =
                 members.iter().partition(|member| mentions(member));
             let rest: Vec<Ty> = arg
-                .members()
+                .test_members()
                 .iter()
                 .filter(|member| !fixed.iter().any(|fixed| member.fits(fixed)))
                 .cloned()
@@ -606,7 +606,9 @@ fn unify_through_impls(
     // would give those of every `impl` that might make a value one.
     let add_members = |ty: &Ty, pending: &mut Vec<Ty>| match ty {
         Ty::Named(given) if given.def.id() == trait_use.def.id() => pending.push(ty.clone()),
-        _ => pending.extend_from_slice(&ty.members()),
+        // The stack pops the last candidate first. A repeated alias
+        // contributes that same candidate at the same argument span.
+        _ => pending.extend_from_slice(&ty.last_members()),
     };
     let mut pending = Vec::new();
     add_members(arg, &mut pending);

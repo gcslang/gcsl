@@ -2296,6 +2296,14 @@ impl Overlap {
     }
 }
 
+/// Which occurrences of a repeated alias application contribute members.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AliasPaths {
+    All,
+    First,
+    Last,
+}
+
 impl Ty {
     /// The empty object's type, `{}`.
     pub fn empty_object() -> Self {
@@ -2306,7 +2314,7 @@ impl Ty {
     /// has none. An alias's are those of the type it names, and a member
     /// of a union that is an alias is replaced by its own members.
     pub fn members(&self) -> Cow<'_, [Ty]> {
-        self.flattened(false)
+        self.flattened(AliasPaths::All)
     }
 
     /// Whether `members()` would produce at least two alternatives,
@@ -2345,12 +2353,19 @@ impl Ty {
     /// at exactly the fields it needs. Use members() whenever the number
     /// or positions of the alternatives matter.
     pub(crate) fn test_members(&self) -> Cow<'_, [Ty]> {
-        self.flattened(true)
+        self.flattened(AliasPaths::First)
     }
 
-    fn flattened(&self, testing: bool) -> Cow<'_, [Ty]> {
+    /// Like `test_members` for a stack consumed from the end. Inference
+    /// sees `A | B | A` as `A` then `B`, so keep the last expansion of
+    /// each alias in its original place.
+    pub(crate) fn last_members(&self) -> Cow<'_, [Ty]> {
+        self.flattened(AliasPaths::Last)
+    }
+
+    fn flattened(&self, paths: AliasPaths) -> Cow<'_, [Ty]> {
         match self.unfold() {
-            Ty::Union(members) => {
+            union @ Ty::Union(members) => {
                 let flat = members.iter().all(|member| match member {
                     Ty::Never | Ty::Union(_) => false,
                     Ty::Named(named) => !named.def.is_alias(),
@@ -2360,9 +2375,11 @@ impl Ty {
                     return Cow::Borrowed(members);
                 }
                 let mut flat = Vec::with_capacity(members.len());
-                let mut seen = testing.then(HashSet::new);
-                for member in members.iter() {
-                    member.add_members(&mut flat, &mut seen);
+                let mut seen = (paths != AliasPaths::All).then(HashSet::new);
+                let reverse = paths == AliasPaths::Last;
+                union.add_members(&mut flat, &mut seen, reverse);
+                if reverse {
+                    flat.reverse();
                 }
                 Cow::Owned(flat)
             }
@@ -2371,7 +2388,12 @@ impl Ty {
         }
     }
 
-    fn add_members(&self, flat: &mut Vec<Ty>, seen: &mut Option<HashSet<SharedType>>) {
+    fn add_members(
+        &self,
+        flat: &mut Vec<Ty>,
+        seen: &mut Option<HashSet<SharedType>>,
+        reverse: bool,
+    ) {
         // The borrowed union keeps each use and its payload alive.
         if let Some(seen) = seen
             && let Some(key) = SharedType::alias(self)
@@ -2381,8 +2403,11 @@ impl Ty {
         }
         match self.unfold() {
             Ty::Union(members) => {
-                for member in members.iter() {
-                    member.add_members(flat, seen);
+                let add = |member: &Ty| member.add_members(flat, seen, reverse);
+                if reverse {
+                    members.iter().rev().for_each(add);
+                } else {
+                    members.iter().for_each(add);
                 }
             }
             Ty::Never => {}
@@ -4195,6 +4220,19 @@ mod tests {
         let single = alias(Ty::written_union([empty.clone(), Ty::String]), 32);
         assert!(!Ty::written_union([single.clone(), empty]).has_multiple_members());
         assert!(Ty::written_union([single.clone(), single]).has_multiple_members());
+    }
+
+    #[test]
+    fn a_stack_of_union_members_keeps_the_last_alias_expansion_in_place() {
+        let first = alias(Ty::written_union([Ty::Int, Ty::Bool]), 0);
+        let last = alias(Ty::written_union([Ty::Never, first.clone()]), 1);
+        let ty = Ty::written_union([first, Ty::String, last]);
+        assert_eq!(ty.test_members().as_ref(), &[Ty::Int, Ty::Bool, Ty::String]);
+        assert_eq!(ty.last_members().as_ref(), &[Ty::String, Ty::Int, Ty::Bool]);
+        assert_eq!(
+            ty.members().as_ref(),
+            &[Ty::Int, Ty::Bool, Ty::String, Ty::Int, Ty::Bool]
+        );
     }
 
     #[test]

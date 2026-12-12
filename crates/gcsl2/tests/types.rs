@@ -1645,6 +1645,29 @@ fn scalar_alias_unions_keep_integer_choices_and_strip_marks_as_usual() {
 }
 
 #[test]
+fn repeated_union_aliases_keep_inference_order_in_both_directions() {
+    values(&[
+        (
+            r#"type A<T> = List<T>
+type B = List<String>
+type Both = A<Int> | B | A<Int>
+fn pick<T>(_items: Iterable<T>): T { abort "unused" }
+fn result(x: Both) { typeof pick(x) }
+result([1])"#,
+            "Int | String",
+        ),
+        (
+            r#"type A<T> = T
+type Both = A<Int> | A<String> | A<Int> | None
+fn pick<T>(_item: T | None): T { abort "unused" }
+fn result(x: Both) { typeof pick(x) }
+result(none)"#,
+            "Int | String",
+        ),
+    ]);
+}
+
+#[test]
 fn dynamic_bounds_use_all_alias_arguments_and_reject_non_types() {
     let choices = "type Choices<T> = Type<T> | Type<T>
 type Both = Choices<Int> | Choices<String>";
