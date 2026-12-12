@@ -204,6 +204,25 @@ Called by name inside its own block, before the block has made its object,
 a function in an object reads the fields declared above it, with their
 values there.
 
+Only a spread rebinds a function. A function is bound to the block it's
+declared in. A field of that block that names it, as `g = boots` does,
+is one of the block's functions too. A spread copies the object, and the
+copy's functions read the copy's fields. Put as a value in another
+object or in a list, a function still reads its own block's fields.
+
+```gcsl
+let b = {
+    size = 1
+    fn boots(): Int { size }
+    g = boots
+    o = { size = 9; h = boots }
+}
+copy = { ...b; size = 5 }
+sizes = [copy.boots(), copy.g(), b.o.h()]    # [5, 5, 1]
+```
+
+A function read through an import keeps its own directory's fields.
+
 An object given a type with fewer fields keeps the functions the type
 lists, and they still read the fields they need from the object they came
 from.
