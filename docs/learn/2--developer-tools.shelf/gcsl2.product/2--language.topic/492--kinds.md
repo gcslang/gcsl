@@ -215,9 +215,11 @@ be renamed either.
 
 A directory's object holds the definitions its files declare, so they
 can also be read through the directory, as in `lib.test@boots()`, or
-copied into an object with `{ ...lib }`. An `export` shares a definition
-of a kind as a name: `util.test@boots()` reads one that `util` exports,
-but `util`'s object doesn't hold it.
+copied into an object with `{ ...lib }`. A directory that exports a
+definition of a kind holds it too, so `util.test@boots()` and, with `let
+u = util`, `u.test@boots()` both read one that `util` exports. It still
+reads the fields of the directory that declares it, even in a copy of
+`util`'s object.
 
 See [Functions](~gcsl2/language/functions) for `Thunk` parameters and
 `escaping`.

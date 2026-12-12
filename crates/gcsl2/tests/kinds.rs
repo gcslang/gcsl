@@ -553,8 +553,10 @@ fn a_directory_object_holds_its_definitions() {
             .contains("there is no definition `test@hidden`")
     );
     assert!(run_main("import lib\nlib.test@hidden()").contains("declares no"));
-    // A directory that exports one shares it as a name, but its object does
-    // not hold it.
+    // A directory that exports one shares it, and its object holds it, kept
+    // to the fields of the directory that declares it: read through the
+    // exporting directory's object, or a spread of it, it reads `lib`'s
+    // `size`, as a re-exported function does.
     let util = ("/proj/util/a.gcsl", "export test@boots from lib\ny = 2");
     let through_util = |main: &str| {
         run_files(
@@ -568,10 +570,11 @@ fn a_directory_object_holds_its_definitions() {
             "/proj/main.gcsl",
         )
     };
-    assert_eq!(through_util("import util\nutil.test@boots()"), "1");
-    assert!(
-        through_util("import util\nlet u = util\nu.test@boots()")
-            .contains("there is no definition `test@boots`")
+    assert_eq!(
+        through_util(
+            "import util\nlet u = util\n[util.test@boots(), u.test@boots(), { ...util; size = 5 }.test@boots(), u]"
+        ),
+        "[1, 1, 1, { y = 2 }]"
     );
 }
 
