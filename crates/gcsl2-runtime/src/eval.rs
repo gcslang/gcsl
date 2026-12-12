@@ -451,6 +451,9 @@ enum Task {
     /// Take the value on the top of the value stack and push it, bound to
     /// the object if it is a function in an object that is not bound.
     Bind(Lazy),
+    /// Bind a field after computing it. Only functions need a receiver
+    /// cell, even when the key and the field's type are unknown.
+    BindField(Object),
     /// Take the value on the top of the value stack and push it, so that,
     /// if it is a function in an object, no read through an object binds
     /// it: see [`NodeKind::KeepOwn`].
@@ -1529,12 +1532,7 @@ impl<'p> Machine<'p> {
                 };
                 let index =
                     field_index(&object, name, *hint).expect("the checker guarantees the field");
-                let lazy = object.fields()[index].clone();
-                if *bind {
-                    self.tasks
-                        .push(Task::Bind(Lazy::done(Value::Object(object))));
-                }
-                self.force_at(&lazy, Some(self.code().node(id).span));
+                self.read_field(object, index, *bind, self.code().node(id).span);
             }
             Task::GetDefinition(id) => {
                 let NodeKind::Definition { key, .. } = &self.code().node(id).kind else {
@@ -1547,8 +1545,7 @@ impl<'p> Machine<'p> {
                     .definition(key)
                     .expect("the checker guarantees the definition")
                     .clone();
-                self.tasks
-                    .push(Task::Bind(Lazy::done(Value::Object(object))));
+                self.tasks.push(Task::BindField(object));
                 self.force_at(&lazy, Some(self.code().node(id).span));
             }
             Task::TestType => {
@@ -1581,8 +1578,7 @@ impl<'p> Machine<'p> {
                 };
                 match object.shape().position(&key) {
                     Some(at) if finds(self.program, filter, &key) => {
-                        let lazy = object.fields()[at].clone();
-                        self.force_at(&lazy, Some(node.span));
+                        self.read_field(object, at, true, node.span);
                     }
                     _ if *optional => self.values.push(Value::None),
                     _ => {
@@ -1591,16 +1587,8 @@ impl<'p> Machine<'p> {
                     }
                 }
             }
-            Task::Bind(object) => {
-                let value = self.pop();
-                let value = match &value {
-                    Value::Function(function) => {
-                        function.bind(&object).map_or(value, Value::Function)
-                    }
-                    _ => value,
-                };
-                self.values.push(value);
-            }
+            Task::Bind(object) => self.bind_receiver(|| object),
+            Task::BindField(object) => self.bind_receiver(|| Lazy::done(Value::Object(object))),
             Task::KeepOwn => {
                 let value = match self.pop() {
                     Value::Function(function) => Value::Function(function.kept_own()),
@@ -3366,6 +3354,30 @@ impl<'p> Machine<'p> {
         self.values.push(right);
         self.tasks.push(Task::ChainStep(id, index + 1));
         self.tasks.push(Task::Eval(operands[index + 1]));
+    }
+
+    /// Dot access, indexing and `get` give the same bound function.
+    /// A computed scalar needs neither a pending bind nor a receiver.
+    fn read_field(&mut self, object: Object, index: usize, bind: bool, span: Span) {
+        let field = &object.fields()[index];
+        if !bind {
+            self.force_at(field, Some(span));
+        } else if let Some(value) = field.computed() {
+            self.values.push(value.clone());
+            self.bind_receiver(|| Lazy::done(Value::Object(object)));
+        } else {
+            let field = field.clone();
+            self.tasks.push(Task::BindField(object));
+            self.force_at(&field, Some(span));
+        }
+    }
+
+    fn bind_receiver(&mut self, receiver: impl FnOnce() -> Lazy) {
+        if let Value::Function(function) = self.values.last_mut().expect("a value was computed")
+            && let Some(bound) = function.bind(&receiver())
+        {
+            *function = bound;
+        }
     }
 
     fn pop(&mut self) -> Value {

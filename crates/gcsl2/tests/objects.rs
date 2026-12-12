@@ -782,6 +782,22 @@ let o = { ...b; size = 5 }
     ]);
 }
 
+/// A dynamic read keeps the spread's receiver. Reading the same function
+/// again after computing it must give the same result.
+#[test]
+fn looking_up_a_function_binds_it_to_the_object() {
+    values(&[(
+        r#"let base = { size = 1; fn boots(): Int { size } }
+let p = { ...base; size = 3 }
+let key: String = "boots"
+let o = { size = 9; h = p[key]; f = p.get(key); g = p.get("boots") }
+[if o.h is (): Int { o.h() } else { 0 },
+ if o.f is (): Int { o.f() } else { 0 },
+ if o.g is (): Int { o.g() } else { 0 }]"#,
+        "[3, 3, 3]",
+    )]);
+}
+
 /// A loop over an object gives a function in it bound to it, as a read
 /// does: put in an object without the field it reads, it still reads its
 /// own object's. It was given unbound, and that call panicked.
