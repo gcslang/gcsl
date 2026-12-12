@@ -517,6 +517,7 @@ impl RtObject {
 #[derive(Eq, Hash, PartialEq)]
 enum FitKey {
     Shared(Branch),
+    Declared(u32, Box<[Self]>),
     Builtin(std::mem::Discriminant<RtType>),
     Int(crate::Int),
     Bool(bool),
@@ -535,6 +536,19 @@ impl FitKey {
     }
 
     fn of(ty: &RtType) -> Option<Self> {
+        // Substitution makes fresh uses of a declaration. Compare their
+        // immediate arguments, keeping allocation identity below those,
+        // so forming a key never expands the graph.
+        if let RtType::Named(named) = ty {
+            let args = named.args.iter().map(Self::argument).collect::<Option<_>>();
+            if let Some(args) = args {
+                return Some(Self::Declared(named.def, args));
+            }
+        }
+        Self::argument(ty)
+    }
+
+    fn argument(ty: &RtType) -> Option<Self> {
         use RtType as T;
         Some(match ty {
             T::Any
@@ -561,6 +575,84 @@ impl FitKey {
     }
 }
 
+/// Whether a type can be unfolded without making a recursive assumption.
+/// A substitution can only put the given arguments into the declaration's
+/// target, so inspecting both graphs suffices. Keep all temporary inputs
+/// alive while their allocation keys are in use.
+#[derive(Default)]
+struct Acyclic {
+    known: HashMap<Branch, (RtType, bool)>,
+}
+
+impl Acyclic {
+    fn check(&mut self, program: &Program, root: &RtType) -> bool {
+        use RtType as T;
+        enum Step<'a> {
+            Visit(&'a RtType),
+            Finish(Branch),
+        }
+        let mut pending = Vec::new();
+        // A leaf or cached root needs no stack allocation.
+        let mut first = Some(Step::Visit(root));
+        while let Some(step) = first.take().or_else(|| pending.pop()) {
+            match step {
+                Step::Visit(ty) => {
+                    if let Some(key) = ty.branch() {
+                        // An unfinished branch is an ancestor. Finding it
+                        // again means the entire active path reaches a
+                        // cycle, so its provisional false answers stand.
+                        if let Some((_, done)) = self.known.get(&key) {
+                            if !done {
+                                return false;
+                            }
+                            continue;
+                        }
+                        self.known.insert(key, (ty.clone(), false));
+                        pending.push(Step::Finish(key));
+                    }
+                    match ty {
+                        T::Named(named) => {
+                            pending.extend(named.args.iter().map(Step::Visit));
+                            pending.push(Step::Visit(&program.type_def(named.def).target));
+                        }
+                        T::List(ty) | T::StringMap(ty) | T::Type(ty) | T::Exact(ty) => {
+                            pending.push(Step::Visit(ty))
+                        }
+                        T::Tuple(items) | T::Union(items) => {
+                            pending.extend(items.iter().map(Step::Visit))
+                        }
+                        T::Object(row) => {
+                            pending.extend(row.fields.iter().map(|(_, _, ty)| Step::Visit(ty)));
+                            for (key, value) in &row.rests {
+                                pending.extend([Step::Visit(key), Step::Visit(value)]);
+                            }
+                        }
+                        T::Callable(f) => {
+                            pending.extend(f.params.iter().map(Step::Visit));
+                            pending.push(Step::Visit(&f.result));
+                        }
+                        T::Implicit(member) => pending.push(Step::Visit(&member.payload)),
+                        T::Any
+                        | T::Never
+                        | T::Int
+                        | T::Float
+                        | T::Bool
+                        | T::String
+                        | T::None
+                        | T::Range
+                        | T::Bytes
+                        | T::AnyCallable
+                        | T::Param(_)
+                        | T::Literal(_) => {}
+                    }
+                }
+                Step::Finish(key) => self.known.get_mut(&key).expect("visited").1 = true,
+            }
+        }
+        true
+    }
+}
+
 /// Working out whether one type fits another.
 struct Fitting<'p> {
     program: &'p Program,
@@ -572,6 +664,7 @@ struct Fitting<'p> {
     /// being worked out, so that types that refer to themselves can be
     /// compared: they fit if nothing tells them apart.
     assumed: Vec<(RtType, RtType)>,
+    acyclic: Option<Box<Acyclic>>,
     visits: usize,
     /// Results for this exact set of assumptions. Hold both types alive
     /// since temporarily instantiated payloads can supply the keys.
@@ -584,6 +677,7 @@ impl<'p> Fitting<'p> {
             program,
             inspect,
             assumed: Vec::new(),
+            acyclic: None,
             visits: 0,
             complete: HashMap::new(),
         }
@@ -628,6 +722,15 @@ impl<'p> Fitting<'p> {
         // not hold for the comparisons after it.
         if !matches!(a, T::Named(_)) && !matches!(b, T::Named(_)) {
             return self.unfold(a, b);
+        }
+        // Keep the current cache when neither type can recurse. An
+        // inspection can introduce new receivers through generic impls,
+        // so its assumptions always get their own scope.
+        if self.visits > 32 && !self.inspect {
+            let plain = self.acyclic.get_or_insert_default();
+            if plain.check(self.program, a) && plain.check(self.program, b) {
+                return self.unfold(a, b);
+            }
         }
         if self
             .assumed
@@ -935,6 +1038,52 @@ mod tests {
         assert!(fit.fits(&lists, &RtType::List(element.clone())));
         assert!(!fit.fits(&lists, &RtType::Type(element)));
         assert!(fit.visits < 1_000, "{} comparisons", fit.visits);
+    }
+
+    #[test]
+    fn fitting_separate_uses_of_an_alias_reuses_only_the_same_arguments() {
+        use crate::ir::{NodeKind, ProgramBuilder};
+        use gcsl2_diagnostics::{SourceMap, Span, TextRange};
+
+        let mut builder = ProgramBuilder::new();
+        let applied = |def, arg| {
+            RtType::Named(Arc::new(RtNamed {
+                def,
+                name: "Choice".into(),
+                args: vec![arg],
+            }))
+        };
+        let mut alias = |target| {
+            builder.add_type_def(TypeDef {
+                name: "Choice".into(),
+                kind: TypeDefKind::Alias,
+                target,
+            })
+        };
+        let mut left = alias(RtType::Param(0));
+        let mut right = alias(RtType::Int);
+        let pair = |a, b| {
+            RtType::Union(Arc::new([
+                applied(a, RtType::Param(0)),
+                applied(b, RtType::Param(0)),
+            ]))
+        };
+        for _ in 0..24 {
+            (left, right) = (alias(pair(left, right)), alias(pair(right, left)));
+        }
+        let span = Span::new(SourceMap::new().add("test", ""), TextRange::default());
+        let root = builder.add(NodeKind::Unreachable, span);
+        let program = builder.finish(root);
+        let ints = applied(left, RtType::Int);
+        let mixed = applied(left, RtType::String);
+        let mut fit = Fitting::new(&program, false);
+        assert!(fit.fits(&ints, &RtType::Int));
+        assert!(!fit.fits(&RtType::Bool, &mixed));
+        assert!(!fit.fits(&mixed, &RtType::Int));
+        assert!(fit.fits(&RtType::String, &mixed));
+        assert!(fit.fits(&ints, &mixed));
+        assert!(!fit.fits(&mixed, &ints));
+        assert!(fit.visits < 10_000, "{} comparisons", fit.visits);
     }
 
     #[test]
