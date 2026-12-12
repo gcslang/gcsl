@@ -190,14 +190,20 @@ def arguments(n):
 def definitions(directory, n):
     # Checking a module asks for every answer. Put the caller on either
     # side of the callee, and include a wide independent control.
-    for case in ("independent", "forward", "reverse", "merged"):
+    for case in ("independent", "forward", "reverse", "merged", "recursive"):
         with tempfile.TemporaryDirectory(dir=directory) as module:
             path = Path(module)
             (path / "mod.gcsl").write_text("version = 3\n" if case == "merged" else "")
-            functions = ["fn f0(): Int { 1 }\n"]
-            for i in range(1, n):
-                body = "1" if case == "independent" else f"f{i-1}()"
-                functions.append(f"fn f{i}(): Int {{ {body} }}\n")
+            if case == "recursive":
+                # One shallow, mutually recursive group. Only check it.
+                calls = ", ".join(f"f{i}()" for i in range(n))
+                functions = [f"fn root(): Int {{ [{calls}].len() }}\n"]
+                functions.extend(f"fn f{i}(): Int {{ root() }}\n" for i in range(n))
+            else:
+                functions = ["fn f0(): Int { 1 }\n"]
+                for i in range(1, n):
+                    body = "1" if case == "independent" else f"f{i-1}()"
+                    functions.append(f"fn f{i}(): Int {{ {body} }}\n")
             if case == "reverse":
                 functions.reverse()
             (path / "functions.gcsl").write_text("".join(functions))

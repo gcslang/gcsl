@@ -203,11 +203,11 @@ impl Question<Env> for CheckDefinition {
         // One of definitions that use each other is answered with them.
         if let Some(members) = declared.group_of(self.0) {
             let group = cx.ask(&CheckGroup(members[0]))?;
-            return Ok(group.and_then(|answers| {
-                answers
-                    .iter()
-                    .find(|(member, _)| *member == self.0)
-                    .and_then(|(_, answer)| answer.clone())
+            return Ok(group.map(|answers| {
+                let index = members
+                    .binary_search(&self.0)
+                    .expect("a member of its own group");
+                answers[index].clone()
             }));
         }
         // The definitions it may use first, before anything is checked: a
@@ -255,7 +255,8 @@ impl Question<Env> for CheckDefinition {
 pub(crate) struct CheckGroup(pub(crate) Definition);
 
 impl Question<Env> for CheckGroup {
-    type Answer = Option<Arc<[(Definition, Option<Arc<CheckedDefinition>>)]>>;
+    // One answer per member in the sorted order supplied by group_of.
+    type Answer = Option<Arc<[Arc<CheckedDefinition>]>>;
 
     /// As [`CheckDefinition`]'s, for it checks bodies as one does.
     const WEIGHT: usize = 96;
@@ -270,7 +271,7 @@ impl Question<Env> for CheckGroup {
         // checked alone asks for its callees first.
         for member in members.iter() {
             for callee in declared.callees_of(*member).iter() {
-                if !members.contains(callee) {
+                if members.binary_search(callee).is_err() {
                     cx.ask(&CheckDefinition(*callee))?;
                 }
             }
@@ -280,13 +281,7 @@ impl Question<Env> for CheckGroup {
             cut: Cell::new(None),
         };
         match declared.check_group(&members, Some(&callees)) {
-            Ok(answers) => Ok(answers.map(|answers| {
-                members
-                    .iter()
-                    .copied()
-                    .zip(answers.into_iter().map(|answer| Some(Arc::new(answer))))
-                    .collect()
-            })),
+            Ok(answers) => Ok(answers.map(|answers| answers.into_iter().map(Arc::new).collect())),
             Err(Stopped) => Err(callees
                 .cut
                 .get()

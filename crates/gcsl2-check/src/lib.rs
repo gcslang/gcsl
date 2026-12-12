@@ -1090,9 +1090,11 @@ impl Declared {
                 )
             })
             .collect();
-        let checked_top_level = std::mem::take(&mut checker.checked_top_level);
+        let mut checked = std::mem::take(&mut checker.checked_top_level);
+        if let [only] = ids.as_slice() {
+            checked.retain(|dependency| dependency.id != *only);
+        }
         let excused: Vec<Span> = checker.excused.iter().copied().collect();
-        let meanings = Arc::new(std::mem::take(&mut checker.type_defs));
         let mut reported: Vec<Vec<Diagnostic>> = vec![Vec::new(); ids.len()];
         let mut too_deep_at = vec![None; ids.len()];
         for (diagnostic, reported_in) in checker.diagnostics.take() {
@@ -1107,6 +1109,17 @@ impl Declared {
         let mut mentions: Vec<((FileId, FileId), Span)> =
             std::mem::take(&mut checker.mentions).into_iter().collect();
         mentions.sort_by_key(|((from, to), _)| (from.index(), to.index()));
+        let computation = Arc::new(DefinitionCheck {
+            links,
+            types,
+            coercions,
+            operations,
+            mentions,
+            flags,
+            excused,
+            checked,
+            _meanings: std::mem::take(&mut checker.type_defs),
+        });
         let mut facts = Some(facts);
         let answers = ids
             .iter()
@@ -1125,29 +1138,20 @@ impl Declared {
                     diagnostics,
                     result,
                     body,
-                    links: links.clone(),
-                    types: types.clone(),
-                    coercions: coercions.clone(),
-                    operations: operations.clone(),
+                    computation: computation.clone(),
                     externs: checker.extern_uses_of(Some(id)),
-                    mentions: mentions.clone(),
                     reads: checker.defs[id.0].reads.clone(),
-                    flags: flags.clone(),
-                    excused: excused.clone(),
                     too_deep,
                     defer: ids.len() == 1
                         && self.defs[id.0]
                             .unit()
                             .is_some_and(|unit| !self.modules.is_library(unit))
-                        && !links.iter().any(|link| matches!(link, Link::Field { .. })),
-                    checked: checked_top_level
-                        .iter()
-                        .copied()
-                        .filter(|other| other.id != id)
-                        .collect(),
+                        && !computation
+                            .links
+                            .iter()
+                            .any(|link| matches!(link, Link::Field { .. })),
                     lambda,
                     facts: facts.take().flatten(),
-                    _meanings: meanings.clone(),
                 }
             })
             .collect();
@@ -1780,6 +1784,34 @@ pub struct CheckedDefinition {
     /// If it is checked without fault, its body, in a fragment built apart.
     /// `None` if its computation could not build it apart.
     body: Option<Body>,
+    /// Each use of an `extern` declaration written in it, in the order of
+    /// where they are, each once. See [`ExternUse`].
+    pub externs: Vec<ExternUse>,
+    /// The bindings from outside it that its body read, as
+    /// `verify_reads` checks them where it is declared.
+    reads: Vec<function::OuterRead>,
+    /// Which of its diagnostics says that an expression is nested too deeply
+    /// to check, which a program reports once.
+    too_deep: Option<usize>,
+    /// Whether callers can leave replay of this answer to the program.
+    /// Library code, recursive groups and links that require checking
+    /// another unit's statements need the surrounding checker's state.
+    defer: bool,
+    /// Whether its type names a lambda checked at each call, whose
+    /// instances only its computation can check: step 11 of
+    /// `docs/design/checker-on-the-engine.md`.
+    lambda: bool,
+    /// What its computation learned in it, if it recorded what it learned:
+    /// see [`facts`].
+    facts: Option<Arc<facts::Facts>>,
+    /// Data produced once, shared by all answers of a recursive group.
+    computation: Arc<DefinitionCheck>,
+}
+
+/// The tables, dependencies and binding changes belong to the computation
+/// that checked these definitions together. Each member keeps its own
+/// signature, body slot, reads, diagnostics and extern uses.
+struct DefinitionCheck {
     /// What each of its part's globals reads, by the global's number
     /// there: the definitions it took from their answers, and the fields of
     /// units whose statements it took from theirs.
@@ -1796,15 +1828,9 @@ pub struct CheckedDefinition {
     /// own table is written, by which a program that links the part finds
     /// it in its own: see [`operation`].
     operations: Vec<Span>,
-    /// Each use of an `extern` declaration written in it, in the order of
-    /// where they are, each once. See [`ExternUse`].
-    pub externs: Vec<ExternUse>,
     /// Each file its computation's code mentions, by the file the code is
     /// in, with where it first does: see [`steps`].
     mentions: Vec<((FileId, FileId), Span)>,
-    /// The bindings from outside it that its body read, as
-    /// `verify_reads` checks them where it is declared.
-    reads: Vec<function::OuterRead>,
     /// Each of the program's bindings its computation changed: whether it
     /// is read, assigned, and its value read, which say which bindings are
     /// never used.
@@ -1812,27 +1838,13 @@ pub struct CheckedDefinition {
     /// Where the bindings its computation found not to report unused are
     /// declared.
     excused: Vec<Span>,
-    /// Which of its diagnostics says that an expression is nested too deeply
-    /// to check, which a program reports once.
-    too_deep: Option<usize>,
-    /// Whether callers can leave replay of this answer to the program.
-    /// Library code, recursive groups and links that require checking
-    /// another unit's statements need the surrounding checker's state.
-    defer: bool,
-    /// The other top-level definitions its computation checked, in the
-    /// order they were finished. The program also takes their answers.
+    /// Top-level definitions in completion order. A group keeps every
+    /// member here. Replay installs the current member before descending.
     checked: Vec<function::Dependency>,
-    /// Whether its type names a lambda checked at each call, whose
-    /// instances only its computation can check: step 11 of
-    /// `docs/design/checker-on-the-engine.md`.
-    lambda: bool,
-    /// What its computation learned in it, if it recorded what it learned:
-    /// see [`facts`].
-    facts: Option<Arc<facts::Facts>>,
     /// The meanings of the types its computation declared, which its type
     /// can name, kept while it lasts, and while the other answers of its
     /// group last.
-    _meanings: Arc<ty::Meanings>,
+    _meanings: ty::Meanings,
 }
 
 impl std::fmt::Debug for CheckedDefinition {
@@ -1933,6 +1945,7 @@ impl Checker<'_> {
                             .body
                             .as_ref()
                             .expect("a definition read through a global has a body");
+                        let answer = &answer.computation;
                         let tables = Tables {
                             types: &answer.types,
                             coercions: &answer.coercions,

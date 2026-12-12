@@ -8,17 +8,33 @@ use std::sync::Arc;
 use super::{DefBody, DefId, DefState, Dependency, MAX_NESTED_DEFINITIONS};
 use crate::{CheckedDefinition, Checker, Definition, Stopped, Ty};
 
-impl CheckedDefinition {
-    fn dependencies(&self, caller: bool) -> &[Dependency] {
-        if caller {
-            let end = self
-                .checked
+/// Replay one edge at a time. Members of a recursive group share the same
+/// completion list, so pushing all their remaining edges at each descent
+/// could put a quadratic number of pending visits on the stack.
+struct Replay {
+    id: DefId,
+    answer: Arc<CheckedDefinition>,
+    pending: std::ops::Range<usize>,
+}
+
+impl Replay {
+    fn new(id: DefId, answer: Arc<CheckedDefinition>, caller: bool) -> Self {
+        let checked = &answer.computation.checked;
+        // A definition only needs the prefix through the last dependency
+        // checked in context. The member itself is already installed and
+        // must not extend that prefix.
+        let end = if caller {
+            checked
                 .iter()
-                .rposition(|dep| !dep.deferred)
-                .map_or(0, |i| i + 1);
-            &self.checked[..end]
+                .rposition(|dep| !dep.deferred && dep.id != id)
+                .map_or(0, |i| i + 1)
         } else {
-            &self.checked
+            checked.len()
+        };
+        Self {
+            id,
+            answer,
+            pending: 0..end,
         }
     }
 }
@@ -32,11 +48,7 @@ impl Checker<'_> {
         let Some(answer) = self.answer_for(id) else {
             return self.stopped;
         };
-        self.install_answer(id, &answer);
-        self.take_dependencies(&answer);
-        if !self.stopped {
-            self.finish_answer(id, &answer);
-        }
+        self.replay(id, answer);
         true
     }
 
@@ -67,61 +79,52 @@ impl Checker<'_> {
         }
     }
 
-    /// A long chain must not consume the host stack. The program replays
-    /// dependencies in completion order. A definition only needs the
-    /// prefix through the last dependency checked in context, so no such
-    /// dependency moves ahead of an earlier answer.
-    fn take_dependencies(&mut self, root: &CheckedDefinition) {
-        enum Work {
-            Visit(Dependency),
-            Finish(DefId, Arc<CheckedDefinition>),
-        }
+    /// Install each signature before following its dependencies. Finish
+    /// in postorder so diagnostics and editor facts keep their order.
+    fn replay(&mut self, root: DefId, answer: Arc<CheckedDefinition>) {
         let caller = self.answering && self.answering_unit.is_none();
-        let mut pending = Vec::new();
-        for &other in root.dependencies(caller) {
-            if !matches!(self.defs[other.id.0].state, DefState::Unchecked) {
+        self.install_answer(root, &answer);
+        let mut current = Replay::new(root, answer, caller);
+        let mut parents: Vec<Replay> = Vec::new();
+        let mut same_completion = false;
+        while !self.stopped {
+            let Some(index) = current.pending.next() else {
+                self.finish_answer(current.id, &current.answer, same_completion);
+                let Some(parent) = parents.pop() else { break };
+                // With no intervening work, the shared binding changes
+                // have just been applied by the member we finished.
+                same_completion = parent.pending.is_empty()
+                    && Arc::ptr_eq(&parent.answer.computation, &current.answer.computation);
+                current = parent;
+                continue;
+            };
+            let id = current.answer.computation.checked[index].id;
+            if !matches!(self.defs[id.0].state, DefState::Unchecked) {
                 continue;
             }
-            pending.push(Work::Visit(other));
-            while let Some(work) = pending.pop() {
-                if self.stopped {
-                    return;
-                }
-                let dep = match work {
-                    Work::Visit(dep) => dep,
-                    Work::Finish(id, answer) => {
-                        self.finish_answer(id, &answer);
-                        continue;
-                    }
-                };
-                let id = dep.id;
-                if !matches!(self.defs[id.0].state, DefState::Unchecked) {
-                    continue;
-                }
-                if self.nesting() >= MAX_NESTED_DEFINITIONS {
-                    self.ensure_checked(id, None);
-                    continue;
-                }
-                let Some(answer) = self.answer_for(id) else {
-                    if !self.stopped {
-                        self.check_definition(id);
-                    }
-                    continue;
-                };
-                // Publish before descending. Even a dependency checked
-                // in place can call back into this definition. An explicit
-                // finish step keeps diagnostics and facts in postorder.
-                self.install_answer(id, &answer);
-                pending.push(Work::Finish(id, answer.clone()));
-                pending.extend(
-                    answer
-                        .dependencies(caller)
-                        .iter()
-                        .rev()
-                        .copied()
-                        .map(Work::Visit),
-                );
+            if self.nesting() >= MAX_NESTED_DEFINITIONS {
+                self.ensure_checked(id, None);
+                continue;
             }
+            let Some(answer) = self.answer_for(id) else {
+                if !self.stopped {
+                    self.check_definition(id);
+                }
+                continue;
+            };
+            self.install_answer(id, &answer);
+            let mut child = Replay::new(id, answer, caller);
+            if Arc::ptr_eq(&current.answer.computation, &child.answer.computation)
+                && child.pending.end >= current.pending.end
+            {
+                // These members have the same completion list. Everything
+                // through this member is installed. The child visits the
+                // entire remaining suffix before either can finish.
+                child.pending.start = current.pending.start;
+                current.pending.start = current.pending.end;
+            }
+            parents.push(current);
+            current = child;
         }
     }
 
@@ -150,7 +153,7 @@ impl Checker<'_> {
         self.scopes.bindings[binding.0].current.ty = ty;
     }
 
-    fn finish_answer(&mut self, id: DefId, answer: &CheckedDefinition) {
+    fn finish_answer(&mut self, id: DefId, answer: &CheckedDefinition, same_completion: bool) {
         if self.answering {
             self.checked_top_level.push(Dependency {
                 id,
@@ -159,7 +162,8 @@ impl Checker<'_> {
             self.propagate_throws();
             return;
         }
-        self.note_field_links(&answer.links);
+        let computation = &answer.computation;
+        self.note_field_links(&computation.links);
         // An expression nested too deeply to check is reported once in a
         // program.
         let reported_too_deep = self.too_deep;
@@ -170,13 +174,25 @@ impl Checker<'_> {
             }
             self.report(diagnostic.clone());
         }
-        for &(id, read, assigned, current_read) in &answer.flags {
-            let binding = &mut self.scopes.bindings[id.0];
-            binding.read |= read;
-            binding.assigned |= assigned;
-            binding.current.read |= current_read;
+        // Resolving a field link can itself check a unit and change its
+        // bindings. Always merge again in that case.
+        if !same_completion
+            || computation
+                .links
+                .iter()
+                .any(|link| matches!(link, crate::Link::Field { .. }))
+        {
+            for &(id, read, assigned, current_read) in &computation.flags {
+                let binding = &mut self.scopes.bindings[id.0];
+                binding.read |= read;
+                binding.assigned |= assigned;
+                binding.current.read |= current_read;
+            }
+            self.excused.extend(computation.excused.iter().copied());
+            for (mention, at) in &computation.mentions {
+                self.mentions.entry(*mention).or_insert(*at);
+            }
         }
-        self.excused.extend(answer.excused.iter().copied());
         let definition = self.checking_definition();
         self.extern_uses.extend(
             answer
@@ -184,9 +200,6 @@ impl Checker<'_> {
                 .iter()
                 .map(|found| (definition, found.clone())),
         );
-        for (mention, at) in &answer.mentions {
-            self.mentions.entry(*mention).or_insert(*at);
-        }
         // What it learned, as what it reports, is the program's too.
         if let Some(recorder) = &mut self.recorder
             && let Some(facts) = answer.facts()
@@ -240,6 +253,33 @@ mod tests {
     }
 
     #[test]
+    fn recursive_members_share_work_but_replay_only_their_own_dependencies() {
+        let (declared, unit, file) = answer_fixture(
+            "fn root(): Int { a() + leaf() }\nfn a(): Int { root() }\nfn leaf(): Int { 3 }\nroot()",
+        );
+        let ids = declared.definitions();
+        let mut provider = OncePerDefinition::default();
+        let leaf = declared.check_definition(ids[2], None).unwrap().unwrap();
+        provider.answers.definitions.insert(ids[2], Arc::new(leaf));
+        let group = declared
+            .check_group(&ids[..2], Some(&provider.answers))
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&group[0].computation, &group[1].computation));
+        for (id, answer) in ids.iter().copied().zip(group) {
+            provider.answers.definitions.insert(id, Arc::new(answer));
+        }
+        // Completion order is a, leaf, root. The root itself must not
+        // force an independent caller to replay the trailing leaf.
+        let root = provider.answers.definitions[&ids[0]].clone();
+        assert_eq!(Replay::new(DefId(ids[0].0), root, true).pending, 0..1);
+        let checked = declared.check_program(unit, file, Some(&provider));
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        assert!(checked.program.is_some());
+        assert_eq!(provider.asked.borrow().len(), 3);
+    }
+
+    #[test]
     fn an_answer_only_links_the_definitions_it_uses_directly() {
         let (declared, unit, file) = answer_fixture(
             "fn root(): Int { left() + right() }
@@ -256,9 +296,15 @@ mod tests {
                 .check_definition(id, Some(&answers))
                 .unwrap()
                 .unwrap();
-            assert!(answer.checked.iter().all(|dependency| dependency.deferred));
-            assert_eq!(answer.checked.len(), count);
-            assert_eq!(answer.links.len(), count);
+            let computation = &answer.computation;
+            assert!(
+                computation
+                    .checked
+                    .iter()
+                    .all(|dependency| dependency.deferred)
+            );
+            assert_eq!(computation.checked.len(), count);
+            assert_eq!(computation.links.len(), count);
             answers.definitions.insert(id, Arc::new(answer));
         }
         let checked = declared.check_program(unit, file, Some(&answers));
