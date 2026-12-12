@@ -1,7 +1,9 @@
 //! Each open handle has one cursor shared by all its readers, including
 //! streams returned by lines(). Closing it invalidates all aliases.
 
-use std::io::{self, BufRead, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::Error;
@@ -14,14 +16,20 @@ enum Channel {
 
 pub(super) struct Stream {
     name: String,
+    identity: Identity,
+    #[cfg(unix)]
+    descriptor: i32,
     terminal: bool,
     channel: Mutex<Option<Channel>>,
 }
 
 impl Stream {
-    fn new(name: &str, terminal: bool, channel: Channel) -> Arc<Self> {
+    fn standard(name: &str, _descriptor: i32, terminal: bool, channel: Channel) -> Arc<Self> {
         Arc::new(Self {
             name: name.into(),
+            identity: Identity::from_bytes(name.as_bytes()),
+            #[cfg(unix)]
+            descriptor: _descriptor,
             terminal,
             channel: Mutex::new(Some(channel)),
         })
@@ -87,7 +95,7 @@ impl Stream {
 
 impl HostData for Stream {
     fn identity(&self) -> Identity {
-        Identity::from_bytes(self.name.as_bytes())
+        self.identity.clone()
     }
 
     fn debug(&self) -> String {
@@ -114,10 +122,13 @@ impl FromGcsl for Descriptor {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Streams {
     stdin: Arc<Stream>,
     stdout: Arc<Stream>,
     pub(super) stderr: Arc<Stream>,
+    #[cfg(unix)]
+    files: Arc<Mutex<std::collections::BTreeMap<i32, std::sync::Weak<Stream>>>>,
 }
 
 impl Streams {
@@ -128,10 +139,65 @@ impl Streams {
         terminals: [bool; 3],
     ) -> Self {
         Self {
-            stdin: Stream::new("stdin", terminals[0], Channel::Input(Box::new(stdin))),
-            stdout: Stream::new("stdout", terminals[1], Channel::Output(Box::new(stdout))),
-            stderr: Stream::new("stderr", terminals[2], Channel::Output(Box::new(stderr))),
+            stdin: Stream::standard("stdin", 0, terminals[0], Channel::Input(Box::new(stdin))),
+            stdout: Stream::standard("stdout", 1, terminals[1], Channel::Output(Box::new(stdout))),
+            stderr: Stream::standard("stderr", 2, terminals[2], Channel::Output(Box::new(stderr))),
+            #[cfg(unix)]
+            files: Arc::default(),
         }
+    }
+
+    pub(super) fn file(&self, name: String, file: File, read: bool) -> Arc<Stream> {
+        // A descriptor may be reused after close. Two opens must never
+        // compare as the same handle, even if their path and fd coincide.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let stream = Arc::new(Stream {
+            name,
+            identity: Identity::from_bytes(format!("file:{id}").as_bytes()),
+            #[cfg(unix)]
+            descriptor: std::os::fd::AsRawFd::as_raw_fd(&file),
+            terminal: file.is_terminal(),
+            channel: Mutex::new(Some(if read {
+                Channel::Input(Box::new(BufReader::new(file)))
+            } else {
+                Channel::Output(Box::new(file))
+            })),
+        });
+        #[cfg(unix)]
+        self.files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(stream.descriptor, Arc::downgrade(&stream));
+        stream
+    }
+
+    #[cfg(unix)]
+    pub(super) fn bind_posix(&self, bindings: &mut Bindings) {
+        let streams = self.clone();
+        bindings.function("posix:Handle.descriptor", |stream: Arc<Stream>| {
+            i64::from(stream.descriptor)
+        });
+        // Only expose descriptors already supplied by this host. A
+        // process-wide descriptor number is not an ownership token.
+        bindings.function("posix:handle", move |descriptor: Int| {
+            let fd = descriptor.to_i64().and_then(|n| i32::try_from(n).ok());
+            let stream = match fd {
+                Some(0) => Some(streams.stdin.clone()),
+                Some(1) => Some(streams.stdout.clone()),
+                Some(2) => Some(streams.stderr.clone()),
+                Some(fd) => streams
+                    .files
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&fd)
+                    .and_then(std::sync::Weak::upgrade),
+                None => None,
+            };
+            stream
+                .filter(|stream| stream.lock().is_some())
+                .ok_or_else(|| Error::invalid("descriptor", "expected an open handle"))
+        });
     }
 
     pub(super) fn bind(&self, bindings: &mut Bindings) {

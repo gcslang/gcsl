@@ -1,7 +1,7 @@
 ---
 title: Reading and Writing Text
 type: concept
-description: How to read a line, consume a stream and choose where to write.
+description: How to read a line, consume a stream, and choose where to write.
 related:
   - gcsl2/language/extern-declarations
   - gcsl2/language/when-values-are-computed
@@ -32,7 +32,7 @@ all remaining items. Both give lists.
 
 `io.Reader` requires `read()` and `readLine()`. `io.Writer` requires
 `write(text)`. A handle implements both traits, but a particular handle
-may be open for only one direction. Reading from `io.stdout`, for
+can be open for only one direction. Reading from `io.stdout`, for
 example, throws `Error::Io`. Invalid UTF-8 throws `Error::NotText` with
 the input name in `path` and the first invalid byte's offset in
 `position`.

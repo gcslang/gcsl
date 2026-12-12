@@ -1,0 +1,79 @@
+import Path from "path"
+import Handle from "io"
+
+# A file or directory names a place. Only an ordered operation accesses it.
+type File = distinct String
+type Dir = distinct String
+
+fn File(path: String): File { File{ path } }
+fn Dir(path: String): Dir { Dir{ path } }
+
+type Error::NotFound = { path: String }
+type Error::AlreadyExists = { path: String }
+type Error::PermissionDenied = { path: String }
+type Error::WrongKind = { path: String; expected: String }
+type Error::NotEmpty = { path: String }
+
+impl File {
+    fn path(): Path { Path(this) }
+    fn name(): String { this.path().name() }
+    fn stem(): String { this.path().stem() }
+    fn extension(): String? { this.path().extension() }
+    fn parent(): Dir { Dir(this.path().parent() ?? Path(".")) }
+
+    extern fn exists() -> Bool
+    extern fn read() -> String throws Error::NotFound | Error::NotText | Error::Io
+    extern fn lines() -> List<String> throws Error::NotFound | Error::NotText | Error::Io
+    extern fn size() -> Int throws Error::NotFound | Error::Io
+    extern fn hash(algorithm: String = "sha256") -> String throws Error::NotFound | Error::Io
+    extern fn open(mode: "read" | "write" | "append" = "read") -> Handle throws Error::NotFound | Error::PermissionDenied | Error::Io
+    extern fn write(text: String, createParents: Bool = true) -> {} throws Error::PermissionDenied | Error::WrongKind | Error::Io
+    extern fn append(text: String, createParents: Bool = true) -> {} throws Error::PermissionDenied | Error::WrongKind | Error::Io
+    extern fn remove(missingOk: Bool = false) -> {} throws Error::NotFound | Error::PermissionDenied | Error::Io
+
+    fn copyTo(target: File | Dir | String, overwrite: Bool = false) -> File {
+        let dest = if target is Dir { Dir(target).file(this.name()) } else { File(target) }
+        transfer(this, dest, false, false, overwrite)
+        dest
+    }
+
+    fn moveTo(target: File | Dir | String, overwrite: Bool = false) -> File {
+        let dest = if target is Dir { Dir(target).file(this.name()) } else { File(target) }
+        transfer(this, dest, false, true, overwrite)
+        dest
+    }
+}
+
+impl Dir {
+    fn path(): Path { Path(this) }
+    fn name(): String { this.path().name() }
+    fn parent(): Dir? {
+        let parent = this.path().parent()
+        if parent is Path { Dir(parent) } else { none }
+    }
+    fn file(relative: String): File { File(this.path() / relative) }
+    fn dir(relative: String): Dir { Dir(this.path() / relative) }
+    static fn current(): Dir { Dir(currentDirectory()) }
+    static fn home(): Dir { Dir(homeDirectory()) }
+    static fn makeTemp(prefix: String = "gcsl") -> Dir { Dir(temporaryDirectory(prefix)) }
+
+    extern fn exists() -> Bool
+    extern fn entries() -> List<File | Dir> throws Error::NotFound | Error::Io
+    extern fn create() -> {} throws Error::PermissionDenied | Error::WrongKind | Error::Io
+    extern fn remove(recursive: Bool = false, missingOk: Bool = false) -> {} throws Error::NotFound | Error::NotEmpty | Error::PermissionDenied | Error::Io
+
+    fn copyTo(target: String, overwrite: Bool = false) -> Dir {
+        transfer(this, target, true, false, overwrite)
+        Dir(target)
+    }
+
+    fn moveTo(target: String, overwrite: Bool = false) -> Dir {
+        transfer(this, target, true, true, overwrite)
+        Dir(target)
+    }
+}
+
+let extern fn currentDirectory(): String
+let extern fn homeDirectory(): String
+let extern fn temporaryDirectory(prefix: String) -> String throws Error::Io
+let extern fn transfer(source: String, target: String, directory: Bool, moving: Bool, overwrite: Bool) -> {} throws Error::NotFound | Error::AlreadyExists | Error::Io

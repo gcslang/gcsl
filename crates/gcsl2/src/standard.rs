@@ -9,14 +9,27 @@ use crate::{
 };
 
 mod environment;
+mod files;
 mod streams;
 use streams::{Stream, Streams};
 
 pub(crate) const DEBUG: &str = "prelude:debug";
 
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        text.push(DIGITS[usize::from(byte >> 4)] as char);
+        text.push(DIGITS[usize::from(byte & 15)] as char);
+    }
+    text
+}
+
 pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "env" => Some(("env", include_str!("standard/env.gcsl"))),
+        "fs" => Some(("fs", include_str!("standard/fs.gcsl"))),
+        "posix" => Some(("posix", include_str!("standard/posix.gcsl"))),
         "io" => Some(("io", include_str!("standard/io.gcsl"))),
         "path" => Some(("path", include_str!("standard/path.gcsl"))),
         "builtins" => Some(("builtins", include_str!("standard/builtins.gcsl"))),
@@ -31,7 +44,7 @@ pub(crate) fn bindings(
     stderr: impl Write + Send + 'static,
 ) -> Bindings {
     let streams = Streams::new(stdin, stdout, stderr, [false; 3]);
-    standard(streams)
+    standard(&streams)
 }
 
 pub(crate) fn system(arguments: Vec<String>) -> Bindings {
@@ -44,13 +57,14 @@ pub(crate) fn system(arguments: Vec<String>) -> Bindings {
         stderr.is_terminal(),
     ];
     let streams = Streams::new(io::BufReader::new(stdin), stdout, stderr, terminals);
-    let mut bindings = standard(streams);
+    let mut bindings = standard(&streams);
     environment::bind(&mut bindings, arguments);
+    files::bind(&mut bindings, &streams);
     bindings.mark_standard();
     bindings
 }
 
-fn standard(streams: Streams) -> Bindings {
+fn standard(streams: &Streams) -> Bindings {
     let mut bindings = Bindings::new();
     streams.bind(&mut bindings);
     bindings.operation(
@@ -67,6 +81,16 @@ fn standard(streams: Streams) -> Bindings {
 struct Error(&'static str, Value);
 
 impl Error {
+    fn invalid(parameter: &str, reason: &str) -> Self {
+        Self(
+            "prelude:Error::InvalidArgument",
+            Value::object([
+                ("parameter", Value::String(parameter.into())),
+                ("reason", Value::String(reason.into())),
+            ]),
+        )
+    }
+
     fn io(path: &str, error: impl ToString) -> Self {
         Self(
             "io:Error::Io",

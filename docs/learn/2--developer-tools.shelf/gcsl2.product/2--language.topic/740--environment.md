@@ -6,7 +6,7 @@ related:
   - gcsl2/language/streams
 ---
 
-Import `"env"` to read the arguments, environment and platform the
+Import `"env"` to read the arguments, environment, and platform the
 program started with. For example, save this as `target.gcsls`.
 
 ```gcsl

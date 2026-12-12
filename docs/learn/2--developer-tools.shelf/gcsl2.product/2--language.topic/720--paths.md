@@ -1,7 +1,7 @@
 ---
 title: Paths
 type: concept
-description: How to join paths, change file names and compare components without
+description: How to join paths, change file names, and compare components without
   accessing a file system.
 related:
   - gcsl2/language/modules
@@ -44,5 +44,5 @@ assert path.normalize().relativeTo("/usr") == Path("share")
 ```
 
 Equality compares the text. Use `normalize()` to remove repeated slashes,
-drop `.` components and resolve `..` where possible. This cannot tell you
+drop `.` components, and resolve `..` where possible. This cannot tell you
 where a symbolic link leads.

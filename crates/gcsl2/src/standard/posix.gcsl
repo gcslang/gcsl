@@ -1,0 +1,13 @@
+import File from "fs"
+import Handle from "io"
+
+impl File {
+    extern fn mode() -> Int throws Error::NotFound | Error::Io
+    extern fn setMode(mode: Int) -> {} throws Error::NotFound | Error::PermissionDenied | Error::Io
+}
+
+extern fn handle(descriptor: Int) -> Handle throws Error::InvalidArgument
+
+impl Handle {
+    extern fn descriptor(): Int
+}

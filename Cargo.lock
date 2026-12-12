@@ -304,6 +304,9 @@ dependencies = [
  "gcsl2-runtime",
  "gcsl2-syntax",
  "insta",
+ "rustix",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

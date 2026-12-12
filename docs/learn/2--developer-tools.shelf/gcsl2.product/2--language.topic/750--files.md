@@ -1,0 +1,61 @@
+---
+title: Files and Directories
+type: concept
+description: How to name a file, read and write text, and manage directories.
+related:
+  - gcsl2/language/paths
+  - gcsl2/language/streams
+---
+
+Import `File` and `Dir` from `"fs"`. Constructing either from a string
+or a `Path` gives the place a name. You can use `name()`, `parent()`, and
+`path()` without touching the disk.
+
+```gcsl
+import File, Dir from "fs"
+
+let report = Dir("build").file("report.txt")
+report.write("First line\n")
+report.append("Second line\n")
+assert report.lines() == ["First line", "Second line"]
+```
+
+The command executes operations that touch disk in source order.
+`write` replaces the text and `append` adds to it. Both create missing
+parent directories by default. Pass `createParents = false` to require
+the directory to exist. `read()` gives the whole text, `size()` gives
+the byte count, and `hash()` gives the SHA-256 digest in lowercase hex.
+
+For incremental access, use `open()` for reading or pass `mode = "write"`
+or `mode = "append"`. The result is an `io.Handle`. Its `lines()` pulls
+from the open file. Calling `lines()` directly on a file reads the
+whole file into a list.
+
+`Dir.current()` and `Dir.home()` give the starting directory and home
+directory. `dir(relative)` and `file(relative)` join a relative path.
+`entries()` lists immediate children sorted by path. `exists()` checks
+the kind, so naming a directory with `File` gives `false`.
+
+`create()` creates a directory and missing parents. `Dir.makeTemp()`
+makes a fresh directory that persists until you remove it. `remove()`
+requires the file or directory to exist unless you pass
+`missingOk = true`. Removing a nonempty directory requires
+`recursive = true`.
+
+`copyTo(target)` and `moveTo(target)` give the new file or directory.
+For a file, passing a `Dir` keeps the file's name. For a directory the
+target names the new directory itself. An existing destination throws
+`Error::AlreadyExists` unless you specify `overwrite = true`. Replacing
+a nonempty directory can still fail. Tree copies reject symbolic links
+and special files.
+
+Import `"io"` to catch `Error::Io`. Other common errors include
+`Error::NotFound`, `Error::PermissionDenied`, `Error::NotText`, and
+`Error::NotEmpty`.
+
+## POSIX
+
+Import `"posix"` to use `file.mode()`, `file.setMode(0o755)`, and
+`handle.descriptor()`. `posix.handle(descriptor)` looks up a standard
+stream or an open file belonging to this program. An unknown or closed
+descriptor throws `Error::InvalidArgument`.

@@ -392,7 +392,8 @@ impl Program {
             && !checked.diagnostics.iter().any(Diagnostic::is_error)
         {
             let types = host_types(&checked, &bindings);
-            let operations = bind_operations(&mut checked, &bindings, &mut ir, &types);
+            let operations =
+                bind_operations(&mut checked, &bindings, &mut ir, &types, &library_files);
             // So that a failure in the library is reported at the author's
             // call it arose in, even once the call has returned.
             ir.set_library_files(&library_files);
@@ -403,6 +404,7 @@ impl Program {
                     let issue = Arc::new(Issuer {
                         program: this.clone(),
                         operations,
+                        defer: bindings.defer,
                         record: bindings.record,
                     });
                     let graph = Graph::with_operations(ir.clone(), issue);
@@ -639,6 +641,7 @@ fn bind_operations(
     bindings: &Bindings,
     ir: &mut gcsl2_runtime::ir::Program,
     types: &HostTypes,
+    library_files: &[FileId],
 ) -> Vec<BoundOperation> {
     let mut by_span = HashMap::new();
     let mut by_name: BTreeMap<&str, Vec<&HostDeclaration>> = BTreeMap::new();
@@ -711,6 +714,10 @@ fn bind_operations(
             if used.kind == ExternKind::Fn
                 && binding_for(used.declared).is_none()
                 && !silent_debug(used.declared)
+                // The bundled modules implement convenience methods in
+                // terms of host operations. Importing the module alone
+                // doesn't mean the program calls those methods.
+                && !library_files.contains(&used.at.file)
             {
                 let name = by_span
                     .get(&used.declared)
@@ -833,6 +840,7 @@ struct Issuer {
     // calling the host, so the graph and bindings can be dropped together.
     program: Weak<ProgramData>,
     operations: Vec<BoundOperation>,
+    defer: bool,
     record: bool,
 }
 
@@ -890,6 +898,13 @@ impl Issue for Issuer {
                     RawAnswer::Handle(raw.args()[0].clone()),
                     raw.operation().params.first().cloned(),
                 );
+            }
+            if !self.defer {
+                let kind = gcsl2_runtime::ErrorKind::NoHost {
+                    operation: raw.operation().name.clone(),
+                };
+                let error = gcsl2_runtime::EvalError::new(kind, raw.place());
+                return (RawAnswer::Failure(error), None);
             }
             if self.record {
                 let (pending, fulfil) = Pending::at(&program, raw.place());

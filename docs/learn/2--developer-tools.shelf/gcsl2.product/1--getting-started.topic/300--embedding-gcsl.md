@@ -133,9 +133,15 @@ rest of the program use the same replacement.
 
 Use `Bindings::system(arguments)` only when you trust the script and all
 of its imports with the same access as the command line. This gives the
-program the host's standard streams and environment. The argument vector
+program the host's standard streams, environment, and file system access.
+The argument vector
 contains strings after the program name, which the script can read
 through `env.args()`.
+
+Scripts can still name a file or directory without any host access.
+Calling an unbound operation directly is a load error. If a bundled
+library method calls it internally, the call fails when the method
+runs. A host that uses `defer_all()` receives the call in either case.
 
 ## Request a value
 
