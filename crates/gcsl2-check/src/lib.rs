@@ -628,7 +628,7 @@ pub struct Declared {
     _meanings: ty::Meanings,
     declared_at: Arc<HashMap<ty::DeclId, named::Declared>>,
     implicit_members: Arc<HashMap<ty::DeclId, Arc<ty::TypeDef>>>,
-    rt_defs: Arc<HashMap<ty::DeclId, u32>>,
+    rt_defs: Arc<HashMap<ty::DeclId, typevalue::RuntimeDef>>,
     too_deep: bool,
     traits: Arc<HashMap<ty::DeclId, traits::TraitInfo>>,
     trait_order: Vec<ty::DeclId>,
@@ -3005,7 +3005,7 @@ pub(crate) struct Checker<'a> {
     reported_clashes: Vec<(Option<Span>, Option<Span>)>,
     /// Where each type declaration is in the program's table, by its
     /// identity.
-    rt_defs: layered::Layered<ty::DeclId, u32>,
+    rt_defs: layered::Layered<ty::DeclId, typevalue::RuntimeDef>,
     /// The type declarations this computation put in its builder's table,
     /// in order: for one answering for a definition, whose builder's table
     /// starts empty, the declaration at each place of it, which a program

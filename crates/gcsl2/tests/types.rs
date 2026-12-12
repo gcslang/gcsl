@@ -667,6 +667,18 @@ fn typeof_in_a_declaration_does_not_keep_a_body_from_another_fragment() {
 fn typeof_declaration_results_keep_their_types_after_checking() {
     values(&[
         (
+            "type Read = typeof Later\ntype Later = Int\n[Later == Int, Read == typeof Int]",
+            "[true, true]",
+        ),
+        (
+            "fn f() { type Read = typeof Later; type Later = Int; [Later == Int, Read == typeof Int] }\nf()",
+            "[true, true]",
+        ),
+        (
+            "fn f() { type Read = typeof Later; type Later = { next: Later? }; [Later == Any, Read == typeof Later] }\nf()",
+            "[false, true]",
+        ),
+        (
             "fn pair() { { left = 1; right = \"x\" } }\ntype P = typeof pair()\nlet p: P = pair()\n[P == type { left: 1; right: \"x\" }, p.left]",
             "[true, 1]",
         ),
@@ -756,9 +768,36 @@ x + read()",
 }
 
 #[test]
+fn typeof_of_a_lambda_checked_at_each_call_cannot_escape_as_an_alias_value() {
+    for text in [
+        "type T = typeof (x => x)\nlet t: Type = T\n42 is t",
+        "type T = typeof (x => x)\ntype U = T\nU == Any",
+        "type T = typeof (x => x)\ntype U = List<T>\nU == Any",
+        "type T = typeof ({ id = x => x })\nT == Any",
+        "fn f() { type Read = typeof Later; type Later = typeof (x => x); Later == Any }\nf()",
+        "fn f() { type B = A; type Read = typeof B; type A = typeof (x => x); B == Any }\nf()",
+        "let id = n => n\nfn f() { type T = typeof id; T == Any }\nf()",
+    ] {
+        let shown = failure(text);
+        assert!(shown.contains("cannot be a value"), "{text}: {shown}");
+    }
+    // No type value is needed for a local annotation.
+    assert_eq!(
+        value("let id = n => n\nlet copy: typeof id = id\ncopy(2)"),
+        "2"
+    );
+}
+
+#[test]
 fn typeof_checks_an_invalid_operand_and_leaves_type_diagnostics_intact() {
     for (source, message) in [
         ("type T = typeof missing\nT", "missing"),
+        // This declaration trial reads a private binding that is not
+        // available yet. Its unused-name suppression must stay local.
+        (
+            "let x = 7\nfn f() { x }\ntype T = typeof f()\nT",
+            "`x` is not defined",
+        ),
         (
             "type A = A\nfn bad(): A { 1 }\ntype T = typeof bad()\nT",
             "defined as itself",

@@ -121,6 +121,16 @@ let x: typeof fail() = 1
 x    # 1
 ```
 
+When each call determines a lambda's parameter types, you can still use
+`typeof` for a local annotation. GCSL 2 cannot keep that type as a value
+while the program runs, even if you give it an alias.
+
+```gcsl
+let id = n => n
+let copy: typeof id = id
+copy(2)    # 2
+```
+
 A binding whose value is a type known before the program runs can be
 written where a type is expected too: after `let T = Int`, `let x: T = 3`
 declares an `Int`.

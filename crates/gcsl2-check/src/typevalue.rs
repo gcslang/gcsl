@@ -32,6 +32,27 @@ use crate::{Checker, Ty, Typed};
 /// place among the declaration's parameters.
 type Params = HashMap<DeclId, u32>;
 
+/// Remember whether a declaration can be a value at the same time as
+/// putting it in the table. Walking an alias chain at every use would
+/// repeat the work of making its runtime meaning.
+#[derive(Clone, Copy)]
+pub(crate) struct RuntimeDef {
+    index: u32,
+    state: RuntimeState,
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeState {
+    Pending,
+    Ready,
+    PerCallLambda,
+}
+
+enum Unavailable {
+    PerCallLambda,
+    Other,
+}
+
 impl Checker<'_> {
     /// Build inspection metadata only at final link, where every unit's
     /// declarations and the local types in separate answers are available.
@@ -80,7 +101,7 @@ impl Checker<'_> {
             if !def.is_trait() {
                 continue;
             }
-            let index = self.rt_defs[def.id()];
+            let index = self.rt_defs[def.id()].index;
             let mut info = InspectedTrait::default();
             if let Some(shape) = def.shape() {
                 info.variance = shape.variance.iter().map(|v| (v.given, v.taken)).collect();
@@ -177,8 +198,19 @@ impl Checker<'_> {
     /// parameters in `params` as the parameters of the declaration whose
     /// meaning it is. `None` if it cannot be kept.
     pub(crate) fn rt_type(&mut self, ty: &Ty, params: &Params) -> Option<RtType> {
-        let each = |this: &mut Self, ty: &Ty| this.rt_type(ty, params);
-        Some(match ty {
+        self.lower_type(ty, params, &mut false).ok()
+    }
+
+    /// A declaration that uses a forward alias must be checked again
+    /// when the alias resolves, even if the two are several uses apart.
+    fn lower_type(
+        &mut self,
+        ty: &Ty,
+        params: &Params,
+        pending: &mut bool,
+    ) -> Result<RtType, Unavailable> {
+        let mut each = |this: &mut Self, ty: &Ty| this.lower_type(ty, params, pending);
+        Ok(match ty {
             Ty::Int => RtType::Int,
             Ty::Float => RtType::Float,
             Ty::Bool => RtType::Bool,
@@ -192,18 +224,18 @@ impl Checker<'_> {
             Ty::Literal(literal) => RtType::Literal(literal.value()),
             Ty::List(element) => RtType::List(Arc::new(each(self, element)?)),
             Ty::Tuple(items) => {
-                let items: Option<Vec<RtType>> =
+                let items: Result<Vec<RtType>, _> =
                     items.iter().map(|item| each(self, item)).collect();
                 RtType::Tuple(items?.into())
             }
             Ty::Union(members) => {
-                let members: Option<Vec<RtType>> =
+                let members: Result<Vec<RtType>, _> =
                     members.iter().map(|member| each(self, member)).collect();
                 RtType::Union(members?.into())
             }
             Ty::Object(object) => {
                 if !object.spreads().is_empty() {
-                    return None;
+                    return Err(Unavailable::Other);
                 }
                 let mut fields = Vec::new();
                 for (name, field) in object.fields() {
@@ -247,30 +279,95 @@ impl Checker<'_> {
                 }))
             }
             Ty::Named(named) => {
-                let def = self.rt_def(&named.def);
+                let entry = self.runtime_def(&named.def);
                 let mut args = Vec::new();
                 for arg in &named.args {
                     args.push(each(self, arg)?);
                 }
+                match entry.state {
+                    RuntimeState::Pending => *pending = true,
+                    RuntimeState::PerCallLambda => return Err(Unavailable::PerCallLambda),
+                    RuntimeState::Ready => {}
+                }
                 RtType::Named(Arc::new(RtNamed {
-                    def,
+                    def: entry.index,
                     name: shown_name(&named.def.name).into(),
                     args,
                 }))
             }
-            Ty::Var(var) => RtType::Param(*params.get(var.id())?),
+            Ty::Var(var) => RtType::Param(*params.get(var.id()).ok_or(Unavailable::Other)?),
             Ty::Type(inner) => RtType::Type(Arc::new(each(self, inner)?)),
             Ty::Exact(inner) => RtType::Exact(Arc::new(each(self, inner)?)),
-            Ty::Lambda(_) | Ty::Error => return None,
+            Ty::Lambda(_) => return Err(Unavailable::PerCallLambda),
+            Ty::Error => return Err(Unavailable::Other),
         })
     }
 
     /// The place in the program's table of `def`, a type declaration,
     /// putting it there if it is not yet.
     pub(crate) fn rt_def(&mut self, def: &Arc<crate::ty::TypeDef>) -> u32 {
-        if let Some(index) = self.rt_defs.get(def.id()) {
-            return *index;
+        self.runtime_def(def).index
+    }
+
+    fn runtime_def(&mut self, def: &Arc<crate::ty::TypeDef>) -> RuntimeDef {
+        let index = match self.rt_defs.get(def.id()) {
+            Some(entry) if matches!(entry.state, RuntimeState::Pending) && def.is_resolved() => {
+                entry.index
+            }
+            Some(entry) => return *entry,
+            None => {
+                let index = self.reserve_runtime_def(def);
+                self.rt_decls.push(def.clone());
+                if !def.is_resolved() {
+                    // A forward use in a declaration operand must not
+                    // cache the temporary Any as the final meaning.
+                    let entry = RuntimeDef {
+                        index,
+                        state: RuntimeState::Pending,
+                    };
+                    self.rt_defs.insert(def.id().clone(), entry);
+                    return entry;
+                }
+                index
+            }
+        };
+        // Its meaning can refer to itself. Reserve its number first.
+        let mut entry = RuntimeDef {
+            index,
+            state: RuntimeState::Ready,
+        };
+        self.rt_defs.insert(def.id().clone(), entry);
+        let params: Params = def
+            .params
+            .iter()
+            .enumerate()
+            .map(|(position, param)| {
+                let position = u32::try_from(position).expect("few parameters");
+                (param.id().clone(), position)
+            })
+            .collect();
+        let mut pending = false;
+        match self.lower_type(&def.target(), &params, &mut pending) {
+            Ok(target) => {
+                self.builder.set_type_def(index, target);
+                if pending {
+                    entry.state = RuntimeState::Pending;
+                    self.rt_defs.insert(def.id().clone(), entry);
+                }
+            }
+            // An alias of a lambda specialized at each call is still
+            // that lambda. Its table fallback, Any, would let every
+            // value pass a test against the alias.
+            Err(Unavailable::PerCallLambda) if matches!(def.kind, DefKind::Alias) => {
+                entry.state = RuntimeState::PerCallLambda;
+                self.rt_defs.insert(def.id().clone(), entry);
+            }
+            Err(_) => {}
         }
+        entry
+    }
+
+    fn reserve_runtime_def(&mut self, def: &Arc<crate::ty::TypeDef>) -> u32 {
         let kind = match &def.kind {
             // A trait is the union of the types its `impl`s are for.
             DefKind::Alias | DefKind::Trait => TypeDefKind::Alias,
@@ -289,26 +386,11 @@ impl Checker<'_> {
                 }
             }
         };
-        let index = self.builder.add_type_def(TypeDef {
+        self.builder.add_type_def(TypeDef {
             name: self.runtime_type_name(def),
             kind,
             target: RtType::Any,
-        });
-        self.rt_defs.insert(def.id().clone(), index);
-        self.rt_decls.push(def.clone());
-        // Its meaning can refer to itself, which is now in the table.
-        let params: Params = def
-            .params
-            .iter()
-            .enumerate()
-            .map(|(position, param)| {
-                let position = u32::try_from(position).expect("few parameters");
-                (param.id().clone(), position)
-            })
-            .collect();
-        let target = self.rt_type(&def.target(), &params).unwrap_or(RtType::Any);
-        self.builder.set_type_def(index, target);
-        index
+        })
     }
 
     /// A name that names a type, used as a value, at `span`.
@@ -419,6 +501,7 @@ impl Checker<'_> {
     fn declaration_operand(&mut self, operand: &Expr) -> Ty {
         let reported = self.diagnostics.len();
         let changed = std::mem::take(&mut self.changed_defs);
+        let excused = std::mem::take(&mut self.excused);
         let next_call = self.next_call;
         let types = self.rt_decls.len();
         let coercions = self.recursive_coercions.len();
@@ -428,6 +511,7 @@ impl Checker<'_> {
         let reports: Vec<_> = self.diagnostics.drain_reports(reported).collect();
         self.restore(trial);
         self.changed_defs = changed;
+        self.excused = excused;
         self.next_call = next_call;
         // The operand may have reached a whole unit with unresolved
         // types. Its runtime tables are provisional, too.
