@@ -6,6 +6,8 @@ Use the scale and session examples for whole-module measurements.
 """
 
 import argparse
+import json
+import re
 import statistics
 import subprocess
 import tempfile
@@ -22,6 +24,10 @@ def records(n):
     yield "dynamic", f"let xs = {rows}\nlet i: Int = 0\nxs[i].a", "0"
     fields = "; ".join(f"v{i} = {i}" for i in range(n))
     yield "wide", f"let record = {{ {fields} }}\nrecord.v{n-1}", str(n - 1)
+    schema = 'fn ensure<T: { name: String }>(item: T): T { item }\n'
+    pkg = f'let pkg = {{ name = "core"; flags = 1; deps = ["a", "b"]; {fields} }}\n'
+    calls = ", ".join(["ensure(pkg).flags"] * n)
+    yield "generic", schema + pkg + f"[{calls}][0]", "1"
 
 
 def unions(n):
@@ -48,12 +54,11 @@ def unions(n):
     ]:
         rows = (f'{{ kind = "k{i % 16}"\na = {i // 16}\nmeta = {meta(i)} }}' for i in range(n))
         yield name, program(rows, "let j: Int = 0\n"), "0"
-    for name, key, field in [
-        ("record-key", lambda i: row(i, i // 16), "a"),
-        ("tuple-key", lambda i: f'["k{i % 16}", {i // 16}]', None),
+    for name, key, read in [
+        ("record-key", lambda i: row(i, i // 16), ".a"),
+        ("tuple-key", lambda i: f'["k{i % 16}", {i // 16}]', "[1]"),
     ]:
         rows = ", ".join(f"{{ key = {key(i)}; version = j }}" for i in range(n))
-        read = f".{field}" if field else "[1]"
         yield name, f"let j: Int = 0\nlet xs = [{rows}]\nxs[j].key{read}", "0"
     yield "constant", program(row(0, 0) for _ in range(n)), "0"
 
@@ -105,6 +110,48 @@ def strings(n):
     ]:
         source = f'let mut s = ""\nfor i in 0..{n} {{ s := {expression} }}\ns.len()'
         yield name, source, str(size)
+    text = "pkg/β📦" * 4096
+    start = f"i * 8 % {len(text) - 6}"
+    loops = f'let t = "{text}"\nlet mut count = 0\nfor i in 0..{n} '
+    yield "unicode-window", loops + f"{{ count += t[{start}..{start} + 6].len() }}\ncount", str(6 * n)
+    byte_loop = f'let b = "{text}".toBytes()\nlet mut count = 0\nfor _i in 0..{n} '
+    yield "whole-bytes", byte_loop + "{ count += b[..].len() }\ncount", str(len(text.encode()) * n)
+
+
+def catalogue(directory, recipes):
+    """Sample legacy recipe metadata as data only, without running any recipe."""
+    groups, expected = [], []
+    (directory / "mod.gcsl").write_text("")
+    for path in sorted(recipes.glob("*/package.gcsl")):
+        build = path.with_name("build.gcsl")
+        source = build.read_text() if build.is_file() else ""
+        literal = re.search(r'^version = "([A-Za-z0-9.+_-]+)"', source, re.M)
+        version = literal[1] if literal else "local"
+        # Only interpolate restricted tokens. Quoted keys approximate
+        # dependency lists without interpreting computed declarations.
+        parts = re.split(r"^def package ([A-Za-z0-9_.+-]+)\(\)", path.read_text(), flags=re.M)
+        rows = []
+        for name, body in zip(parts[1::2], parts[2::2]):
+            deps = re.findall(r'"([A-Za-z0-9_.+-]+)"\s*=', body)
+            rows.append(f'{{ name = "{name}"; version = "{version}"; deps = {json.dumps(deps)} }}')
+            expected.append(f"{name}-{version} {','.join(deps)}")
+        if rows:
+            group = f"p{len(groups):04}"
+            (directory / group).mkdir()
+            (directory / group / "outputs.gcsl").write_text("packages = [" + ",\n".join(rows) + "]")
+            groups.append((group, rows))
+    if not groups:
+        raise ValueError(f"no literal package declarations in {recipes}/*/package.gcsl")
+    print(f"{len(expected)} declarations from {len(groups)} recipes")
+    imports = "".join(f"import {group}\n" for group, _ in groups)
+    spreads = ",\n".join(f"...{group}.packages" for group, _ in groups)
+    flat = ",\n".join(row for _, rows in groups for row in rows)
+    result = 'for p in packages { "{p.name}-{p.version} {p.deps.join(",")}" }'
+    typed = ": List<{ name: String; version: String; deps: List<String> }>"
+    for name, annotation in [("inferred", ""), ("typed", typed)]:
+        for suffix, prefix, values in [("", "", flat), ("-imports", imports, spreads)]:
+            text = f"{prefix}let packages{annotation} = [{values}]\n{result}"
+            yield name + suffix, text, json.dumps(expected)
 
 
 def definitions(directory, n):
@@ -177,15 +224,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--suite", choices=("records", "collections", "unions", "effects",
-                                            "definitions", "strings", "imports", "both"), default="both")
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--suite", choices=("records", "collections", "unions", "effects",
+                                           "definitions", "strings", "imports", "both"), default="both")
+    choice.add_argument("--catalogue", type=Path, help="read metadata from a Peios pkgs checkout")
     parser.add_argument("--sizes", nargs="+", type=int)
     args = parser.parse_args()
     if args.repeat < 1 or any(n < 1 for n in args.sizes or []):
         parser.error("sizes and repeat count must be positive")
+    if args.catalogue and args.sizes:
+        parser.error("--catalogue uses the size of the supplied catalogue")
     binaries = [path.resolve(strict=True) for path in args.binaries]
     print("median ms", *binaries)
     with tempfile.TemporaryDirectory(dir="target") as directory:
+        path = Path(directory) / "bench.gcsls"
+        if args.catalogue:
+            for name, text, expected in catalogue(Path(directory), args.catalogue):
+                path.write_text(text)
+                print(name, *run(path, binaries, args.repeat, expected), flush=True)
+            return
         modules = {suite.__name__: suite for suite in (effects, definitions, imports)}
         if generate := modules.get(args.suite):
             for n in args.sizes or [500, 1000, 2000]:
@@ -193,7 +250,6 @@ def main():
                     times = run(path, binaries, args.repeat, "", warnings)
                     print(name, n, *times, flush=True)
             return
-        path = Path(directory) / "bench.gcsls"
         selected = ("records", "collections") if args.suite == "both" else (args.suite,)
         for suite, sizes in [
             (records, [500, 1000, 2000]),

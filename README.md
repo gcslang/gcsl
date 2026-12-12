@@ -111,6 +111,7 @@ python3 tools/bench.py --suite effects target/release/gcsl2
 python3 tools/bench.py --suite definitions target/release/gcsl2
 python3 tools/bench.py --suite imports target/release/gcsl2
 python3 tools/bench.py --suite strings target/release/gcsl2
+python3 tools/bench.py --catalogue ../pkgs target/release/gcsl2
 RUSTFLAGS="--cfg gcsl2_uncounted" cargo build --release --locked -p gcsl2 --examples
 target/release/examples/scale gen "$PWD/target/m1000" 1000
 target/release/examples/session "$PWD/target/m1000" 1 10
@@ -132,10 +133,17 @@ independent definitions with call chains in both declaration orders
 and with a second file in the same directory declaring a field.
 The imports suite compares files sharing one private import name with
 files that each give the same library a distinct name.
-The strings suite builds individual paths and accumulates the same text
-with interpolation and concatenation.
+The strings suite builds individual paths, accumulates the same text
+with interpolation and concatenation, and reads Unicode and byte slices.
 The effects suite checks independent files and a chain of dependencies,
 comparing all diagnostics across runs.
+
+With a Peios package catalogue checkout, `--catalogue` samples package
+names, literal versions (or `local`) and quoted keys as stand-ins for
+dependencies. It generates GCSL 2 data, both in one script and spread
+across imported directories. It checks the entire result with inferred
+and annotated types. It never executes a recipe. Use the same catalogue
+revision for comparisons.
 
 The editor benchmark uses JSON-RPC over stdio. Add `--watched` to exercise
 file watcher registration. The grid workload times opening a file through
