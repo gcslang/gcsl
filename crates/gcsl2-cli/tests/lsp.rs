@@ -11,6 +11,52 @@ use serde_json::{Value, json};
 use url::Url;
 
 #[test]
+fn diagnostics_follow_version_changes_and_clear_against_an_empty_overlay() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    let path = dir.join("a.gcsl");
+    let error = "value = neverDeclared\n";
+    std::fs::write(&path, error).unwrap();
+    let mut server = Server::start(dir);
+    server.initialize_semantics();
+    let published = |server: &Server, path: &Path, version: Value| {
+        let Message::Notification(note) = server.receive() else {
+            panic!("expected published diagnostics");
+        };
+        assert_eq!(note.method, "textDocument/publishDiagnostics");
+        assert_eq!(note.params["uri"], uri(path));
+        assert_eq!(note.params["version"], version);
+        note.params["diagnostics"].clone()
+    };
+    server.open(&path, error);
+    let original = published(&server, &path, json!(1));
+    assert_eq!(original.as_array().unwrap().len(), 1);
+    server.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":uri(&path),"version":2},
+            "contentChanges":[{"text":error}]
+        }),
+    );
+    assert_eq!(published(&server, &path, json!(2)), original);
+
+    // Unchanged diagnostics for a.gcsl would be sent before z.gcsl.
+    let other = dir.join("z.gcsl");
+    server.open(&other, "z = absent\n");
+    published(&server, &other, json!(1));
+    let close = json!({"textDocument":{"uri":uri(&path)}});
+    server.notify("textDocument/didClose", close.clone());
+    assert_eq!(published(&server, &path, Value::Null), original);
+    server.open(&path, "");
+    assert_eq!(published(&server, &path, json!(1)), json!([]));
+    server.notify("textDocument/didClose", close);
+    assert_eq!(published(&server, &path, Value::Null), original);
+    server.open(&path, error);
+    assert_eq!(published(&server, &path, json!(1)), original);
+    server.stop(2);
+}
+
+#[test]
 fn a_module_error_follows_the_unsaved_text_and_is_cleared() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();

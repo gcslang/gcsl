@@ -16,7 +16,7 @@ use lsp_types::request::{
     SelectionRangeRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    CodeActionKind, CodeActionOptions, CodeActionProviderCapability, CompletionOptions, Diagnostic,
+    CodeActionKind, CodeActionOptions, CodeActionProviderCapability, CompletionOptions,
     DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidChangeWorkspaceFoldersParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
     FoldingRangeClientCapabilities, HoverProviderCapability, InitializeParams, MarkupKind, OneOf,
@@ -193,7 +193,7 @@ fn serve_connection(connection: &Connection, disk: Arc<dyn Files>) -> Result<(),
             .filter_map(|folder| file_path(&folder.uri))
             .collect(),
         retire_on_close: BTreeSet::new(),
-        published: BTreeMap::new(),
+        published_versions: BTreeMap::new(),
         reports: Reports::new(),
         checked_revision: None,
         revision: 0,
@@ -231,7 +231,9 @@ struct Server<'a> {
     // A removed folder can still have live buffers. Keep checking their
     // overlays until they close, then stop following their saved copies.
     retire_on_close: BTreeSet<PathBuf>,
-    published: BTreeMap<String, (Option<i32>, Vec<Diagnostic>)>,
+    // The reports already hold the published diagnostics for quick fixes.
+    // A version change alone also requires a fresh publication.
+    published_versions: BTreeMap<String, Option<i32>>,
     reports: Reports,
     checked_revision: Option<u64>,
     revision: u64,
@@ -347,8 +349,7 @@ impl Server<'_> {
                     busy = false;
                     let (revision, reports) = result?;
                     if revision == self.revision && let Some(reports) = reports {
-                        self.publish(&reports)?;
-                        self.reports = reports;
+                        self.publish(reports)?;
                         self.checked_revision = Some(revision);
                     }
                 }
@@ -528,33 +529,38 @@ impl Server<'_> {
         self.check_at = Some(Instant::now() + EDIT_PAUSE);
     }
 
-    fn publish(&mut self, reports: &Reports) -> Result<(), Failure> {
+    fn publish(&mut self, reports: Reports) -> Result<(), Failure> {
         let mut next = BTreeMap::new();
-        let keys: BTreeSet<_> = self.published.keys().chain(reports.keys()).collect();
+        let keys: BTreeSet<_> = self
+            .published_versions
+            .keys()
+            .chain(reports.keys())
+            .collect();
         for key in keys {
             let uri: Uri = key.parse()?;
             let version = file_path(&uri)
                 .and_then(|path| self.documents.get(&path))
                 .map(|document| document.version);
-            let diagnostics = reports
-                .get(key)
-                .into_iter()
-                .flatten()
-                .map(|report| report.diagnostic.clone())
-                .collect();
-            let report = (version, diagnostics);
-            if self.published.get(key) != Some(&report) {
+            let current = reports.get(key).map_or(&[][..], Vec::as_slice);
+            let previous = self.reports.get(key).map_or(&[][..], Vec::as_slice);
+            let diagnostics = current.iter().map(|report| &report.diagnostic);
+            if self.published_versions.get(key) != Some(&version)
+                || !diagnostics
+                    .clone()
+                    .eq(previous.iter().map(|report| &report.diagnostic))
+            {
                 let notification = Notification::new(
                     "textDocument/publishDiagnostics".into(),
-                    PublishDiagnosticsParams::new(uri, report.1.clone(), version),
+                    PublishDiagnosticsParams::new(uri, diagnostics.cloned().collect(), version),
                 );
                 self.connection.sender.send(notification.into())?;
             }
-            if !report.1.is_empty() {
-                next.insert(key.clone(), report);
+            if !current.is_empty() {
+                next.insert(key.clone(), version);
             }
         }
-        self.published = next;
+        self.published_versions = next;
+        self.reports = reports;
         Ok(())
     }
 }
