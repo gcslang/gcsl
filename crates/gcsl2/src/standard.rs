@@ -8,6 +8,7 @@ use crate::{
     Answer, Bindings, FromGcsl, IntoError, Mismatch, Need, Operation, OperationCall, Program, Value,
 };
 
+pub(crate) mod artifact;
 mod environment;
 mod files;
 mod process;
@@ -29,6 +30,7 @@ fn hex(bytes: &[u8]) -> String {
 
 pub(crate) fn module(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
+        "artifact" => Some(("artifact", include_str!("standard/artifact.gcsl"))),
         "env" => Some(("env", include_str!("standard/env.gcsl"))),
         "fs" => Some(("fs", include_str!("standard/fs.gcsl"))),
         "process" => Some(("process", include_str!("standard/process.gcsl"))),
@@ -83,6 +85,9 @@ impl Defaults {
         let mut bindings = Bindings::new();
         let system = matches!(self, Self::System(_));
         if system {
+            if modules.contains("artifact") {
+                artifact::bind(&mut bindings);
+            }
             if modules.contains("time") {
                 environment::bind_time(&mut bindings);
             }

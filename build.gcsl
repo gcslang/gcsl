@@ -1,0 +1,6 @@
+import rules/rust
+
+build gcsl2() {
+    rust.workspaceBinary("gcsl2-cli", "gcsl2",
+        standaloneBuildScripts = ["crates/gcsl2-check/build.rs"])
+}

@@ -4,6 +4,7 @@ type: concept
 description: How to name a file, read and write text and bytes, and manage
   directories.
 related:
+  - gcsl2/language/artifacts
   - gcsl2/language/bytes
   - gcsl2/language/paths
   - gcsl2/language/streams

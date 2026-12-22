@@ -62,6 +62,7 @@ pub use conversion::{
     FromGcsl, HostType, IntoError, IntoGcsl, IntoOperation, Mismatch, OperationSignature,
 };
 pub use definitions::DefinitionEntry;
+pub use standard::artifact::ArtifactDir;
 pub use gcsl2_check::{MAX_CHECK_DEPTH, ObjectTy, Ty};
 pub use gcsl2_diagnostics::{
     self as diagnostics, Diagnostic, FileId, SourceMap, Span, TextRange, TextSize,

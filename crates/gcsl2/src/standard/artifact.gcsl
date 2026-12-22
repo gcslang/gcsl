@@ -1,0 +1,58 @@
+import "io"
+
+# A file is a value. It can refer to a result no tool has produced yet.
+extern type File
+extern type Tree
+extern type Dir
+type Entry = File | Dir | { [String]: Entry }
+extern fn dir(entries: { [String]: Entry }): Dir throws Error::Io
+let extern fn sameFile(left: File, right: File): Bool throws Error::Io
+let extern fn replaceFiles(base: Dir, files: { [String]: File }): Dir throws Error::Io
+type Error::MergeConflict = { path: String }
+extern fn textFile(text: String): File
+extern fn action(label: String, tool: String, args: List<String>, inputs: { [String]: File }): Tree
+extern fn member(tree: Tree, path: String): File
+extern fn read(input: File): String throws Error::Io | Error::NotText
+extern fn members(tree: Tree): List<String> throws Error::Io
+
+impl Tree {
+    fn member(path: String): File { member(this, path) }
+    fn members(): List<String> { members(this) }
+    fn asDir(): Dir {
+        dir({ ...for path in this.members() { { [path] = this.member(path) } } })
+    }
+}
+
+impl Dir {
+    extern fn files(): { [String]: File }
+    fn members(): List<String> { this.files().keys() }
+    fn member(path: String): File { this.files()[path] }
+    fn put(path: String, file: File): Dir {
+        replaceFiles(this, { ...this.files(); [path] = file })
+    }
+    extern fn remove(path: String): Dir throws Error::Io
+    fn merge(other: Dir, overwrite: Bool = false): Dir {
+        let left = this.files()
+        let right = other.files()
+        if not overwrite {
+            for path in right.keys() {
+                if path in left and not sameFile(left[path], right[path]) {
+                    throw Error::MergeConflict{ path = path }
+                }
+            }
+            return replaceFiles(this, { ...right; ...left })
+        }
+        replaceFiles(this, { ...left; ...right })
+    }
+    extern fn save(path: String? = none, force: Bool = false, mirror: Bool = false) -> Dir throws Error::Io | Error::SaveConflict
+}
+
+# Only a host with live filesystem access supplies snapshot and save.
+extern fn snapshot(path: String) -> File throws Error::Io
+extern fn snapshotDir(path: String) -> Dir throws Error::Io
+type Error::SaveConflict = { path: String }
+impl File {
+    fn read(): String { read(this) }
+    extern fn write(text: String): File
+    extern fn save(path: String? = none, force: Bool = false) -> File throws Error::Io | Error::SaveConflict
+}
