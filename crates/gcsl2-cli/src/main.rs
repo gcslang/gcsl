@@ -310,11 +310,16 @@ impl Files for DiskHost {
     }
 
     fn display(&self, path: &Path) -> String {
-        self.current
+        let shown = self
+            .current
             .as_deref()
             .and_then(|current| path.strip_prefix(current).ok())
-            .unwrap_or(path)
-            .display()
-            .to_string()
+            .unwrap_or(path);
+        // The current directory has no name from itself but `.`.
+        if shown.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            shown.display().to_string()
+        }
     }
 }

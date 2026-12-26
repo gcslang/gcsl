@@ -420,6 +420,39 @@ fn check_checks_the_whole_module_without_running_it() {
 }
 
 #[test]
+fn the_current_directory_is_named_in_messages() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    write_tree(
+        dir,
+        &[
+            ("plain/notes.txt", ""),
+            ("proj/mod.gcsl", "import nowhere/thing\nvalue = thing\n"),
+        ],
+    );
+    let check = |folder: &str| {
+        Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+            .args(["check", "--color", "never", "."])
+            .current_dir(dir.join(folder))
+            .output()
+            .unwrap()
+    };
+    let outside = check("plain");
+    assert_eq!(outside.status.code(), Some(1));
+    assert_eq!(
+        stderr(&outside),
+        "error: cannot check `.`: `.` is in no module\n"
+    );
+    let inside = check("proj");
+    assert_eq!(inside.status.code(), Some(1));
+    assert!(
+        stderr(&inside).contains("an unquoted path starts at the top of the module, `.`"),
+        "{}",
+        stderr(&inside)
+    );
+}
+
+#[test]
 fn check_checks_standalone_files_in_their_own_scope() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = directory.path();
