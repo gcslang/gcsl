@@ -9,4 +9,4 @@ error: `Error` has no member `TooSmall`
   │                                ━━━━━━━━
   │
   ├ note: `Error::TooSmall` is declared in `shapes`, which this file does not import
-  ╰ help: import `shapes` to name it here
+  ╰ help: add `import shapes` to name it here

@@ -1414,6 +1414,26 @@ impl Checker<'_> {
         (!imported).then_some(unit)
     }
 
+    /// What the current file writes after `import` to import `unit`, and
+    /// whether it is quoted, if that can be said: for a directory of the
+    /// file's own module its path from the module's top, and for another
+    /// module's its module's name and its path inside that.
+    fn import_of(&self, unit: crate::module::UnitId) -> Option<(String, bool)> {
+        let top = |unit: crate::module::UnitId| self.modules.chain(unit).first().copied();
+        let module = top(unit)?;
+        // A directory below its module's top is named by its path from it.
+        let inside = (module != unit).then(|| self.modules.unit(unit).name.as_str());
+        if self.modules.unit_of(self.file).and_then(top) == Some(module) {
+            // An unquoted path cannot name the top itself.
+            return Some((inside?.to_owned(), false));
+        }
+        let name = self.modules.module_name(unit)?;
+        Some(match inside {
+            Some(inside) => (format!("{name}/{inside}"), true),
+            None => (name.to_owned(), true),
+        })
+    }
+
     /// The type `path`, a member of an enum such as `Toolchain::C`, names;
     /// `None` if it names none, which is reported if `report` is set.
     pub(crate) fn path_type(&mut self, path: &Path, report: bool) -> Option<Ty> {
@@ -1500,15 +1520,25 @@ impl Checker<'_> {
             // directory declares, which is named only where that directory
             // is imported.
             if let Some(unit) = self.member_declared_elsewhere(&def, &member_name) {
-                let unit = &self.modules.unit(unit).name;
-                self.report(
-                    diagnostic
-                        .with_note(format!(
-                            "`{}::{member_name}` is declared in `{unit}`, which this file does not import",
-                            shown_name(&def.name)
-                        ))
-                        .with_help(format!("import `{unit}` to name it here")),
-                );
+                let import = self.import_of(unit);
+                let declared_in = match &import {
+                    Some((path, _)) => path.clone(),
+                    None => self.modules.unit(unit).name.clone(),
+                };
+                let mut diagnostic = diagnostic.with_note(format!(
+                    "`{}::{member_name}` is declared in `{declared_in}`, which this file does not import",
+                    shown_name(&def.name)
+                ));
+                if let Some((path, in_quotes)) = import {
+                    let written = if in_quotes {
+                        format!("\"{path}\"")
+                    } else {
+                        path
+                    };
+                    diagnostic =
+                        diagnostic.with_help(format!("add `import {written}` to name it here"));
+                }
+                self.report(diagnostic);
                 return None;
             }
             let prefix = format!("{family_name}::");

@@ -2075,11 +2075,51 @@ fn square(side: Int): Int throws Error::TooSmall {
     ];
     assert_eq!(value(&files, "/proj/with/a.gcsl"), "0");
     insta::assert_snapshot!(failure(&files, "/proj/without/a.gcsl"));
+    // A standard module is imported by its quoted name.
     let standard = failure(&files, "/proj/standard/a.gcsl");
-    assert!(
-        standard.contains("`Error::Syntax` is declared in `data`, which this file does not import"),
-        "{standard}"
-    );
+    for expected in [
+        "`Error::Syntax` is declared in `data`, which this file does not import",
+        "add `import \"data\"` to name it here",
+    ] {
+        assert!(standard.contains(expected), "{standard}");
+    }
+    // So is a directory of another module, by its module's name and its
+    // path inside that.
+    let odd = "type Error::Odd = { word: String }
+fn plural(word: String): String throws Error::Odd {
+    if word == \"\" { throw Error::Odd{ word = word } }
+    word + \"s\"
+}";
+    let library = [
+        ("/proj/mod.gcsl", ""),
+        ("/libs/words/mod.gcsl", ""),
+        ("/libs/words/plurals/a.gcsl", odd),
+        (
+            "/proj/forms/a.gcsl",
+            "import plural from \"github.com/ada/words/plurals\"
+fn form(word: String): String throws Error::Odd { plural(word) }",
+        ),
+        (
+            "/proj/main.gcsl",
+            "import form from forms\ntry form(\"\") catch err { Error::Odd => \"none\" }",
+        ),
+    ];
+    let mut sources = SourceMap::new();
+    let host = host(&library).with_module("github.com/ada/words", "/libs/words");
+    let outcome = run_file(
+        &mut sources,
+        Arc::new(host),
+        &Options::new(),
+        "/proj/main.gcsl".as_ref(),
+    )
+    .expect("the file can be read");
+    let report = render(&outcome.diagnostics, &sources, Color::Never);
+    for expected in [
+        "`Error::Odd` is declared in `github.com/ada/words/plurals`, which this file does not",
+        "add `import \"github.com/ada/words/plurals\"` to name it here",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
 }
 
 #[test]
