@@ -1253,6 +1253,94 @@ fn quoted_paths() {
     );
 }
 
+/// A host that finds a module as the command does: as any directory of
+/// the module's name, here under `/libs`, whether or not it holds a marker
+/// file.
+struct ByPath(MemoryHost);
+
+impl gcsl2::Files for ByPath {
+    fn read_dir(&self, path: &std::path::Path) -> std::io::Result<Vec<gcsl2::DirEntry>> {
+        self.0.read_dir(path)
+    }
+
+    fn read_file(&self, path: &std::path::Path) -> std::io::Result<String> {
+        self.0.read_file(path)
+    }
+
+    fn find_module(
+        &self,
+        name: &str,
+        _importer: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        let dir = std::path::Path::new("/libs").join(name);
+        self.0.read_dir(&dir).is_ok().then_some(dir)
+    }
+}
+
+#[test]
+fn a_quoted_path_names_a_directory_inside_a_module_found_by_its_path() {
+    let library = [
+        ("/proj/mod.gcsl", ""),
+        ("/libs/github.com/ada/words/mod.gcsl", "suffix = \"s\""),
+        (
+            "/libs/github.com/ada/words/plurals/plurals.gcsl",
+            "fn plural(word: String): String { word + suffix }",
+        ),
+        (
+            "/libs/github.com/ada/words/plurals/odd/odd.gcsl",
+            "mice = \"mice\"",
+        ),
+        ("/libs/github.com/ada/loose/part/part.gcsl", "x = 1"),
+    ];
+    let run = |program: &str| {
+        let mut files = library.to_vec();
+        files.push(("/proj/main.gcsl", program));
+        let mut sources = SourceMap::new();
+        let outcome = run_file(
+            &mut sources,
+            Arc::new(ByPath(host(&files))),
+            &Options::new(),
+            "/proj/main.gcsl".as_ref(),
+        )
+        .expect("the file can be read");
+        let report = render(&outcome.diagnostics, &sources, Color::Never);
+        (outcome.value.map(|value| value.to_string()), report)
+    };
+    // The host finds the directory inside the module too, which holds no
+    // marker file. The module is the longest start of the path that does.
+    for (program, expected) in [
+        (
+            "import \"github.com/ada/words/plurals\"\nplurals.plural(\"cat\")",
+            "\"cats\"",
+        ),
+        (
+            "import mice from \"github.com/ada/words/plurals/odd\"\nmice",
+            "\"mice\"",
+        ),
+        ("import \"github.com/ada/words\"\nwords.suffix", "\"s\""),
+    ] {
+        let (value, report) = run(program);
+        assert_eq!(value.as_deref(), Some(expected), "{program}\n{report}");
+        assert!(report.is_empty(), "{program}\n{report}");
+    }
+    for (program, expected) in [
+        (
+            "import \"github.com/ada/words/singulars\"\nsingulars",
+            "the module `github.com/ada/words` has no directory `singulars`",
+        ),
+        // No start of the path holds a marker file: the report is of the
+        // longest, as it is when the host finds only that one.
+        (
+            "import \"github.com/ada/loose/part\"\npart",
+            "the module `github.com/ada/loose/part` has no marker file",
+        ),
+    ] {
+        let (value, report) = run(program);
+        assert_eq!(value, None, "{program}");
+        assert!(report.contains(expected), "{program}\n{report}");
+    }
+}
+
 #[test]
 fn a_nested_module_stays_sealed() {
     let files = [

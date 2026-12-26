@@ -334,6 +334,35 @@ fn run_runs_a_file_in_its_module() {
 }
 
 #[test]
+fn run_imports_a_directory_inside_a_library() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = directory.path();
+    write_tree(
+        dir,
+        &[
+            ("mod.gcsl", ""),
+            (".gcsl/libraries/github.com/ada/words/mod.gcsl", ""),
+            (
+                ".gcsl/libraries/github.com/ada/words/plurals/plurals.gcsl",
+                "fn plural(word: String): String { word + \"s\" }\n",
+            ),
+            (
+                "main.gcsls",
+                "import \"github.com/ada/words/plurals\"\nplurals.plural(\"cat\")\n",
+            ),
+        ],
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_gcsl2"))
+        .args(["run", "--color", "never", "main.gcsls"])
+        .current_dir(dir)
+        .env_remove("GCSL_LIBRARIES")
+        .output()
+        .expect("gcsl2 runs");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "\"cats\"\n");
+}
+
+#[test]
 fn diagnostics_name_the_file_they_are_in() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("diagnostics_name_the_file_they_are_in");

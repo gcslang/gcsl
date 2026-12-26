@@ -524,6 +524,11 @@ impl ImportTarget {
                 })
             });
         }
+        // A host that finds a module as a directory of its name finds a
+        // directory inside one as well, which holds no marker file. The
+        // module is then a shorter start of the path, and the report, if
+        // none holds one, is of the longest.
+        let mut unmarked = None;
         for length in (1..=segments.len()).rev() {
             let name = segments[..length].join("/");
             let Some(top) = cx.ask(&FindModule {
@@ -533,9 +538,14 @@ impl ImportTarget {
             else {
                 continue;
             };
-            return self.named(cx, name, top, &segments[length..], None);
+            match self.named(cx, name, top, &segments[length..], None)? {
+                Err(error @ ImportError::NoMarker { .. }) => {
+                    unmarked.get_or_insert(error);
+                }
+                resolved => return Ok(resolved),
+            }
         }
-        Ok(Err(ImportError::NoSuchModule))
+        Ok(Err(unmarked.unwrap_or(ImportError::NoSuchModule)))
     }
 
     fn named(
