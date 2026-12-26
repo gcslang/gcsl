@@ -1,0 +1,6 @@
+title = "Rust API reference"
+
+# The pages in this folder are made from the comments in the code.
+[inject]
+plugin = "cargo.doc"
+path = "/crates/gcsl2"

@@ -39,7 +39,7 @@ The whole document is checked as you read it, so you needn't check any of it aft
 { "name": "photos", "days": "30", "targets": [] }
 ```
 
-```gcsl
+```gcsl fails
 import "json"
 import File from "fs"
 

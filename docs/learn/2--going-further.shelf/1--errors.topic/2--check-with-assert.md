@@ -6,7 +6,7 @@ description: State what has to be true, and get a report of the values when it i
 
 `assert` checks something that ought to be true. If it isn't, it throws an error that shows the values involved:
 
-```gcsl
+```gcsl fails
 let photos = { from = "Pictures"; keep = -1 }
 
 assert photos.keep > 0
@@ -69,7 +69,7 @@ weeks(21)
 GCSL doesn't work out a value that nobody needs, but it never skips a check for that reason. Every `assert` in a block
 runs before the block gives you anything, even a field that comes before the `assert`:
 
-```gcsl
+```gcsl fails
 let photos = {
     from = "Pictures"
     keep = -1

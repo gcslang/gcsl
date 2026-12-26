@@ -24,7 +24,7 @@ fn keep(days: Int) {
 
 ## When nothing catches it
 
-```gcsl
+```gcsl fails
 fn keep(days: Int) {
     if days < 1 { throw "can't keep a backup for {days} days" }
     "kept for {days} days"
@@ -99,7 +99,7 @@ try open("", 7) catch err {
 You don't have to declare it first. Do so if you want to give it a message of its own, which is what people see when
 nobody catches it:
 
-```gcsl
+```gcsl fails
 type Error::NoFolder = { path: String }
 
 impl Error for Error::NoFolder {
@@ -121,7 +121,7 @@ error: there is no folder /mnt/backup
 
 An error deep inside a program seldom makes sense by itself. Catch it, and throw a better one `from` it. Both are shown:
 
-```gcsl
+```gcsl fails
 fn read(path: String): Int { throw "{path} is empty" }
 
 fn settings() {

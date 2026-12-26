@@ -31,7 +31,7 @@ goes after a colon.
 
 If you forget it, GCSL tells you, so you can rely on its absence:
 
-```gcsl compile_fail
+```gcsl invalid
 fn report(folder: String) { print("Checking {folder}") }
 
 report("Pictures")

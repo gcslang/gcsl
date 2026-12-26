@@ -62,7 +62,7 @@ There are three new things here:
 
 Misspell `days` in the second-last line:
 
-```gcsl title="backups.gcsls" compile_fail
+```gcsl title="backups.gcsls" invalid
 let home = "/home/ada"
 
 let fn backup(folder: String, days = 7) {

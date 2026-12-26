@@ -27,7 +27,7 @@ the result of the program, then you do need it, and the program fails.
 A `try` catches errors from the code that is written inside it. It doesn't catch one from a value that was made outside
 and only happens to be needed there:
 
-```gcsl
+```gcsl fails
 fn half(size: Int) { size // 0 }
 
 let share = half(120)

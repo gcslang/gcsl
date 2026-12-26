@@ -11,10 +11,10 @@
 //! - A comment after an expression, two spaces or more to its right, is the expression's value.
 //! - A `console` block's `gcsl2` commands are run in the page's folder, and must print what it shows.
 //!
-//! A block marked `compile_fail` must be refused before it runs. One that fails while running has no
-//! mark, and the report of its error must be shown. One marked `no_run` is only checked, and one
-//! marked `ignore` is left alone, as is one that shows part of a file: those are from the examples of
-//! the `gcsl2` crate, which are tested too.
+//! A block marked `invalid` must be refused before it runs. One marked `fails` must get past checking
+//! and fail when it runs, and the report of its error must be shown. One marked `no_run` is only
+//! checked, and one marked `ignore` is left alone, as is one that shows part of a file: those are from
+//! the examples of the `gcsl2` crate, which are tested too.
 
 #![cfg(unix)]
 
@@ -191,24 +191,32 @@ fn check(page: &Path, dir: &Path) -> Vec<String> {
             }
             continue;
         }
-        if block.title.is_some() && shown.is_none() {
+        let mark = ["invalid", "fails"]
+            .into_iter()
+            .find(|mark| block.says(mark));
+        if block.title.is_some() && shown.is_none() && mark.is_none() {
             continue;
         }
         let ran = run(dir, &format!("gcsl2 run {file}"));
-        let refused = !ran.ok && !run(dir, &format!("gcsl2 check {file}")).ok;
-        if block.says("compile_fail") && !refused {
-            let text = &ran.text;
-            say(
-                block.line,
-                format!("it is marked `compile_fail`, but passes checking\n{text}"),
-            );
-        } else if refused && !block.says("compile_fail") {
-            say(
-                block.line,
-                format!("it does not pass checking\n{}", ran.text),
-            );
-        } else if !ran.ok && shown.is_none() {
-            say(block.line, format!("the example fails\n{}", ran.text));
+        let text = &ran.text;
+        let needed = if ran.ok {
+            None
+        } else if run(dir, &format!("gcsl2 check {file}")).ok {
+            Some("fails")
+        } else {
+            Some("invalid")
+        };
+        match (needed, mark) {
+            (Some(needed), mark) if mark != Some(needed) => {
+                say(block.line, format!("it needs to say `{needed}`\n{text}"));
+            }
+            (None, Some(mark)) => {
+                say(block.line, format!("it says `{mark}`, but works\n{text}"));
+            }
+            (Some("fails"), _) if shown.is_none() => {
+                say(block.line, format!("its error needs to be shown\n{text}"));
+            }
+            _ => {}
         }
         match shown {
             Some(next) if ran.text != tidy(&next.code) => {

@@ -106,7 +106,7 @@ halves
 
 Like everything else, a loop waits until something needs its result, and one that nobody could need is an error:
 
-```gcsl compile_fail
+```gcsl invalid
 let folders = ["Pictures", "Music"]
 for folder in folders { folder.upper() }
 print("done")

@@ -30,7 +30,7 @@ often as you like, or not at all. If the definition has parameters, they're alre
 The type of `body` is checked against every definition. Leave out the days, or get them wrong, and the mistake is
 reported where it was made:
 
-```gcsl compile_fail
+```gcsl invalid
 defkind backup(name: String, body: Thunk<{ from: String; days: Int }>) {
     { name = name; ...body() }
 }

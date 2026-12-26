@@ -36,13 +36,14 @@ Listing runs nothing, so you can choose first. Each entry has:
 
 | Part | What it holds |
 | --- | --- |
-| `kind_key` | The module that has the kind, and the kind's name. It stays the same however people import it |
-| `member` | For [a kind that goes with an enum](~gcsl/tests-builds-and-other-kinds/declare-a-kind#one-kind-for-each-member-of-an-enum), which member |
-| `definition` | The `name`, the `directory`, the `place` in the source, and the `properties()` |
-| `callable` | The definition itself. Calling it calls the kind, which decides what to do with the body |
+| [`kind_key`](gcsl2::DefinitionEntry::kind_key) | The module that has the kind, and the kind's name. It stays the same however people import it |
+| [`member`](gcsl2::DefinitionEntry::member) | For [a kind that goes with an enum](~gcsl/tests-builds-and-other-kinds/declare-a-kind#one-kind-for-each-member-of-an-enum), which member |
+| [`definition`](gcsl2::DefinitionEntry::definition) | The `name`, the `directory`, the `place` in the source, and the `properties()` |
+| [`callable`](gcsl2::DefinitionEntry::callable) | The definition itself. Calling it calls the kind, which decides what to do with the body |
 
-`definitions()` covers the folder of the file that you loaded, or only that file if it stands alone. Use
-`definitions_in(folder)` for another folder that the program loaded. Definitions inside objects aren't listed.
+[`definitions()`](gcsl2::Program::definitions) covers the folder of the file that you loaded, or only that file if it
+stands alone. Use [`definitions_in(folder)`](gcsl2::Program::definitions_in) for another folder that the program loaded.
+Definitions inside objects aren't listed.
 
 ## Run only what changed
 

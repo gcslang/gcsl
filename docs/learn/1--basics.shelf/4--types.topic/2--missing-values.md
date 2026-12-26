@@ -8,7 +8,7 @@ description: Say that something might not be there, supply a default, and leave 
 
 GCSL won't let you forget the second possibility:
 
-```gcsl compile_fail
+```gcsl invalid
 fn weeks(days: Int?) { days / 7 }
 ```
 
@@ -96,7 +96,7 @@ With `keep: Int?` instead, the field has to be there, and can hold `none`.
 It's not an error, and nothing is printed or thrown when it turns up. If a missing value means that the program can't go
 on, say so with [`throw`](~gcsl/errors/throw-and-catch):
 
-```gcsl
+```gcsl fails
 let folders: { [String]: String } = { photos = "/home/ada/Pictures" }
 folders.get("music") ?? throw "no folder for music"
 ```

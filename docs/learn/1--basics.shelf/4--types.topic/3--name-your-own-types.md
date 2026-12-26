@@ -37,7 +37,7 @@ plan(3, 30)
 
 `distinct` makes a type of its own. Its values are made with its name, and nothing else fits:
 
-```gcsl compile_fail
+```gcsl invalid
 type Days = distinct Int
 type Copies = distinct Int
 

@@ -43,7 +43,7 @@ I give you the same one back".
 
 What comes after the colon is the type's **bound**. Without one, you can hold a `T` and pass it on, and that's all:
 
-```gcsl compile_fail
+```gcsl invalid
 fn larger<T>(a: T, b: T): T { if a > b { a } else { b } }
 ```
 

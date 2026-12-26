@@ -64,7 +64,7 @@ needed](~gcsl/when-code-runs/values-wait-until-needed) has the details.
 Before anything runs, GCSL works out a type for every value and checks that they fit together. It's strict: a number is
 never quietly turned into text, and nothing but `true` and `false` can answer a question.
 
-```gcsl compile_fail
+```gcsl invalid
 let sizes = { small = 1; broken = 1 + "a" }
 sizes.small
 ```

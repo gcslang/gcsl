@@ -95,7 +95,7 @@ fn describe(size: Int | String) {
 
 Leave one out, and GCSL tells you before the program runs:
 
-```gcsl compile_fail
+```gcsl invalid
 fn keep(kind: "photos" | "music" | "letters") {
     match kind {
         "photos" => 30

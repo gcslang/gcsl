@@ -55,8 +55,8 @@ about the program, so you may not want to show it.
 | `T?` | `Option<T>` |
 | `{ [String]: T }` | `BTreeMap<String, T>` |
 | `{}` | `()`, as a result |
-| A function | `Callable`, which you can [call](~gcsl/embedding/read-the-results#call-a-function) |
-| Anything | `Value`, or `Handle` for one that shouldn't be worked out yet |
+| A function | [`Callable`](gcsl2::Callable), which you can [call](~gcsl/embedding/read-the-results#call-a-function) |
+| Anything | `Value`, or [`Handle`](gcsl2::Handle) for one that shouldn't be worked out yet |
 
 A function can take up to eight arguments. An integer that doesn't fit in an `i64` stops the program, unless you declare
 that the function throws `Error::InvalidArgument`.
@@ -68,8 +68,8 @@ Return a `Result`, with an error type that says how it looks in GCSL:
 ```rust file="/crates/gcsl2/examples/docs/functions.rs" region=error
 ```
 
-`program.make` makes a value of a type that is declared in GCSL. Here it's the `Error::NoDisk` from the module. A
-program can now catch it like any other:
+[`program.make`](gcsl2::Program::make) makes a value of a type that is declared in GCSL. Here it's the `Error::NoDisk`
+from the module. A program can now catch it like any other:
 
 ```gcsl file="/crates/gcsl2/examples/docs/backup.gcsls" region=catch
 ```

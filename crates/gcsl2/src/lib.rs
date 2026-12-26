@@ -167,8 +167,7 @@ pub fn run_file(
 /// program alone, as jobs that `jobs` runs. The rest of the program, its
 /// top-level statements, is then checked on the calling thread, taking
 /// each definition's answer rather than checking it again, and the
-/// definitions' bodies are linked into the program: see
-/// `docs/design/checker-on-the-engine.md`.
+/// definitions' bodies are linked into the program.
 ///
 /// # Errors
 ///
@@ -482,9 +481,8 @@ pub struct CheckedModule {
 /// parsed, and each top-level definition checked alone, as jobs that
 /// `jobs` runs. Its directories are then checked as one program, as if one
 /// file read every directory, on the calling thread, taking each
-/// definition's answer rather than checking it again. Checking the
-/// directories' top-level statements as jobs too is step 9 of the plan for
-/// moving the checker onto the engine.
+/// definition's answer rather than checking it again. The directories'
+/// top-level statements aren't checked as jobs yet.
 ///
 /// # Errors
 ///
@@ -551,9 +549,8 @@ pub struct CheckedDefinitions {
 /// not checked; nor is any other statement. Nothing is run.
 ///
 /// This is a step towards [`check_module`] checking on the caller's
-/// threads, which checking top-level statements alone needs too: see
-/// step 8 of `docs/design/checker-on-the-engine.md`. Each definition's
-/// problems are those checking its module finds in it.
+/// threads, which checking top-level statements alone needs too. Each
+/// definition's problems are those checking its module finds in it.
 ///
 /// # Errors
 ///

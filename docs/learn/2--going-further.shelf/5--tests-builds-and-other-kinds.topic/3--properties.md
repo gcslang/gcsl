@@ -60,7 +60,7 @@ A tool may read properties without running your program, so their arguments have
 without `{…}` in it, `true`, `false`, `none`, types, and lists and objects of those. A name will do if it stands for one
 of them:
 
-```gcsl compile_fail
+```gcsl invalid
 let day = 24
 let week = day * 7
 

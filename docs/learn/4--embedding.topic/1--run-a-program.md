@@ -5,7 +5,8 @@ description: Load GCSL from a Rust program, show its mistakes, and get its value
 ---
 
 These pages are for Rust programmers whose own program should read GCSL, as settings or as scripts. To write GCSL, start
-with [the basics](~gcsl/getting-started).
+with [the basics](~gcsl/getting-started). The [Rust API reference](~gcsl/api) describes
+each type and function.
 
 Add the `gcsl2` crate:
 
@@ -26,17 +27,17 @@ gcsl2 = { git = "https://github.com/gcslang/gcsl" }
 ```rust file="/crates/gcsl2/examples/docs/run.rs" region=load
 ```
 
-Loading reads the code and checks it, and runs nothing. You get a `Program` if there were no errors. The diagnostics
-hold the errors and the warnings, and `render` writes them just as the `gcsl2` command does. With `Color::Always`, it
-adds colours for a terminal.
+Loading reads the code and checks it, and runs nothing. You get a [`Program`](gcsl2::Program) if there were no errors.
+The diagnostics hold the errors and the warnings, and `render` writes them just as the `gcsl2` command does. With
+`Color::Always`, it adds colours for a terminal.
 
 | In `Load` | What it is |
 | --- | --- |
-| `files` | Where imports come from. A `MemoryHost` starts with no files |
-| `options` | Extra file extensions, if you want your own |
-| `module_name` | A name for the code you load, which matters if it [declares functions of yours](~gcsl/embedding/add-your-own-functions) |
-| `jobs` | How to use several threads for checking. `Sequential` uses one |
-| `bindings` | What the program may do |
+| [`files`](gcsl2::Load::files) | Where imports come from. A [`MemoryHost`](gcsl2::MemoryHost) starts with no files |
+| [`options`](gcsl2::Load::options) | Extra file extensions, if you want your own |
+| [`module_name`](gcsl2::Load::module_name) | A name for the code you load, which matters if it [declares functions of yours](~gcsl/embedding/add-your-own-functions) |
+| [`jobs`](gcsl2::Load::jobs) | How to use several threads for checking. `Sequential` uses one |
+| [`bindings`](gcsl2::Load::bindings) | What the program may do |
 
 ## Decide what it may do
 
@@ -44,10 +45,10 @@ A program can reach nothing but what you give it:
 
 | Start with | The program can |
 | --- | --- |
-| `Bindings::new()` | Only work things out |
-| `Bindings::standard()` | Print to your standard output and standard error |
-| `Bindings::standard_with_writers(out, err)` | Print to wherever you say |
-| `Bindings::system(arguments)` | Do all that `gcsl2 run` can: read and write files, and run commands |
+| [`Bindings::new()`](gcsl2::Bindings::new) | Only work things out |
+| [`Bindings::standard()`](gcsl2::Bindings::standard) | Print to your standard output and standard error |
+| [`Bindings::standard_with_writers(out, err)`](gcsl2::Bindings::standard_with_writers) | Print to wherever you say |
+| [`Bindings::system(arguments)`](gcsl2::Bindings::system) | Do all that `gcsl2 run` can: read and write files, and run commands |
 
 Only use `system` for code that you trust. In all cases you can [add functions of your
 own](~gcsl/embedding/add-your-own-functions).
@@ -63,9 +64,10 @@ Nothing in the program runs until you ask for something. A **request** says what
 ```rust file="/crates/gcsl2/examples/docs/run.rs" region=ask
 ```
 
-`Want::Complete` works out the whole value, and `from_gcsl` turns it into a Rust type. [Read the
-results](~gcsl/embedding/read-the-results) has more on both. `Stop::Waiting` can only happen if a function of yours
-[answers later](~gcsl/embedding/answer-later).
+[`Want::Complete`](gcsl2::Want::Complete) works out the whole value, and [`from_gcsl`](gcsl2::FromGcsl::from_gcsl) turns
+it into a Rust type. [Read the results](~gcsl/embedding/read-the-results) has more on both.
+[`Stop::Waiting`](gcsl2::Stop::Waiting) can only happen if a function of yours [answers
+later](~gcsl/embedding/answer-later).
 
 ```rust file="/crates/gcsl2/examples/docs/run.rs" region=main
 ```

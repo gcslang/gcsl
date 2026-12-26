@@ -25,7 +25,7 @@ Note the signs. A type has `:` between a name and what goes there, and a value h
 
 `"disk"` is a value. It's also a type, with that one value in it. So you can say exactly which words are allowed:
 
-```gcsl compile_fail
+```gcsl invalid
 fn copy(to: "disk" | "server") { "copying to the {to}" }
 
 copy("dsk")
