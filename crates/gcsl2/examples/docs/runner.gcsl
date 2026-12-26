@@ -1,0 +1,2 @@
+property timeout(seconds: Int)
+defkind test<R>(_name: String, body: () -> R) -> R { body() }

@@ -1,0 +1,8 @@
+import test, timeout from "runner"
+
+fn weeks(days: Int): Float { days / 7 }
+
+test whole_week() { assert weeks(7) == 1 }
+
+#[timeout(300)]
+test one_day() { assert weeks(1) == 0 }

@@ -1,0 +1,3 @@
+extern fn size(folder: String): Int
+
+for name in ["Pictures", "Music", "Documents"] { size(name) }

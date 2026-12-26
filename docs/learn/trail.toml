@@ -1,0 +1,4 @@
+title = "GCSL"
+description = "A language for configuration and scripts."
+icon = "gcsl.svg"
+color = "#06b6d4"

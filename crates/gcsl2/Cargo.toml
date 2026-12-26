@@ -45,5 +45,37 @@ insta = "1.49"
 [target.'cfg(not(gcsl2_uncounted))'.dev-dependencies]
 gcsl2-runtime = { path = "../gcsl2-runtime", features = ["count-cells"] }
 
+# The pages in docs/learn show parts of these files. `cargo test` runs them,
+# so the code on a page has to compile and run.
+[[example]]
+name = "docs_run"
+path = "examples/docs/run.rs"
+test = true
+harness = false
+
+[[example]]
+name = "docs_functions"
+path = "examples/docs/functions.rs"
+test = true
+harness = false
+
+[[example]]
+name = "docs_results"
+path = "examples/docs/results.rs"
+test = true
+harness = false
+
+[[example]]
+name = "docs_later"
+path = "examples/docs/later.rs"
+test = true
+harness = false
+
+[[example]]
+name = "docs_definitions"
+path = "examples/docs/definitions.rs"
+test = true
+harness = false
+
 [lints]
 workspace = true

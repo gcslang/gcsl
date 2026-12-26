@@ -54,8 +54,8 @@ $ gcsl2 run build/pkgs/curl/package.gcsl
   queries, reusable analysis session and requests for lazy values.
 - `crates/gcsl2-lsp`: the language server and its editor workers.
 - `crates/gcsl2-cli`: the `gcsl2` command.
-- `docs/learn`: the Learn documentation, a Trail site of its own. It is not
-  merged into the Peios Learn site yet.
+- `docs/learn`: the documentation, a product on the Peios Learn site.
+- `docs/learn-old`: the pages it replaces, kept until it covers them.
 
 ## How the stages fit together
 

@@ -1,0 +1,10 @@
+import "app"
+
+# region: catch
+let space = try app.freeSpace("/mnt/usb") catch err {
+    Error::NoDisk => "there's no {err.path}"
+}
+# endregion
+let snapshot = app.takeSnapshot("Pictures")
+
+[space, "{app.freeSpace("/mnt/backup")} GB", "snapshot {snapshot.number()}"]

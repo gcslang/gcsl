@@ -1,0 +1,7 @@
+type Error::NoDisk = { path: String }
+
+extern fn freeSpace(disk: String): Int throws Error::NoDisk
+
+extern type Snapshot
+extern fn takeSnapshot(folder: String) -> Snapshot
+impl Snapshot { extern fn number(): Int }

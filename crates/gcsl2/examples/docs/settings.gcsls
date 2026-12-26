@@ -1,0 +1,3 @@
+photos = { from = "Pictures"; days = 30 }
+music = { from = throw "nobody looks here"; days = 7 }
+fn skip(name: String): Bool { name.startsWith(".") }
