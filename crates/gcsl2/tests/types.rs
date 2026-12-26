@@ -2152,6 +2152,131 @@ failures! {
     likely_typo_in_an_ascribed_object: "({ widht = 1 }: { width: Int })",
 }
 
+/// A type with an optional field, which a misspelt name would leave out.
+const PLAN: &str = "type Plan = { from: String; days?: Int }\n";
+
+#[test]
+fn misspelt_fields_written_where_a_type_is_given_are_reported() {
+    for (name, program) in [
+        (
+            "typed_binding",
+            "let plan: Plan = { from = \"a\"; day = 3 }\nplan",
+        ),
+        (
+            "list_item",
+            "let plans: List<Plan> = [{ from = \"a\" }, { from = \"b\"; day = 3 }]\nplans",
+        ),
+        (
+            "function_result",
+            "fn make(): Plan { { from = \"a\"; day = 3 } }\nmake()",
+        ),
+        (
+            "function_body",
+            "fn make(): Plan { from = \"a\"; day = 3 }\nmake()",
+        ),
+        (
+            "returned_object",
+            "fn make(early: Bool): Plan {\n    if early { return { from = \"a\"; day = 3 } }\n    { from = \"b\" }\n}\nmake(true)",
+        ),
+        (
+            "nested_object",
+            "type Job = { name: String; plan: Plan }\nlet job: Job = { name = \"x\"; plan = { from = \"a\"; day = 3 } }\njob",
+        ),
+        ("typed_field", "{ plan: Plan = { from = \"a\"; day = 3 } }"),
+        (
+            "value_that_may_be_none",
+            "let plan: Plan? = ({ from = \"a\"; day = 3 })\nplan",
+        ),
+        (
+            "union_of_objects",
+            "let plan: Plan | { to: String } = { from = \"a\"; day = 3 }\nplan",
+        ),
+        // Inside what a call, an ascription or a typed value is given.
+        (
+            "argument_item",
+            "fn take(plans: List<Plan>) { plans }\ntake([{ from = \"a\"; day = 3 }])",
+        ),
+        (
+            "argument_that_may_be_none",
+            "fn take(plan: Plan?) { plan }\ntake({ from = \"a\"; day = 3 })",
+        ),
+        ("ascribed_list", "([{ from = \"a\"; day = 3 }]: List<Plan>)"),
+        (
+            "typed_value_field",
+            "type Job = distinct { name: String; plan: Plan }\nJob{ name = \"x\"; plan = { from = \"a\"; day = 3 } }",
+        ),
+    ] {
+        insta::assert_snapshot!(
+            format!("misspelt_field_in_a_{name}"),
+            failure(&format!("{PLAN}{program}"))
+        );
+    }
+}
+
+/// An object given a type with fewer fields loses the others. Only a name
+/// close to a field the object leaves out is taken for a mistake.
+#[test]
+fn fields_lost_to_a_written_type_are_not_all_misspelt() {
+    values(&[
+        (
+            "let size: { width: Int; height: Int } = { width = 3; height = 4; depth = 5 }\nsize",
+            "{ width = 3; height = 4 }",
+        ),
+        (
+            "let points: List<{ x: Float }> = [{ x = 1; label = \"a\" }, { x = 2.5 }]\npoints",
+            "[{ x = 1.0 }, { x = 2.5 }]",
+        ),
+        (
+            "fn origin(): { x: Float; y: Float } { { x = 0; y = 0; label = \"origin\" } }\norigin()",
+            "{ x = 0.0; y = 0.0 }",
+        ),
+        (
+            "fn take(points: List<{ x: Float }>) { points }\ntake([{ x = 1; label = \"a\" }])",
+            "[{ x = 1.0 }]",
+        ),
+    ]);
+    for (program, expected) in [
+        // The field it is close to is written too.
+        (
+            "let plan: Plan = { from = \"a\"; days = 2; day = 3 }\nplan",
+            "{ from = \"a\"; days = 2 }",
+        ),
+        // The object is not written where the type is given.
+        (
+            "let wide = { from = \"a\"; day = 3 }\nlet plan: Plan = wide\nplan",
+            "{ from = \"a\" }",
+        ),
+        (
+            "let wide = { from = \"a\"; day = 3 }\nlet plan: Plan = { ...wide }\nplan",
+            "{ from = \"a\" }",
+        ),
+        (
+            "let wide = { from = \"a\"; day = 3 }\nlet plans: List<Plan> = [wide]\nplans",
+            "[{ from = \"a\" }]",
+        ),
+        (
+            "let wide = { from = \"a\"; day = 3 }\nfn make(): Plan { wide }\nmake()",
+            "{ from = \"a\" }",
+        ),
+        // A type for other fields takes it.
+        (
+            "let plan: { ...Plan; [String]: Int } = { from = \"a\"; day = 3 }\nplan.day",
+            "3",
+        ),
+        // Nothing is lost.
+        (
+            "let plan: Plan = { from = \"a\"; days = 3 }\nplan",
+            "{ from = \"a\"; days = 3 }",
+        ),
+        (
+            "fn make(): Plan { { from = \"a\"; days = 3 } }\nmake()",
+            "{ from = \"a\"; days = 3 }",
+        ),
+    ] {
+        assert_eq!(value(&format!("{PLAN}{program}")), expected, "`{program}`");
+    }
+}
+
 failures! {
     generic_bound_not_met: "fn ensureJobs<T: { jobs: Int }>(pkg: T): T { pkg }\nensureJobs({ name = \"x\" })",
     generic_definition_as_a_value: "fn id<T>(x: T): T { x }\nlet g = id\ng(1)",

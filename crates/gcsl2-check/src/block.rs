@@ -2554,17 +2554,23 @@ impl Checker<'_> {
             || self.span(annotation.syntax()),
             |ty| self.span(ty.syntax()),
         );
-        let (value, ty) = if matches!(crate::function::unparenthesized(&value), Expr::Lambda(_)) {
+        let (typed, ty) = if matches!(crate::function::unparenthesized(&value), Expr::Lambda(_)) {
             let ty = self.annotation(&annotation);
-            let value = match &ty {
+            let typed = match &ty {
                 Some(ty) => self.expr_expecting(&value, ty),
                 None => self.expr(&value),
             };
-            (value, ty)
+            (typed, ty)
         } else {
             (self.expr(&value), self.annotation(&annotation))
         };
-        (value, Some((ty, span)))
+        // A value reported for a misspelt field is wrong, and says no more.
+        if let Some(ty) = &ty
+            && self.report_misspelt_field(&value, &typed.ty, ty, Some(span))
+        {
+            return (Typed::ERROR, Some((Some(ty.clone()), span)));
+        }
+        (typed, Some((ty, span)))
     }
 
     /// The type an annotation names; `None`, having reported it, if it

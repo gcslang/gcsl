@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(&format!(\"{PLAN}{program}\"))"
+---
+error: `day` is not a field of `Plan | None`, so it is most likely a typo
+  ╭▸ input:3:20
+  │
+3 │ take({ from = "a"; day = 3 })
+  │                    ━━━
+  │
+  ╰ note: the value made would lose the field, so it is reported
+help: a field with a similar name exists: `days`
+  ╭╴
+3 │ take({ from = "a"; days = 3 })
+  ╰╴                      +

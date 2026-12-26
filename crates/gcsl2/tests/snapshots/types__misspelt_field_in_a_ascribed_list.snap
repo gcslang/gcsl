@@ -1,0 +1,15 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(&format!(\"{PLAN}{program}\"))"
+---
+error: `day` is not a field of `Plan`, so it is most likely a typo
+  ╭▸ input:2:17
+  │
+2 │ ([{ from = "a"; day = 3 }]: List<Plan>)
+  │                 ━━━
+  │
+  ╰ note: the value made would lose the field, so it is reported
+help: a field with a similar name exists: `days`
+  ╭╴
+2 │ ([{ from = "a"; days = 3 }]: List<Plan>)
+  ╰╴                   +

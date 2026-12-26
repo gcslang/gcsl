@@ -1,0 +1,16 @@
+---
+source: crates/gcsl2/tests/types.rs
+expression: "failure(&format!(\"{PLAN}{program}\"))"
+---
+error: `day` is not a field of `Plan?`, so it is most likely a typo
+  ╭▸ input:2:34
+  │
+2 │ let plan: Plan? = ({ from = "a"; day = 3 })
+  │                                  ━━━
+  │
+  ├ note: `Plan?` is `Plan | None`
+  ╰ note: the value made would lose the field, so it is reported
+help: a field with a similar name exists: `days`
+  ╭╴
+2 │ let plan: Plan? = ({ from = "a"; days = 3 })
+  ╰╴                                    +

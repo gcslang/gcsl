@@ -23,20 +23,24 @@
 //! checker keeps each by where it is written: see
 //! [`Checker::type_def_at`] and [`Checker::type_var_at`].
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gcsl2_diagnostics::{Diagnostic, Span};
 use gcsl2_runtime::ir::NodeKind;
 use gcsl2_syntax::ast::{
-    BlockExpr, ConstructExpr, Expr, NameRef, Path, Stmt, TypeDecl, TypeExpr, TypeParamList,
+    BlockExpr, ConstructExpr, Expr, ListItem, NameRef, Path, Stmt, TypeDecl, TypeExpr,
+    TypeParamList,
 };
 use gcsl2_syntax::name;
 
 use crate::block::{BindingId, BindingInfo};
 use crate::expr::quoted;
 use crate::suggest::similar;
-use crate::ty::{AppliedAlias, DeclId, DefKind, FnTy, NamedTy, Role, TypeDef, TypeVar, Visits};
+use crate::ty::{
+    AppliedAlias, DeclId, DefKind, FnTy, NamedTy, ObjectTy, Role, TypeDef, TypeVar, Visits,
+};
 use crate::{Checker, Ty, Typed};
 
 /// What a binding that names a type names.
@@ -1621,7 +1625,9 @@ impl Checker<'_> {
         if typed.ty == Ty::Error {
             return Typed { node: None, ty };
         }
-        if self.report_typo_in_block(&block, &typed.ty, &target, &shown) {
+        if self.report_typo_in_block(&block, &typed.ty, &target, &shown)
+            || self.report_misspelt_field(&Expr::Block(block.clone()), &typed.ty, &target, None)
+        {
             return Typed { node: None, ty };
         }
         self.note_constructed(block_span, &typed.ty, &target);
@@ -1671,6 +1677,9 @@ impl Checker<'_> {
         if let Expr::Block(block) = &value
             && self.report_typo_in_block(block, &typed.ty, &ty, &shown)
         {
+            return Typed { node: None, ty };
+        }
+        if self.report_misspelt_field(&value, &typed.ty, &ty, Some(written_span)) {
             return Typed { node: None, ty };
         }
         if typed.ty == Ty::Error {
@@ -1886,30 +1895,122 @@ impl Checker<'_> {
                     _ => None,
                 })
                 .unwrap_or_else(|| self.span(block.syntax()));
-            let mut diagnostic = Diagnostic::error(
-                format!(
-                    "{} is not a field of `{shown}`, so it is most likely a typo",
-                    quoted(name)
-                ),
-                field_span,
-            );
-            if shown != target.to_string() {
-                diagnostic = diagnostic.with_note(format!("`{shown}` is `{target}`"));
-            }
-            let mut diagnostic =
-                diagnostic.with_note("the value made would lose the field, so it is reported");
             let names = expected.fields().iter().map(|(name, _)| &**name);
-            if let Some(similar) = similar(name, names) {
-                diagnostic = diagnostic.with_possible_suggestion(
-                    format!("a field with a similar name exists: {}", quoted(similar)),
-                    field_span,
-                    name::display(similar),
-                );
-            }
+            let diagnostic = lost_field(name, field_span, shown, target, similar(name, names));
             self.report(diagnostic);
             return true;
         }
         false
+    }
+
+    /// Reports a field that `value`, of type `given`, writes in place
+    /// where a `target` is wanted, if `target` lacks it and its name is
+    /// close to that of a field of `target` the object leaves out: most
+    /// likely a misspelt optional field, which the value would lose
+    /// without a word. Objects and lists written inside `value` are looked
+    /// through. A field lost under any other name is not reported: an
+    /// object given a type with fewer fields loses the others. `written`
+    /// is where `target` is written, if it is shown as written. Returns
+    /// whether it reported one.
+    pub(crate) fn report_misspelt_field(
+        &mut self,
+        value: &Expr,
+        given: &Ty,
+        target: &Ty,
+        written: Option<Span>,
+    ) -> bool {
+        // The types say whether a field is lost under such a name. Only
+        // then is the syntax walked to find where it is written.
+        if !matches!(value, Expr::Block(_) | Expr::List(_) | Expr::Paren(_))
+            || !loses_misspelt_field(given, target, 0)
+        {
+            return false;
+        }
+        self.report_misspelt_in(value, given, target, written, 0)
+    }
+
+    /// As [`report_misspelt_field`](Self::report_misspelt_field), for
+    /// `value` written `depth` objects or lists inside the value given.
+    fn report_misspelt_in(
+        &mut self,
+        value: &Expr,
+        given: &Ty,
+        target: &Ty,
+        written: Option<Span>,
+        depth: usize,
+    ) -> bool {
+        match (crate::function::unparenthesized(value), given) {
+            (Expr::Block(block), given) => {
+                // A block that ends with an expression gives its value.
+                if let Some(Stmt::Expr(last)) = block.statements().last() {
+                    return last.expr().is_some_and(|last| {
+                        self.report_misspelt_in(&last, given, target, written, depth)
+                    });
+                }
+                let Ty::Object(object) = given else {
+                    return false;
+                };
+                let expected = ObjectTargets::of(target);
+                let mut left_out = None;
+                for (name, ty) in object.fields() {
+                    let lost = !expected.takes(name);
+                    let inner = if lost {
+                        None
+                    } else {
+                        expected.inner(ty, name, depth)
+                    };
+                    if !lost && inner.is_none() {
+                        continue;
+                    }
+                    let field = block.statements().find_map(|statement| match statement {
+                        Stmt::Binding(binding)
+                            if binding.let_token().is_none() && binding.prefix().is_none() =>
+                        {
+                            let found = binding.name()?;
+                            (found.text()?.as_str() == &**name).then_some(binding)
+                        }
+                        _ => None,
+                    });
+                    let Some(field) = field else {
+                        continue;
+                    };
+                    if let Some(inner) = inner {
+                        if let Some(value) = field.value()
+                            && self.report_misspelt_in(&value, ty, &inner, None, depth + 1)
+                        {
+                            return true;
+                        }
+                        continue;
+                    }
+                    let left_out = left_out.get_or_insert_with(|| expected.left_out(object));
+                    let (Some(meant), Some(found)) = (misspelt(name, left_out), field.name())
+                    else {
+                        continue;
+                    };
+                    let shown = match written {
+                        Some(written) => self.written_type(target, written),
+                        None => target.to_string(),
+                    };
+                    let field_span = self.span(found.syntax());
+                    self.report(lost_field(name, field_span, &shown, target, Some(meant)));
+                    return true;
+                }
+                false
+            }
+            (Expr::List(list), Ty::Tuple(items)) => {
+                let Some(element) = target.element() else {
+                    return false;
+                };
+                // Each item written has its own type unless one is spread.
+                let written_items: Vec<ListItem> = list.items().collect();
+                written_items.len() == items.len()
+                    && written_items.iter().zip(items.iter()).any(|(item, ty)| {
+                        matches!(item, ListItem::Expr(item)
+                            if self.report_misspelt_in(item, ty, &element, None, depth + 1))
+                    })
+            }
+            _ => false,
+        }
     }
 
     /// Reports `name`, at `span`, which names no type.
@@ -1942,6 +2043,124 @@ impl Checker<'_> {
             );
         }
         self.report(diagnostic);
+    }
+}
+
+/// How deep objects and lists written inside a value are looked through
+/// for a misspelt field.
+const DEEPEST_MISSPELT: usize = 16;
+
+/// The report of `name`, written at `span` in an object given the type
+/// `target`, which lacks it. `shown` names the type, and `similar` is a
+/// field of it that `name` may have been meant for.
+fn lost_field(
+    name: &str,
+    span: Span,
+    shown: &str,
+    target: &Ty,
+    similar: Option<&str>,
+) -> Diagnostic {
+    let mut diagnostic = Diagnostic::error(
+        format!(
+            "{} is not a field of `{shown}`, so it is most likely a typo",
+            quoted(name)
+        ),
+        span,
+    );
+    if shown != target.to_string() {
+        diagnostic = diagnostic.with_note(format!("`{shown}` is `{target}`"));
+    }
+    let mut diagnostic =
+        diagnostic.with_note("the value made would lose the field, so it is reported");
+    if let Some(similar) = similar {
+        diagnostic = diagnostic.with_possible_suggestion(
+            format!("a field with a similar name exists: {}", quoted(similar)),
+            span,
+            name::display(similar),
+        );
+    }
+    diagnostic
+}
+
+/// The object types that an object given a type can become: those among
+/// the type's members.
+struct ObjectTargets<'t>(Cow<'t, [Ty]>);
+
+impl<'t> ObjectTargets<'t> {
+    fn of(target: &'t Ty) -> Self {
+        Self(target.members())
+    }
+
+    fn objects(&self) -> impl Iterator<Item = &ObjectTy> {
+        self.0.iter().filter_map(|member| match member {
+            Ty::Object(object) => Some(&**object),
+            _ => None,
+        })
+    }
+
+    /// Whether an object of one of them can have the field `name`.
+    fn takes(&self, name: &str) -> bool {
+        self.objects()
+            .any(|object| object.field(name).is_some() || object.takes(name))
+    }
+
+    /// The fields of theirs that `written` leaves out, required or not:
+    /// what a name it has and they lack may have been meant for.
+    fn left_out(&self, written: &ObjectTy) -> Vec<Arc<str>> {
+        self.objects()
+            .flat_map(|object| {
+                let optional = object.optional_fields();
+                object.fields().iter().cloned().chain(optional)
+            })
+            .map(|(name, _)| name)
+            .filter(|name| written.field(name).is_none())
+            .collect()
+    }
+
+    /// The type wanted of the field `name`, of type `given`, of an object
+    /// written `depth` deep, if the field can itself be an object or a
+    /// list written in place and there is one type for it to become.
+    fn inner(&self, given: &Ty, name: &str, depth: usize) -> Option<Ty> {
+        if depth >= DEEPEST_MISSPELT || !matches!(given, Ty::Object(_) | Ty::Tuple(_)) {
+            return None;
+        }
+        let mut objects = self.objects();
+        let only = objects.next()?;
+        objects.next().is_none().then(|| only.lookup(name))?
+    }
+}
+
+/// The field among `left_out` that `name` most likely misspells: the one
+/// closest to it in spelling, if any is close.
+fn misspelt<'n>(name: &str, left_out: &'n [Arc<str>]) -> Option<&'n str> {
+    similar(name, left_out.iter().map(|name| &**name))
+}
+
+/// Whether a value of type `given`, `depth` deep in one given the type
+/// `target`, has an object that loses a field whose name is close to that
+/// of a field it leaves out.
+fn loses_misspelt_field(given: &Ty, target: &Ty, depth: usize) -> bool {
+    match given {
+        Ty::Object(object) => {
+            let expected = ObjectTargets::of(target);
+            let mut left_out = None;
+            object.fields().iter().any(|(name, ty)| {
+                if !expected.takes(name) {
+                    let left_out = left_out.get_or_insert_with(|| expected.left_out(object));
+                    return misspelt(name, left_out).is_some();
+                }
+                expected
+                    .inner(ty, name, depth)
+                    .is_some_and(|inner| loses_misspelt_field(ty, &inner, depth + 1))
+            })
+        }
+        Ty::Tuple(items) => target.element().is_some_and(|element| {
+            depth < DEEPEST_MISSPELT
+                && items
+                    .iter()
+                    .any(|ty| loses_misspelt_field(ty, &element, depth + 1))
+        }),
+        _ => false,
     }
 }
 

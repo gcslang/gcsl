@@ -2614,6 +2614,14 @@ impl Checker<'_> {
                 value = this.empty_object(body_span);
             }
             if let Some(result) = &result {
+                let written = match &spec.body {
+                    BodySyntax::Block(block) => Some(Expr::Block(block.clone())),
+                    BodySyntax::Expr(expr) => Some(expr.clone()),
+                    _ => None,
+                };
+                if let Some(written) = written {
+                    this.report_misspelt_field(&written, &value.ty, result, None);
+                }
                 value = this.settle(value, result, body_span);
             }
             if !this.flow.diverging {
@@ -3437,7 +3445,12 @@ impl Checker<'_> {
             .find(|context| context.callable)
             .and_then(|context| context.result.clone());
         let typed = match result {
-            Some(result) => self.settle(typed, &result, value_span),
+            Some(result) => {
+                if let Some(value) = &value {
+                    self.report_misspelt_field(value, &typed.ty, &result, None);
+                }
+                self.settle(typed, &result, value_span)
+            }
             None => typed,
         };
         let slot = typed.node.map(|node| self.slot(node));
@@ -4768,6 +4781,11 @@ impl Checker<'_> {
                 self.report(diagnostic);
                 return false;
             }
+        }
+        if let Some(value) = &value
+            && self.report_misspelt_field(value, &typed.ty, &param.ty, None)
+        {
+            return false;
         }
         if typed.ty.fits_converting(&param.ty) {
             return true;
