@@ -2173,8 +2173,11 @@ impl<'t> ObjectTargets<'t> {
 }
 
 /// The field among `left_out` that `name` most likely misspells: the one
-/// closest to it in spelling, if any is close.
+/// closest to it in spelling, if any is close. A name of one or two
+/// characters is as close to many names it was never meant for, as `id` is
+/// to `ip`, so it misspells none.
 fn misspelt<'n>(name: &str, left_out: &'n [Arc<str>]) -> Option<&'n str> {
+    name.chars().nth(2)?;
     similar(name, left_out.iter().map(|name| &**name))
 }
 

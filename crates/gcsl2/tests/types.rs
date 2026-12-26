@@ -2234,6 +2234,15 @@ fn fields_lost_to_a_written_type_are_not_all_misspelt() {
             "fn take(points: List<{ x: Float }>) { points }\ntake([{ x = 1; label = \"a\" }])",
             "[{ x = 1.0 }]",
         ),
+        // A name of one or two characters is close to too many others.
+        (
+            "let host: { name: String; ip?: String } = { name = \"a\"; id = \"b\" }\nhost",
+            "{ name = \"a\" }",
+        ),
+        (
+            "let seat: { row: Int; top?: Bool } = { row = 1; to = 2 }\nseat",
+            "{ row = 1 }",
+        ),
     ]);
     for (program, expected) in [
         // The field it is close to is written too.
