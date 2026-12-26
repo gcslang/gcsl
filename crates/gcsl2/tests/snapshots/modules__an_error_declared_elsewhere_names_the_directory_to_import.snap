@@ -1,0 +1,12 @@
+---
+source: crates/gcsl2/tests/modules.rs
+expression: "failure(&files, \"/proj/without/a.gcsl\")"
+---
+error: `Error` has no member `TooSmall`
+  ╭▸ /proj/without/a.gcsl:2:32
+  │
+2 │ try area(0) catch err { Error::TooSmall => 0 }
+  │                                ━━━━━━━━
+  │
+  ├ note: `Error::TooSmall` is declared in `shapes`, which this file does not import
+  ╰ help: import `shapes` to name it here

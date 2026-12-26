@@ -2046,6 +2046,43 @@ fn an_enum_member_elsewhere_is_found_where_its_directory_is_imported() {
 }
 
 #[test]
+fn an_error_declared_elsewhere_names_the_directory_to_import() {
+    let square = "type Error::TooSmall = { side: Int }
+fn square(side: Int): Int throws Error::TooSmall {
+    if side < 1 { throw Error::TooSmall{ side = side } }
+    side * side
+}";
+    let caught = "try area(0) catch err { Error::TooSmall => 0 }";
+    let files = [
+        ("/proj/mod.gcsl", ""),
+        ("/proj/shapes/a.gcsl", square),
+        (
+            "/proj/areas/a.gcsl",
+            "import square from shapes\nfn area(side: Int): Int { square(side) }",
+        ),
+        (
+            "/proj/with/a.gcsl",
+            &format!("import area from areas\nimport shapes\n{caught}"),
+        ),
+        (
+            "/proj/without/a.gcsl",
+            &format!("import area from areas\n{caught}"),
+        ),
+        (
+            "/proj/standard/a.gcsl",
+            "import parse from \"json\"\ntry parse(\"1\") catch err { Error::Syntax => 0; else => 1 }",
+        ),
+    ];
+    assert_eq!(value(&files, "/proj/with/a.gcsl"), "0");
+    insta::assert_snapshot!(failure(&files, "/proj/without/a.gcsl"));
+    let standard = failure(&files, "/proj/standard/a.gcsl");
+    assert!(
+        standard.contains("`Error::Syntax` is declared in `data`, which this file does not import"),
+        "{standard}"
+    );
+}
+
+#[test]
 fn a_sealed_type_is_made_only_in_its_directory() {
     let files = [
         ("/proj/mod.gcsl", ""),

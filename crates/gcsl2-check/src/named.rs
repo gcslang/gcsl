@@ -1387,6 +1387,33 @@ impl Checker<'_> {
             .find(|id| is_member(self, *id))
     }
 
+    /// The unit that declares the member named `member` of `family` which
+    /// the value a `match`, an `is` or a `catch` tests can be, if the
+    /// current file does not import that unit, so that the member cannot
+    /// be named in it: see [`member_lookup`](Self::member_lookup).
+    fn member_declared_elsewhere(
+        &self,
+        family: &Arc<TypeDef>,
+        member: &str,
+    ) -> Option<crate::module::UnitId> {
+        let tested = self.implicit_scope.as_ref()?;
+        let unit = tested.members().iter().find_map(|held| match held {
+            Ty::Named(named)
+                if !named.def.is_implicit()
+                    && named.def.family().is_some_and(|of| of.id() == family.id())
+                    && named.def.member_name() == member =>
+            {
+                self.type_units.get(named.def.id()).copied()
+            }
+            _ => None,
+        })?;
+        let imported = self
+            .file_imports
+            .get(&self.file)
+            .is_some_and(|imports| imports.contains(&unit));
+        (!imported).then_some(unit)
+    }
+
     /// The type `path`, a member of an enum such as `Toolchain::C`, names;
     /// `None` if it names none, which is reported if `report` is set.
     pub(crate) fn path_type(&mut self, path: &Path, report: bool) -> Option<Ty> {
@@ -1469,6 +1496,21 @@ impl Checker<'_> {
                 ),
                 span,
             );
+            // The value tested can be a member of this name that another
+            // directory declares, which is named only where that directory
+            // is imported.
+            if let Some(unit) = self.member_declared_elsewhere(&def, &member_name) {
+                let unit = &self.modules.unit(unit).name;
+                self.report(
+                    diagnostic
+                        .with_note(format!(
+                            "`{}::{member_name}` is declared in `{unit}`, which this file does not import",
+                            shown_name(&def.name)
+                        ))
+                        .with_help(format!("import `{unit}` to name it here")),
+                );
+                return None;
+            }
             let prefix = format!("{family_name}::");
             let names: Vec<String> = self
                 .scopes
