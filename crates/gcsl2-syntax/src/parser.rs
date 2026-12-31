@@ -134,7 +134,8 @@
 use std::cell::Cell;
 
 use gcsl2_diagnostics::{Applicability, Diagnostic, Edit, FileId, Span};
-use rowan::{GreenNodeBuilder, TextRange, TextSize};
+use langwright_syntax::{Builder, Cursor};
+use rowan::{TextRange, TextSize};
 
 use crate::SyntaxKind;
 use crate::ast::CompareOp;
@@ -171,7 +172,7 @@ pub(crate) fn parse(file: FileId, text: &str, tokens: &[Token]) -> crate::Parse 
         tokens,
         index: 0,
         offset: 0,
-        builder: GreenNodeBuilder::new(),
+        builder: Builder::new(text),
         diagnostics: Vec::new(),
         depth: 0,
         brackets: Brackets::match_up(text, tokens),
@@ -256,7 +257,7 @@ struct Parser<'t> {
     index: usize,
     /// Where that token starts.
     offset: u32,
-    builder: GreenNodeBuilder<'static>,
+    builder: Builder<'t>,
     diagnostics: Vec<Diagnostic>,
     /// How many expressions enclose the one being parsed.
     depth: u32,
@@ -690,29 +691,21 @@ impl Parser<'_> {
 
     /// The index and offset of the next token that is not trivia.
     fn next_significant(&self) -> (usize, u32) {
-        let mut index = self.index;
-        let mut offset = self.offset;
-        while index < self.tokens.len() && self.tokens[index].kind.is_trivia() {
-            offset += self.tokens[index].len;
-            index += 1;
-        }
-        (index, offset)
+        self.cursor().skip(SyntaxKind::is_trivia)
     }
 
-    /// The kind of the significant token `n` after the next one.
-    fn nth(&self, n: usize) -> SyntaxKind {
-        let (mut index, _) = self.next_significant();
-        let mut left = n;
-        while index < self.tokens.len() {
-            if !self.tokens[index].kind.is_trivia() {
-                if left == 0 {
-                    return self.tokens[index].kind;
-                }
-                left -= 1;
-            }
-            index += 1;
+    fn cursor(&self) -> Cursor<'_, SyntaxKind> {
+        Cursor {
+            tokens: self.tokens,
+            index: self.index,
+            offset: self.offset,
         }
-        SyntaxKind::Eof
+    }
+
+    fn nth(&self, n: usize) -> SyntaxKind {
+        self.cursor()
+            .nth(n, SyntaxKind::is_trivia)
+            .unwrap_or(SyntaxKind::Eof)
     }
 
     /// The next token's kind, after trivia.
@@ -810,10 +803,8 @@ impl Parser<'_> {
     /// Adds the next token, trivia or not, to the open node.
     fn bump_any(&mut self) {
         let token = self.tokens[self.index];
-        let start = self.offset as usize;
-        let end = start + token.len as usize;
         self.builder
-            .token(rowan::SyntaxKind(token.kind as u16), &self.text[start..end]);
+            .token(rowan::SyntaxKind(token.kind as u16), token.len);
         self.index += 1;
         self.offset += token.len;
     }
@@ -2644,58 +2635,60 @@ impl Parser<'_> {
         listed
     }
 
-    /// A name an import takes: `join`, `split as cut`, `build@zlib`, or
-    /// `Toolchain::*`.
-    fn import_item(&mut self) {
-        use SyntaxKind as K;
-        self.start(K::ImportItem);
-        if self.current().is_name() && self.nth(1) == K::At {
-            // The kind, then `@`.
-            self.bump();
-            self.bump();
-        } else if self.current().is_name()
-            && self.nth(1) == K::ColonColon
-            && self.nth(2).is_name()
-            && self.nth(3) == K::At
-        {
-            // A member of the enum a kind is keyed on, then `@`.
-            for _ in 0..4 {
-                self.bump();
-            }
+    langwright_syntax::productions! {
+        /// An optionally qualified import with a wildcard and/or local alias.
+        fn import_item {
+            node(SyntaxKind::ImportItem, {
+                choose(import_kind_prefix, { take(2) }, {
+                    choose(import_member_prefix, { take(4) }, {})
+                })
+                call(import_name)
+                optional(SyntaxKind::ColonColon, {
+                    expect(SyntaxKind::Star, missing_import_star)
+                })
+                choose(import_alias, { take(1) call(import_name) }, {})
+            })
         }
-        self.import_name();
-        if self.current() == K::ColonColon {
-            self.bump();
-            if self.current() == K::Star {
-                self.bump();
-            } else {
-                let span = self.current_span();
-                let found = self.current().describe();
-                self.report_with(|_| {
-                    Diagnostic::error(format!("expected `*` after `::`, found {found}"), span)
-                });
-            }
+        fn import_name {
+            choose(at_import_name, {
+                node(SyntaxKind::Name, { call(name_token) })
+            }, { call(missing_import_name) })
         }
-        if self.current() == K::Ident && self.current_text() == "as" && !self.line_break_before() {
-            self.bump();
-            self.import_name();
-        }
-        self.finish();
     }
 
-    /// The name an import takes or binds, as a [`SyntaxKind::Name`].
-    fn import_name(&mut self) {
-        if self.current().is_name() {
-            self.start(SyntaxKind::Name);
-            self.name_token();
-            self.finish();
-        } else {
-            let span = self.current_span();
-            let found = self.current().describe();
-            self.report_with(|_| {
-                Diagnostic::error(format!("expected a name, found {found}"), span)
-            });
-        }
+    fn import_kind_prefix(&self) -> bool {
+        self.current().is_name() && self.nth(1) == SyntaxKind::At
+    }
+
+    fn import_member_prefix(&self) -> bool {
+        self.current().is_name()
+            && self.nth(1) == SyntaxKind::ColonColon
+            && self.nth(2).is_name()
+            && self.nth(3) == SyntaxKind::At
+    }
+
+    fn import_alias(&self) -> bool {
+        self.current() == SyntaxKind::Ident
+            && self.current_text() == "as"
+            && !self.line_break_before()
+    }
+
+    fn at_import_name(&self) -> bool {
+        self.current().is_name()
+    }
+
+    fn missing_import_star(&mut self) {
+        let span = self.current_span();
+        let found = self.current().describe();
+        self.report_with(|_| {
+            Diagnostic::error(format!("expected `*` after `::`, found {found}"), span)
+        });
+    }
+
+    fn missing_import_name(&mut self) {
+        let span = self.current_span();
+        let found = self.current().describe();
+        self.report_with(|_| Diagnostic::error(format!("expected a name, found {found}"), span));
     }
 
     /// The path an import names: a string, or the tokens of an unquoted

@@ -356,12 +356,16 @@ name = "gcsl2-diagnostics"
 version = "0.0.0"
 dependencies = [
  "annotate-snippets",
+ "langwright-source",
  "text-size",
 ]
 
 [[package]]
 name = "gcsl2-engine"
 version = "0.0.0"
+dependencies = [
+ "langwright-query",
+]
 
 [[package]]
 name = "gcsl2-lsp"
@@ -370,6 +374,7 @@ dependencies = [
  "crossbeam-channel",
  "gcsl2",
  "gcsl2-syntax",
+ "langwright-editor",
  "lsp-server",
  "lsp-types",
  "serde_json",
@@ -401,6 +406,7 @@ version = "0.0.0"
 dependencies = [
  "gcsl2-diagnostics",
  "insta",
+ "langwright-syntax",
  "rowan",
 ]
 
@@ -585,6 +591,30 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "langwright-editor"
+version = "0.1.0"
+dependencies = [
+ "langwright-source",
+ "lsp-types",
+ "text-size",
+]
+
+[[package]]
+name = "langwright-query"
+version = "0.1.0"
+
+[[package]]
+name = "langwright-source"
+version = "0.1.0"
+
+[[package]]
+name = "langwright-syntax"
+version = "0.1.0"
+dependencies = [
+ "rowan",
+]
 
 [[package]]
 name = "libc"

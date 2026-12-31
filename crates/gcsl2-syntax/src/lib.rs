@@ -38,6 +38,49 @@ pub struct Parse {
     import_limit: u32,
 }
 
+/// Immutable editor input. All sessions using this handle share one parse.
+#[derive(Clone)]
+pub struct SharedParse(std::sync::Arc<langwright_syntax::Resident<Parse>>);
+
+impl SharedParse {
+    /// Prepare an unparsed buffer.
+    pub fn new(text: std::sync::Arc<str>) -> Self {
+        Self(std::sync::Arc::new(langwright_syntax::Resident::new(
+            text,
+            |text| parse(FileId::from_index(0), text),
+        )))
+    }
+
+    /// Original buffer.
+    pub fn text(&self) -> &std::sync::Arc<str> {
+        self.0.text()
+    }
+
+    /// Syntax-only view, with file number zero.
+    pub fn get(&self) -> &Parse {
+        self.0.get()
+    }
+
+    /// Share the immutable tree and bind every diagnostic location to the session file.
+    pub fn in_file(&self, file: FileId) -> Parse {
+        let mut result = self.get().clone();
+        if file.index() != 0 {
+            result.diagnostics = result
+                .diagnostics
+                .into_iter()
+                .map(|d| {
+                    d.try_map(|mut span| {
+                        span.file = file;
+                        Ok::<_, std::convert::Infallible>(span)
+                    })
+                    .unwrap()
+                })
+                .collect();
+        }
+        result
+    }
+}
+
 impl Parse {
     /// The tree's root node.
     pub fn syntax(&self) -> SyntaxNode {

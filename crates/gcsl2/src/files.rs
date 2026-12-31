@@ -70,6 +70,8 @@ pub(crate) struct Env {
     pub(crate) options: Options,
     pub(crate) mode: crate::program::RunMode,
     files: Mutex<FoundFiles>,
+    // An optional optimization only. Text remains the tracked dependency.
+    pub(crate) buffers: Mutex<HashMap<PathBuf, gcsl2_syntax::SharedParse>>,
     /// How many computations of each kind of question have begun, by the
     /// question's type's name: see [`computing`].
     #[cfg(any(test, feature = "count-computations"))]
@@ -119,6 +121,7 @@ impl Env {
     pub(crate) fn new(host: Arc<dyn Files>, options: Options, sources: &SourceMap) -> Self {
         Self {
             host,
+            buffers: Mutex::default(),
             options,
             mode: crate::program::RunMode::Host,
             files: Mutex::new(FoundFiles {
@@ -466,6 +469,20 @@ impl Question<Env> for Parsed {
             && *text == *prelude.text
         {
             return Ok(Arc::new(prelude.parse(self.0)));
+        }
+        if let Source::Path(path) = &source {
+            let buffer = cx
+                .env()
+                .buffers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(path)
+                .cloned();
+            if let Some(buffer) = buffer
+                && buffer.text() == &text
+            {
+                return Ok(Arc::new(buffer.in_file(self.0)));
+            }
         }
         Ok(Arc::new(gcsl2_syntax::parse(self.0, &text)))
     }

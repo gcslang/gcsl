@@ -1,6 +1,6 @@
 //! Analyze a program on demand and reuse its facts for the current edits.
 
-use std::collections::VecDeque;
+use langwright_editor::SerialQueue;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Weak};
@@ -40,19 +40,8 @@ pub(crate) struct Worker {
     // None releases the worker's program without starting an analysis.
     jobs: Sender<Option<Job>>,
     pub(crate) completed: Receiver<Completed>,
-    pending: VecDeque<Queued>,
-    active: Option<Active>,
+    queue: SerialQueue<RequestId, Queued>,
     latest: Weak<Snapshot>,
-}
-
-enum Active {
-    Request {
-        id: RequestId,
-        revision: u64,
-        _wanted: Arc<()>,
-    },
-    // The request still occupies the worker until the checker returns.
-    Cancelled,
 }
 
 impl Worker {
@@ -106,26 +95,18 @@ impl Worker {
         Ok(Self {
             jobs,
             completed,
-            pending: VecDeque::new(),
-            active: None,
+            queue: SerialQueue::default(),
             latest: Weak::new(),
         })
     }
 
     pub(crate) fn request(&mut self, query: Query, revision: u64) {
-        self.pending.push_back(Queued { query, revision });
+        self.queue
+            .push(query.id.clone(), revision, Queued { query, revision });
     }
 
     pub(crate) fn cancel(&mut self, id: &RequestId) -> Option<Response> {
-        if matches!(&self.active, Some(Active::Request { id: active, .. }) if active == id) {
-            self.active = Some(Active::Cancelled);
-        } else {
-            let index = self
-                .pending
-                .iter()
-                .position(|queued| &queued.query.id == id)?;
-            self.pending.remove(index);
-        }
+        self.queue.cancel(id)?;
         Some(Response::new_err(
             id.clone(),
             ErrorCode::RequestCanceled as i32,
@@ -142,7 +123,7 @@ impl Worker {
         disk_revision: u64,
         current: &Arc<()>,
     ) -> Result<(), Failure> {
-        if self.active.is_some() {
+        if self.queue.busy() {
             return Ok(());
         }
         // The last document closed. No request can use its session now.
@@ -154,13 +135,14 @@ impl Worker {
                 .send(None)
                 .map_err(|_| "analysis worker stopped")?;
         }
-        while let Some(request) = self.pending.pop_front() {
-            if request.revision != revision {
-                connection.sender.send(outdated(request.query.id).into())?;
-                continue;
-            }
-            let id = request.query.id.clone();
-            let wanted = Arc::new(());
+        while let Some(next) = self.queue.dispatch(revision) {
+            let (request, wanted) = match next {
+                Ok(work) => work,
+                Err(id) => {
+                    connection.sender.send(outdated(id).into())?;
+                    continue;
+                }
+            };
             self.jobs
                 .send(Some(Job {
                     request,
@@ -168,14 +150,9 @@ impl Worker {
                     watching,
                     disk_revision,
                     current: Arc::downgrade(current),
-                    wanted: Arc::downgrade(&wanted),
+                    wanted,
                 }))
                 .map_err(|_| "analysis worker stopped")?;
-            self.active = Some(Active::Request {
-                id,
-                revision,
-                _wanted: wanted,
-            });
             break;
         }
         Ok(())
@@ -188,7 +165,7 @@ impl Worker {
         connection: &Connection,
     ) -> Result<(), Failure> {
         self.latest = result.snapshot;
-        if matches!(self.active.take(), Some(Active::Request { .. })) {
+        if self.queue.complete() {
             let response = if result.revision == revision {
                 result.response
             } else {
@@ -208,7 +185,7 @@ impl Worker {
     }
 
     pub(crate) fn analyzing(&self, revision: u64) -> bool {
-        matches!(&self.active, Some(Active::Request { revision: active, .. }) if *active == revision)
+        self.queue.analyzing(revision)
     }
 }
 
@@ -282,7 +259,7 @@ impl State {
                 .get(path)
                 .is_none_or(|old| !Arc::ptr_eq(&updated.text, &old.text))
             {
-                self.session.set_text(path, updated.text.clone());
+                self.session.set_buffer(path, updated.buffer.clone());
             }
         }
     }
@@ -578,18 +555,16 @@ mod tests {
         let (jobs, _) = bounded(1);
         let (_, completed) = bounded(1);
         let id: RequestId = 1.into();
-        let active = || Active::Request {
-            id: id.clone(),
-            revision: 3,
-            _wanted: Arc::new(()),
-        };
         let mut worker = Worker {
             jobs,
             completed,
-            pending: VecDeque::new(),
-            active: Some(active()),
+            queue: SerialQueue::default(),
             latest: Weak::new(),
         };
+        let activate = |worker: &mut Worker| {
+            worker.queue.start(id.clone(), 3);
+        };
+        activate(&mut worker);
         let reply = || Completed {
             response: Response::new_ok(id.clone(), "old type"),
             revision: 3,
@@ -600,7 +575,7 @@ mod tests {
         assert!(matches!(response, Message::Response(response)
             if response.response_result.as_ref().is_err_and(|error| error.code == ErrorCode::ContentModified as i32)));
 
-        worker.active = Some(active());
+        activate(&mut worker);
         let cancelled = worker.cancel(&id).unwrap();
         assert_eq!(
             cancelled.response_result.unwrap_err().code,

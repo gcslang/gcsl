@@ -146,7 +146,29 @@ impl Session {
     /// directory even if there is none on disk.
     pub fn set_text(&mut self, path: &Path, text: impl Into<Arc<str>>) {
         let path = normalize(path);
-        let text: Arc<str> = text.into();
+        self.front
+            .env()
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&path);
+        self.install_text(path, text.into());
+    }
+
+    /// Like [Self::set_text], sharing syntax with the caller and other sessions.
+    pub fn set_buffer(&mut self, path: &Path, buffer: gcsl2_syntax::SharedParse) {
+        let path = normalize(path);
+        let text = buffer.text().clone();
+        self.front
+            .env()
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.clone(), buffer);
+        self.install_text(path, text);
+    }
+
+    fn install_text(&mut self, path: PathBuf, text: Arc<str>) {
         let added = self.overlay.texts().insert(path.clone(), text.clone());
         self.front.set(&Text(Source::Path(path.clone())), Ok(text));
         // A file that was not given before may not be on disk, and is now
@@ -160,6 +182,12 @@ impl Session {
     /// from disk again, as when an editor closes it unsaved.
     pub fn clear_text(&mut self, path: &Path) {
         let path = normalize(path);
+        self.front
+            .env()
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&path);
         if self.overlay.texts().remove(&path).is_none() {
             return;
         }

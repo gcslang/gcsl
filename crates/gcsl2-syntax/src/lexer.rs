@@ -48,13 +48,7 @@
 use crate::SyntaxKind;
 
 /// A token: its kind and its length in bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Token {
-    /// What it is.
-    pub kind: SyntaxKind,
-    /// How many bytes of the input it covers.
-    pub len: u32,
-}
+pub type Token = langwright_syntax::Token<SyntaxKind>;
 
 /// Splits `text` into tokens covering all of it.
 ///
@@ -187,7 +181,7 @@ fn word_tail(c: char) -> bool {
 
 fn word_kind(word: &str) -> SyntaxKind {
     use SyntaxKind as K;
-    match word {
+    langwright_syntax::words! { word;
         "true" => K::TrueKw,
         "false" => K::FalseKw,
         "and" => K::AndKw,
@@ -215,6 +209,29 @@ fn word_kind(word: &str) -> SyntaxKind {
         "abort" => K::AbortKw,
         "assert" => K::AssertKw,
         _ => K::Ident,
+    }
+}
+
+langwright_syntax::literals! {
+    punctuation -> SyntaxKind {
+        "+" => SyntaxKind::Plus, "+=" => SyntaxKind::PlusEq,
+        "-" => SyntaxKind::Minus, "-=" => SyntaxKind::MinusEq, "->" => SyntaxKind::Arrow,
+        "*" => SyntaxKind::Star, "*=" => SyntaxKind::StarEq,
+        "**" => SyntaxKind::Star2, "**=" => SyntaxKind::Star2Eq,
+        "/" => SyntaxKind::Slash, "/=" => SyntaxKind::SlashEq,
+        "//" => SyntaxKind::Slash2, "//=" => SyntaxKind::Slash2Eq,
+        "%" => SyntaxKind::Percent, "%=" => SyntaxKind::PercentEq,
+        "=" => SyntaxKind::Eq, "==" => SyntaxKind::Eq2, "=>" => SyntaxKind::FatArrow,
+        "|" => SyntaxKind::Pipe, "?" => SyntaxKind::Question, "??" => SyntaxKind::Question2,
+        "?." => SyntaxKind::QuestionDot, "!=" => SyntaxKind::BangEq,
+        "<" => SyntaxKind::Lt, "<=" => SyntaxKind::LtEq,
+        ">" => SyntaxKind::Gt, ">=" => SyntaxKind::GtEq,
+        ":" => SyntaxKind::Colon, ":=" => SyntaxKind::ColonEq, "::" => SyntaxKind::ColonColon,
+        "." => SyntaxKind::Dot, ".." => SyntaxKind::Dot2, "..=" => SyntaxKind::Dot2Eq,
+        "..." => SyntaxKind::Dot3, ";" => SyntaxKind::Semicolon, "," => SyntaxKind::Comma,
+        "(" => SyntaxKind::LParen, ")" => SyntaxKind::RParen,
+        "[" => SyntaxKind::LBracket, "]" => SyntaxKind::RBracket,
+        "$" => SyntaxKind::Dollar, "@" => SyntaxKind::At, "\\" => SyntaxKind::Backslash,
     }
 }
 
@@ -273,47 +290,9 @@ impl Lexer<'_> {
                 self.eat('`');
                 K::QuotedIdent
             }
-            '+' => self.then_eq(K::Plus, K::PlusEq),
-            '-' if self.eat('>') => K::Arrow,
-            '-' => self.then_eq(K::Minus, K::MinusEq),
-            '*' if self.eat('*') => self.then_eq(K::Star2, K::Star2Eq),
-            '*' => self.then_eq(K::Star, K::StarEq),
-            '/' if self.eat('/') => self.then_eq(K::Slash2, K::Slash2Eq),
-            '/' => self.then_eq(K::Slash, K::SlashEq),
-            '%' => self.then_eq(K::Percent, K::PercentEq),
-            '=' if self.eat('=') => K::Eq2,
-            '=' if self.eat('>') => K::FatArrow,
-            '=' => K::Eq,
-            '|' => K::Pipe,
-            '?' if self.eat('?') => K::Question2,
-            // `?..` is `?` then a range, not `?.` then a stray `.`.
-            '?' if self.peek(0) == Some('.') && self.peek(1) != Some('.') => {
-                self.bump();
-                K::QuestionDot
-            }
-            '?' => K::Question,
+            // Leave the range intact in `?..`.
+            '?' if self.text[self.pos..].starts_with("..") => K::Question,
             '"' => self.open_string(),
-            '!' if self.eat('=') => K::BangEq,
-            '<' if self.eat('=') => K::LtEq,
-            '<' => K::Lt,
-            '>' if self.eat('=') => K::GtEq,
-            '>' => K::Gt,
-            ':' if self.eat('=') => K::ColonEq,
-            ':' if self.eat(':') => K::ColonColon,
-            ':' => K::Colon,
-            '.' if self.peek(0) == Some('.') && self.peek(1) == Some('.') => {
-                self.bump();
-                self.bump();
-                K::Dot3
-            }
-            '.' if self.eat('.') => self.then_eq(K::Dot2, K::Dot2Eq),
-            '.' => K::Dot,
-            ';' => K::Semicolon,
-            ',' => K::Comma,
-            '(' => K::LParen,
-            ')' => K::RParen,
-            '[' => K::LBracket,
-            ']' => K::RBracket,
             '{' => {
                 if let Some(Mode::Code { braces }) = self.modes.last_mut() {
                     *braces += 1;
@@ -335,21 +314,20 @@ impl Lexer<'_> {
                     _ => K::RBrace,
                 }
             }
-            '$' => K::Dollar,
-            '@' => K::At,
-            '\\' => K::Backslash,
             '#' if self.peek(0) == Some('[') => K::Pound,
             '#' => {
                 self.eat_while(|c| c != '\n' && c != '\r');
                 K::Comment
             }
-            _ => K::ErrorToken,
+            _ => {
+                let start = self.pos - c.len_utf8();
+                let Some(token) = punctuation(&self.text[start..]) else {
+                    return K::ErrorToken;
+                };
+                self.pos = start + token.len as usize;
+                token.kind
+            }
         }
-    }
-
-    /// `with_eq` if an `=` follows, which is taken; otherwise `alone`.
-    fn then_eq(&mut self, alone: SyntaxKind, with_eq: SyntaxKind) -> SyntaxKind {
-        if self.eat('=') { with_eq } else { alone }
     }
 
     /// A number whose first digit, `first`, has been taken.

@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+langwright-source = { path = "../../../langwright/crates/langwright-source" }
 annotate-snippets = "0.12.18"
 text-size = "1.1"
 

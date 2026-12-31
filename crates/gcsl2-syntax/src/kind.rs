@@ -1,23 +1,6 @@
 //! The kinds of token and node in a syntax tree.
 
-/// Defines [`SyntaxKind`] and [`ALL`] from one list, so that the two cannot
-/// disagree.
-macro_rules! kinds {
-    ($($(#[$meta:meta])* $kind:ident,)*) => {
-        /// The kind of a token or node.
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-        #[repr(u16)]
-        #[allow(missing_docs, reason = "each kind is named for what it is")]
-        pub enum SyntaxKind {
-            $($(#[$meta])* $kind,)*
-        }
-
-        /// Every kind, indexed by discriminant.
-        const ALL: &[SyntaxKind] = &[$(SyntaxKind::$kind,)*];
-    };
-}
-
-kinds! {
+langwright_syntax::kinds! { SyntaxKind, ALL;
     // Trivia.
     Whitespace,
     /// `#` to the end of the line, unless the `#` starts `#[`.

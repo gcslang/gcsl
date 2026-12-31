@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+langwright-editor = { path = "../../../langwright/crates/langwright-editor" }
 crossbeam-channel = "0.5"
 gcsl2 = { path = "../gcsl2" }
 gcsl2-syntax = { path = "../gcsl2-syntax" }

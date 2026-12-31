@@ -2582,14 +2582,11 @@ impl ImportItem {
         (node.kind() == SyntaxKind::ImportItem).then_some(Self(node))
     }
 
-    /// The name taken, if it is written.
-    pub fn name(&self) -> Option<Name> {
-        Name::first_in(&self.0)
-    }
-
-    /// The name it is bound to, written after `as`, if any.
-    pub fn alias(&self) -> Option<Name> {
-        self.0.children().filter_map(Name::cast).nth(1)
+    langwright_syntax::children! {
+        /// The name taken, if it is written.
+        name: Name[0],
+        /// The name it is bound to, written after `as`, if any.
+        alias: Name[1],
     }
 
     /// The kind written before `@`, as `build` in `build@zlib`, if any.

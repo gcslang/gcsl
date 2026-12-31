@@ -14,24 +14,25 @@ use lsp_types::{
     TextDocumentContentChangeEvent, TextEdit, Uri,
 };
 
-use crate::source::{Encoding, LineIndex, Lines, file_path, file_uri};
+use crate::source::{Encoding, IndexedLines, LineIndex, Lines, file_path, file_uri};
 
 #[derive(Clone)]
 pub(crate) struct Document {
     pub(crate) uri: Uri,
     pub(crate) text: Arc<str>,
     pub(crate) version: i32,
-    syntax: Arc<OnceLock<Parse>>,
+    pub(crate) buffer: gcsl2_syntax::SharedParse,
     index: Arc<OnceLock<LineIndex>>,
 }
 
 impl Document {
     pub(crate) fn new(uri: Uri, text: String, version: i32) -> Self {
+        let text: Arc<str> = text.into();
         Self {
             uri,
-            text: text.into(),
+            text: text.clone(),
             version,
-            syntax: Arc::default(),
+            buffer: gcsl2_syntax::SharedParse::new(text),
             index: Arc::default(),
         }
     }
@@ -41,8 +42,7 @@ impl Document {
     }
 
     pub(crate) fn parse(&self) -> &Parse {
-        self.syntax
-            .get_or_init(|| gcsl2_syntax::parse(FileId::from_index(0), &self.text))
+        self.buffer.get()
     }
 
     pub(crate) fn lines(&self) -> Lines<'_> {
@@ -59,28 +59,9 @@ impl Document {
         changes: Vec<TextDocumentContentChangeEvent>,
         encoding: Encoding,
     ) -> Option<Self> {
-        let mut text = std::borrow::Cow::Borrowed(self.text.as_ref());
-        let mut index = self.index.get().cloned();
-        for change in changes {
-            if let Some(range) = change.range {
-                let current = index.get_or_insert_with(|| LineIndex::new(&text));
-                let (start, end) = {
-                    let lines = current.lines(&text);
-                    (
-                        lines.offset(range.start, encoding)?,
-                        lines.offset(range.end, encoding)?,
-                    )
-                };
-                if start > end {
-                    return None;
-                }
-                current.replace(&mut text, start..end, &change.text);
-            } else {
-                text = std::borrow::Cow::Owned(change.text);
-                index = None;
-            }
-        }
-        let updated = Self::new(self.uri.clone(), text.into_owned(), version);
+        let (text, index) =
+            langwright_editor::changed(&self.text, self.index.get(), changes, encoding)?;
+        let updated = Self::new(self.uri.clone(), text, version);
         if let Some(index) = index {
             let _ = updated.index.set(index);
         }
@@ -189,7 +170,7 @@ pub(crate) fn session(disk: Arc<dyn Files>, documents: &Documents) -> Session {
         .collect();
     let mut session = Session::new(Arc::new(EditorHost { disk, names }), &Options::new());
     for (path, document) in documents.iter() {
-        session.set_text(path, document.text.clone());
+        session.set_buffer(path, document.buffer.clone());
     }
     session
 }
