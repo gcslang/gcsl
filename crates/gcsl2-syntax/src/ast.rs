@@ -1223,10 +1223,9 @@ impl FnDef {
         token(&self.0, SyntaxKind::Colon)
     }
 
-    /// The name it defines. In a dotted definition, it is the last name,
-    /// after the [`prefix`](Self::prefix).
-    pub fn name(&self) -> Option<Name> {
-        Name::first_in(&self.0)
+    langwright_syntax::children! {
+        /// The defined name, after any dotted prefix.
+        name: Name = SyntaxKind::Name,
     }
 
     /// The names before the name it defines, as in `fn dev.peios.build()`.
@@ -2518,9 +2517,13 @@ impl Import {
         self.keyword().text() == "export"
     }
 
-    /// The path it names, if it is written.
-    pub fn path(&self) -> Option<ImportPath> {
-        ImportPath::first_in(&self.0)
+    langwright_syntax::children! {
+        /// The path it names, if it is written.
+        path: ImportPath = SyntaxKind::ImportPath,
+    }
+    langwright_syntax::children! {
+        /// Imported names in source order without allocating a list.
+        iter_items: [ImportItem],
     }
 
     /// The `*` of `import * from …`, if it is written.
@@ -2531,7 +2534,7 @@ impl Import {
     /// The names it takes from what it names, as in `import join, split
     /// from …`, in order.
     pub fn items(&self) -> Vec<ImportItem> {
-        self.0.children().filter_map(ImportItem::cast).collect()
+        self.iter_items().collect()
     }
 
     /// Whether it takes names from what it names, with `from`, rather
@@ -2553,6 +2556,10 @@ impl Import {
 pub struct ImportPath(SyntaxNode);
 
 impl ImportPath {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        (node.kind() == SyntaxKind::ImportPath).then_some(Self(node))
+    }
+
     /// The string, if the path is quoted.
     pub fn string(&self) -> Option<StringExpr> {
         StringExpr::first_in(&self.0)
@@ -2582,11 +2589,43 @@ impl ImportItem {
         (node.kind() == SyntaxKind::ImportItem).then_some(Self(node))
     }
 
-    langwright_syntax::children! {
-        /// The name taken, if it is written.
-        name: Name[0],
-        /// The name it is bound to, written after `as`, if any.
-        alias: Name[1],
+    // A missing imported name leaves no node. Use the direct alias separator
+    // instead of child order. A qualifier such as `as@a` ends at `@`.
+    fn names(&self) -> (Option<Name>, Option<Name>) {
+        let mut name = None;
+        let mut alias = None;
+        let mut after_as = false;
+        for part in self.0.children_with_tokens() {
+            match part {
+                rowan::NodeOrToken::Token(t) if t.kind() == SyntaxKind::At => after_as = false,
+                rowan::NodeOrToken::Token(t)
+                    if t.kind() == SyntaxKind::Ident && t.text() == "as" =>
+                {
+                    after_as = true
+                }
+                rowan::NodeOrToken::Node(n) => {
+                    if let Some(found) = Name::cast(n) {
+                        if after_as {
+                            alias = Some(found)
+                        } else {
+                            name = Some(found)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (name, alias)
+    }
+
+    /// The name taken, if it is written.
+    pub fn name(&self) -> Option<Name> {
+        self.names().0
+    }
+
+    /// The name it is bound to, written after `as`, if any.
+    pub fn alias(&self) -> Option<Name> {
+        self.names().1
     }
 
     /// The kind written before `@`, as `build` in `build@zlib`, if any.
@@ -2787,7 +2826,6 @@ first_child_accessors!(
     ThrowsClause,
     MemberList,
     TypeParamList,
-    ImportPath,
     DottedPrefix,
     ComputedName,
 );

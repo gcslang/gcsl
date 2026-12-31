@@ -1,6 +1,6 @@
 # GCSL 2
 
-Cargo fetches the query, source, syntax and editor crates from a pinned [Langwright revision](https://github.com/gcslang/langwright/tree/bd43fcc7e517e496c57e6b99278f3391a52b3c09). Run `cargo fetch --locked` before building offline.
+Cargo fetches the query, source, syntax and editor crates from a pinned [Langwright revision](https://github.com/gcslang/langwright/tree/d163f1a3df2fd298bf5a4e0753aa67f42acb3b7d). Run `cargo fetch --locked` before building offline.
 
 A from-scratch redesign of GCSL, the scripting and configuration language
 that pekit and Provium are written in. It is developed beside GCSL until it

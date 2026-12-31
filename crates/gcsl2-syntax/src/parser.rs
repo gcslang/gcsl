@@ -134,7 +134,7 @@
 use std::cell::Cell;
 
 use gcsl2_diagnostics::{Applicability, Diagnostic, Edit, FileId, Span};
-use langwright_syntax::{Builder, Cursor};
+use langwright_syntax::{Builder, Input, Production};
 use rowan::{TextRange, TextSize};
 
 use crate::SyntaxKind;
@@ -169,8 +169,7 @@ pub(crate) fn parse(file: FileId, text: &str, tokens: &[Token]) -> crate::Parse 
     let mut parser = Parser {
         file,
         text,
-        tokens,
-        index: 0,
+        tokens: Input::new(tokens),
         offset: 0,
         builder: Builder::new(text),
         diagnostics: Vec::new(),
@@ -252,9 +251,7 @@ enum Extern {
 struct Parser<'t> {
     file: FileId,
     text: &'t str,
-    tokens: &'t [Token],
-    /// The next token to add to the tree.
-    index: usize,
+    tokens: Input<&'t [Token]>,
     /// Where that token starts.
     offset: u32,
     builder: Builder<'t>,
@@ -674,6 +671,25 @@ fn line_breaks(text: &str) -> usize {
     text.matches('\n').count() + text.matches('\r').count() - text.matches("\r\n").count()
 }
 
+impl Production<SyntaxKind> for Parser<'_> {
+    type Mark = ();
+    fn begin(&mut self, kind: SyntaxKind) {
+        self.start(kind)
+    }
+    fn end(&mut self, (): ()) {
+        self.finish()
+    }
+}
+impl Production<FnMode> for Parser<'_> {
+    type Mark = ();
+    fn begin(&mut self, mode: FnMode) {
+        self.start_declaration(mode.node())
+    }
+    fn end(&mut self, (): ()) {
+        self.finish()
+    }
+}
+
 impl Parser<'_> {
     // Tokens.
     //
@@ -684,28 +700,20 @@ impl Parser<'_> {
 
     /// Adds any trivia before the next token to the open node.
     fn skip_trivia(&mut self) {
-        while self.index < self.tokens.len() && self.tokens[self.index].kind.is_trivia() {
+        while self.tokens.peek(0).is_some_and(|t| t.kind.is_trivia()) {
             self.bump_any();
         }
     }
 
     /// The index and offset of the next token that is not trivia.
     fn next_significant(&self) -> (usize, u32) {
-        self.cursor().skip(SyntaxKind::is_trivia)
-    }
-
-    fn cursor(&self) -> Cursor<'_, SyntaxKind> {
-        Cursor {
-            tokens: self.tokens,
-            index: self.index,
-            offset: self.offset,
-        }
+        self.tokens.after_trivia(self.offset, SyntaxKind::is_trivia)
     }
 
     fn nth(&self, n: usize) -> SyntaxKind {
-        self.cursor()
-            .nth(n, SyntaxKind::is_trivia)
-            .unwrap_or(SyntaxKind::Eof)
+        self.tokens
+            .significant(n, |t| t.kind.is_trivia())
+            .map_or(SyntaxKind::Eof, |t| t.kind)
     }
 
     /// The next token's kind, after trivia.
@@ -802,10 +810,9 @@ impl Parser<'_> {
 
     /// Adds the next token, trivia or not, to the open node.
     fn bump_any(&mut self) {
-        let token = self.tokens[self.index];
+        let token = *self.tokens.bump().expect("token before EOF");
         self.builder
             .token(rowan::SyntaxKind(token.kind as u16), token.len);
-        self.index += 1;
         self.offset += token.len;
     }
 
@@ -893,7 +900,8 @@ impl Parser<'_> {
     /// comment.
     fn check_backslashes(&mut self) {
         let mut offset = 0u32;
-        for (index, token) in self.tokens.iter().enumerate() {
+        let tokens = self.tokens;
+        for (index, token) in tokens.iter().enumerate() {
             let range = TextRange::at(TextSize::new(offset), TextSize::new(token.len));
             offset += token.len;
             if token.kind != SyntaxKind::Backslash {
@@ -985,9 +993,9 @@ impl Parser<'_> {
                 _ => {}
             }
 
-            let before = self.index;
+            let before = self.tokens.position();
             deepest = deepest.max(self.statement(previous_end));
-            if self.index == before {
+            if self.tokens.position() == before {
                 // Nothing could start a statement here: skip the token, so
                 // that parsing goes on.
                 let span = self.current_span();
@@ -1819,7 +1827,7 @@ impl Parser<'_> {
     /// [`TypeArgs`].
     fn type_args_follow(&mut self) -> bool {
         let (index, offset) = self.next_significant();
-        if index != self.index
+        if index != self.tokens.position()
             || index == 0
             || self
                 .tokens
@@ -2530,13 +2538,15 @@ impl Parser<'_> {
             && (self.nth(1).is_name() || matches!(self.nth(1), K::Star | K::StringOpen))
     }
 
+    langwright_syntax::productions! {
     /// `import libs/helpers`, `import libs/helpers as h`, `import join,
     /// split as cut from libs/helpers`, `import * from "…"`, or any of
     /// these with `export`. Returns its depth.
-    fn import(&mut self) -> u32 {
+        fn import() -> u32 = SyntaxKind::Import => |p| { p.read_import() }
+    }
+    fn read_import(&mut self) -> u32 {
         use SyntaxKind as K;
         self.imports += 1;
-        self.start(K::Import);
         let keyword = self.current_range();
         self.bump();
         if self.names_listed() {
@@ -2576,7 +2586,6 @@ impl Parser<'_> {
                 self.import_name();
             }
         }
-        self.finish();
         1
     }
 
@@ -2828,7 +2837,7 @@ impl Parser<'_> {
                         _ if parser.bracket_ends() => break,
                         _ => {}
                     }
-                    let before = parser.index;
+                    let before = parser.tokens.position();
                     if parser.current() == K::Pound {
                         deepest = deepest.max(parser.properties_before());
                         if parser.properties.is_some() {
@@ -2884,7 +2893,7 @@ impl Parser<'_> {
                         });
                         parser.skip_rest_of_statement();
                     }
-                    if parser.index == before {
+                    if parser.tokens.position() == before {
                         parser.bump_error();
                     }
                     parser.end_of_statement();
@@ -3141,6 +3150,7 @@ impl Parser<'_> {
         depth + 1
     }
 
+    langwright_syntax::productions! {
     /// `fn name(params): Type { … }`, with `-> Type` or `->` for a callable
     /// that may have effects, and the result's type left out if it is
     /// inferred, perhaps after `static`, or `extern`, with no body. A
@@ -3148,9 +3158,10 @@ impl Parser<'_> {
     /// missing only for a definition. In a trait, and in an `extern fn`,
     /// what follows `->` is always the result's type: `fn write(text:
     /// String) -> {}` gives `{}`, and has no body. Returns its depth.
-    fn fn_def(&mut self, mode: FnMode) -> u32 {
+        fn fn_def(mode: FnMode) -> u32 = mode => |p| { p.read_fn_def(mode) }
+    }
+    fn read_fn_def(&mut self, mode: FnMode) -> u32 {
         use SyntaxKind as K;
-        self.start_declaration(mode.node());
         let reported = self.diagnostics.len();
         if self.current() == K::LetKw {
             self.bump();
@@ -3244,7 +3255,6 @@ impl Parser<'_> {
         }
         depth = depth.max(self.throws_clause());
         if self.too_deep {
-            self.finish();
             return depth + 1;
         }
         // An `extern fn` has no body, so a block on the next line is a
@@ -3275,7 +3285,6 @@ impl Parser<'_> {
                     .with_label(p.span(keyword), label)
             });
         }
-        self.finish();
         depth + 1
     }
 
@@ -3341,9 +3350,9 @@ impl Parser<'_> {
                         _ if parser.bracket_ends() => break,
                         _ => {}
                     }
-                    let before = parser.index;
+                    let before = parser.tokens.position();
                     deepest = deepest.max(parser.param());
-                    if parser.index == before {
+                    if parser.tokens.position() == before {
                         parser.bump_error();
                     }
                     match parser.current() {
@@ -3724,9 +3733,9 @@ impl Parser<'_> {
                     self.finish();
                 }
                 _ => {
-                    let before = self.index;
+                    let before = self.tokens.position();
                     deepest = deepest.max(self.expression(0).unwrap_or(0));
-                    if self.index == before {
+                    if self.tokens.position() == before {
                         self.bump_error();
                     }
                 }
@@ -4326,7 +4335,10 @@ impl Parser<'_> {
         // An interpolation the lexer closes is followed by the string's
         // text, so nothing but its own closer can end it: the brackets
         // outside it do not count inside it.
-        let sealed = self.brackets.closer_of(self.index - 1).is_some();
+        let sealed = self
+            .brackets
+            .closer_of(self.tokens.position() - 1)
+            .is_some();
         let outer = if sealed {
             std::mem::take(&mut self.open)
         } else {
@@ -4718,7 +4730,7 @@ impl Parser<'_> {
                             rest = Some(dots);
                         }
                         _ => {
-                            let before = parser.index;
+                            let before = parser.tokens.position();
                             if let Some(first) = rest {
                                 parser.report_with(|p| {
                                     Diagnostic::error(
@@ -4729,7 +4741,7 @@ impl Parser<'_> {
                                 rest = None;
                             }
                             deepest = deepest.max(parser.pattern());
-                            if parser.index == before {
+                            if parser.tokens.position() == before {
                                 parser.bump_error();
                             }
                         }
@@ -4817,7 +4829,7 @@ impl Parser<'_> {
                 }
                 _ => {}
             }
-            let before = self.index;
+            let before = self.tokens.position();
             self.start(K::MatchArm);
             if self.current() == K::ElseKw {
                 self.bump();
@@ -4835,7 +4847,7 @@ impl Parser<'_> {
                 if is_assignment_operator(self.current()) {
                     self.assignment_in_arm(value, value_start);
                 }
-            } else if self.index != before {
+            } else if self.tokens.position() != before {
                 let span = self.current_span();
                 let found = self.current().describe();
                 self.report_with(|_| {
@@ -4844,7 +4856,7 @@ impl Parser<'_> {
                 self.skip_rest_of_statement();
             }
             self.finish();
-            if self.index == before {
+            if self.tokens.position() == before {
                 // Nothing could start an arm here: skip the token.
                 self.bump_error();
             }
@@ -5074,7 +5086,7 @@ impl Parser<'_> {
                 _ if self.bracket_ends() => break,
                 _ => {}
             }
-            let before = self.index;
+            let before = self.tokens.position();
             // `escaping` is a word only here, before a type in
             // parentheses, which can be a callable type's parameters.
             if &self.text[open] == "("
@@ -5089,7 +5101,7 @@ impl Parser<'_> {
             } else {
                 deepest = deepest.max(self.type_expr(Some(open)));
             }
-            if self.index == before {
+            if self.tokens.position() == before {
                 // Nothing could start a type: skip the token.
                 self.bump_error();
             }
@@ -5304,7 +5316,7 @@ impl Parser<'_> {
         );
         let slot = closer_slot(closer).expect("a bracket's closer");
         // The bracket's token is the one just taken.
-        let opened = self.offset - self.tokens[self.index - 1].len;
+        let opened = self.offset - self.tokens[self.tokens.position() - 1].len;
         self.unclosed_indent = self.brackets.unclosed_at(opened);
         self.closer = Some(closer);
         self.lines_matter = lines_matter;
@@ -5424,7 +5436,7 @@ impl Parser<'_> {
     /// Adds tokens to the open node up to and including the one at
     /// `index`.
     fn bump_through(&mut self, index: usize) {
-        while self.index <= index {
+        while self.tokens.position() <= index {
             self.bump_any();
         }
     }
@@ -5433,7 +5445,7 @@ impl Parser<'_> {
     /// opens a bracket that is closed, everything to its closer.
     fn bump_bracketed(&mut self) {
         self.skip_trivia();
-        match self.brackets.closer_of(self.index) {
+        match self.brackets.closer_of(self.tokens.position()) {
             Some(close) => self.bump_through(close),
             None => self.bump_any(),
         }
