@@ -8,7 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-langwright-syntax = { path = "../../../langwright/crates/langwright-syntax" }
+langwright-syntax = { git = "https://github.com/gcslang/langwright.git", rev = "bd43fcc7e517e496c57e6b99278f3391a52b3c09" }
 gcsl2-diagnostics = { path = "../gcsl2-diagnostics" }
 rowan = "0.16.1"
 

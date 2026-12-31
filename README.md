@@ -1,6 +1,6 @@
 # GCSL 2
 
-Building this checkout requires [Langwright](../langwright/README.md) alongside it. Keep both repositories under the same parent as `gcsl` and `langwright`. Cargo uses the local query, source, syntax and editor crates.
+Cargo fetches the query, source, syntax and editor crates from a pinned [Langwright revision](https://github.com/gcslang/langwright/tree/bd43fcc7e517e496c57e6b99278f3391a52b3c09). Run `cargo fetch --locked` before building offline.
 
 A from-scratch redesign of GCSL, the scripting and configuration language
 that pekit and Provium are written in. It is developed beside GCSL until it

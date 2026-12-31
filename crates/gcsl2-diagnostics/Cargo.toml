@@ -8,7 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-langwright-source = { path = "../../../langwright/crates/langwright-source" }
+langwright-source = { git = "https://github.com/gcslang/langwright.git", rev = "bd43fcc7e517e496c57e6b99278f3391a52b3c09" }
 annotate-snippets = "0.12.18"
 text-size = "1.1"
 

@@ -595,6 +595,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "langwright-editor"
 version = "0.1.0"
+source = "git+https://github.com/gcslang/langwright.git?rev=bd43fcc7e517e496c57e6b99278f3391a52b3c09#bd43fcc7e517e496c57e6b99278f3391a52b3c09"
 dependencies = [
  "langwright-source",
  "lsp-types",
@@ -604,14 +605,17 @@ dependencies = [
 [[package]]
 name = "langwright-query"
 version = "0.1.0"
+source = "git+https://github.com/gcslang/langwright.git?rev=bd43fcc7e517e496c57e6b99278f3391a52b3c09#bd43fcc7e517e496c57e6b99278f3391a52b3c09"
 
 [[package]]
 name = "langwright-source"
 version = "0.1.0"
+source = "git+https://github.com/gcslang/langwright.git?rev=bd43fcc7e517e496c57e6b99278f3391a52b3c09#bd43fcc7e517e496c57e6b99278f3391a52b3c09"
 
 [[package]]
 name = "langwright-syntax"
 version = "0.1.0"
+source = "git+https://github.com/gcslang/langwright.git?rev=bd43fcc7e517e496c57e6b99278f3391a52b3c09#bd43fcc7e517e496c57e6b99278f3391a52b3c09"
 dependencies = [
  "rowan",
 ]
